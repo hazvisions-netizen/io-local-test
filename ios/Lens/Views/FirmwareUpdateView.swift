@@ -1,0 +1,70 @@
+import SwiftUI
+
+/// Installs the Orange firmware package from the desktop onto the glasses, from this phone.
+struct FirmwareUpdateView: View {
+    @State private var updater = FirmwareUpdater()
+    @State private var typed = ""
+
+    var body: some View {
+        Form {
+            Section {
+                if let info = updater.info {
+                    LabeledContent("Package", value: info.name)
+                    LabeledContent("Package version", value: info.version)
+                    LabeledContent("Hash", value: String(info.sha256.prefix(16)) + "…")
+                }
+                if let glasses = updater.glasses {
+                    LabeledContent("Installed version", value: glasses.firmware)
+                    LabeledContent("Battery", value: "\(glasses.battery)%")
+                }
+                Button("Download and check") { Task { await updater.check() } }
+                    .disabled(updater.busy || updater.phase == .installing)
+            } footer: {
+                Text("Fetches the audited package from your desktop over Tailscale, verifies every file, and asks the glasses whether they would take it. Nothing is written.")
+            }
+
+            Section {
+                switch updater.phase {
+                case .idle:
+                    Text("Not checked yet.").foregroundStyle(.secondary)
+                case .working(let what):
+                    HStack { ProgressView(); Text(what) }
+                case .ready:
+                    Label("The glasses are ready for this package.", systemImage: "checkmark.circle").foregroundStyle(.green)
+                case .blocked(let problems):
+                    ForEach(problems, id: \.self) { Label($0, systemImage: "xmark.circle").foregroundStyle(.orange) }
+                case .sending(let fraction):
+                    ProgressView(value: fraction) { Text("Sending: \(Int(fraction * 100))%") }
+                    if !updater.note.isEmpty { Text(updater.note).font(.footnote).foregroundStyle(.secondary) }
+                case .installing:
+                    Label("The glasses have the whole package and are installing it. Leave them alone until they restart.", systemImage: "arrow.triangle.2.circlepath")
+                case .failed(let why):
+                    ProblemBanner(text: why)
+                }
+            } header: {
+                Text("Status")
+            }
+
+            if updater.phase == .ready {
+                Section {
+                    TextField("Type \(updater.confirmation) to confirm", text: $typed)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                    Button("Install on the glasses", role: .destructive) {
+                        let text = typed
+                        typed = ""
+                        Task { await updater.install(typed: text) }
+                    }
+                    .disabled(typed.lowercased() != updater.confirmation)
+                } footer: {
+                    Text("This writes the glasses' firmware. Keep the glasses awake, charging and next to this phone, and keep Lens open on this screen until they restart. It takes a while. Orange then runs once for three minutes and the glasses return to their usual firmware.")
+                }
+            }
+        }
+        .onBackdrop()
+        .navigationTitle("Install firmware")
+        .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(updater.busy)
+    }
+}

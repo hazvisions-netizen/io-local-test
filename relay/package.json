@@ -1,0 +1,9 @@
+{
+  "name": "glasses-relay",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Tailnet-only relay between the iPhone/glasses apps, the local Whisper server and the Claude API.",
+  "scripts": { "start": "node server.mjs", "test": "node --test test/*.test.mjs" },
+  "dependencies": { "@anthropic-ai/sdk": "1.23.0", "sherpa-onnx-node": "2.0.4" }
+}

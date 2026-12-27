@@ -1,0 +1,393 @@
+import CryptoKit
+import SwiftUI
+import UIKit
+
+/// The desktop relay, as the glasses bridge needs it.
+struct RelayBackend: GlassesBackend {
+    private var relay: Relay {
+        get throws {
+            guard let relay = Relay.current else { throw RelayError.badURL }
+            return relay
+        }
+    }
+
+    func glance() async throws -> GlanceFeed {
+        let feed = try await relay.glance()
+        // Asked for from the desktop, so a fault can be looked into without a tap on the phone.
+        if feed.wantLog == true { await GlassesLink.shared.sendLogWhenAsked() }
+        return feed
+    }
+    func agents() async throws -> [AgentInfo] { try await relay.agents() }
+    func recent() async throws -> [RecentMeeting] { try await relay.recent() }
+    func todoDone(title: String) async throws { try await relay.todoDone(title) }
+    func agentSummary(pane: String) async throws -> AgentSummary { try await relay.agentSummary(pane) }
+    func agentAnswer(pane: String, choice: String, mark: String) async throws {
+        try await relay.agentAnswer(pane, choice: choice, mark: mark)
+    }
+    func agentOutput(pane: String) async throws -> String { try await relay.agentOutput(pane) }
+    func agentPrompt(pane: String, text: String) async throws { try await relay.agentPrompt(pane, text) }
+    func ask(_ question: String) async throws -> String { try await relay.ask(question) }
+}
+
+/// Keeps Lens connected to the glasses over Bluetooth and feeds their dashboard, with no other app
+/// and no desktop Bluetooth in between. Needs the Orange firmware on the glasses.
+@MainActor
+@Observable
+final class GlassesLink {
+    static let shared = GlassesLink()
+
+    enum State: Equatable {
+        case off
+        case searching
+        case connected
+        case waiting(String)
+    }
+
+    private static let enabledKey = "glassesDirectLink"
+    private static let knownKey = "glassesPeripheral"
+    private static let settingsKey = "glassesSettings"
+    private static let phoneKey = "glassesPhoneID"
+    private static let confirmKey = "glassesConfirmBeforeSending"
+
+    private(set) var state: State = .off {
+        didSet {
+            if state == .connected { droppedAt = nil } else if oldValue == .connected { droppedAt = Date() }
+        }
+    }
+    @ObservationIgnored private var droppedAt: Date?
+
+    /// The glasses are connected, or were until a moment ago: a short drop does not count as the
+    /// wearer having left them behind.
+    var withWearer: Bool {
+        state == .connected || droppedAt.map { Date().timeIntervalSince($0) < 120 } ?? false
+    }
+    private(set) var firmware: String?
+    private(set) var battery: Int?
+    private var session: GlassesSession?
+    private var bridge: GlassesBridge?
+    private var loop: Task<Void, Never>?
+    /// When the link under way was signed in and working.
+    @ObservationIgnored private var readyAt: Date?
+
+    var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.enabledKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Self.enabledKey)
+            newValue ? start() : stop()
+        }
+    }
+
+    var connected: Bool { state == .connected }
+
+    /// Show the driving screen, or take it away with `.off`. Kept by the navigator, so a link
+    /// that connects mid-drive is given the current one.
+    func show(_ nav: NavFrame) {
+        bridge?.post(.nav(nav))
+    }
+
+    /// Hand the glasses' dashboard something to show. Dropped when the glasses are not connected.
+    func post(_ event: GlassesBridge.Event) {
+        bridge?.post(event)
+    }
+
+    private var sendingLog = false
+
+    /// The desktop asked for the log: read it and send it, once at a time and without waiting here.
+    func sendLogWhenAsked() {
+        guard !sendingLog else { return }
+        sendingLog = true
+        Task {
+            defer { sendingLog = false }
+            LinkJournal.note("the desktop asked for the glasses' log")
+            _ = try? await sendLog()
+        }
+    }
+
+    /// The session a backup reads the glasses' storage through (`BackupRun`). Throws while the
+    /// glasses are away; the backup waits and asks again.
+    func storageSession() throws -> GlassesSession {
+        try live()
+    }
+
+    /// The first write to the glasses' storage chip: one unused block erased, written, read
+    /// back and erased again. Sound is only kept on the glasses once this has passed.
+    func testStorage(again: Bool = false) async throws -> GlassesStorage.TestResult {
+        try await GlassesStorage.test(live(), again: again)
+    }
+
+    /// Whether the glasses keep sound on their own storage while the phone is away.
+    func keepsSound() async throws -> Bool {
+        try await GlassesStorage.keeping(live()).keep
+    }
+
+    /// Switch keeping sound on the glasses on or off. Switching it on runs the storage test
+    /// first if it has not passed since the glasses were switched on, and then takes the stock
+    /// firmware's data area for good.
+    func keepSound(_ on: Bool) async throws {
+        let session = try live()
+        if on {
+            let now = try await GlassesStorage.keeping(session)
+            if now.keep { return }
+            if !now.tested {
+                let test = try await GlassesStorage.test(session)
+                guard test.passed else {
+                    throw RNLink.Failure("The storage test did not pass: \(test.why ?? "no reason given"). Nothing is kept on the glasses.")
+                }
+            }
+        }
+        try await GlassesStorage.keep(session, on: on)
+    }
+
+    /// Look at the Bluetooth chip's own storage (see `GlassesStorage.bluetoothFlash`).
+    func lookAtBluetoothFlash() async throws -> [UInt32?]? {
+        try await GlassesStorage.bluetoothFlash(live())
+    }
+
+    /// Erase the sound the glasses are holding for when the phone comes back.
+    func forgetStoredSound() async throws {
+        try await GlassesStorage.forget(live())
+    }
+
+    /// Fetch the glasses' own log and hand it to the desktop, for working out what went wrong.
+    /// Returns how many bytes were sent.
+    func sendLog() async throws -> (sent: Bool, bluetooth: String) {
+        let log = try await live().log()
+        // The Bluetooth lines are shown here as well, newest last, in case the desktop is not reachable.
+        let lines = String(decoding: log, as: UTF8.self).split(separator: "\n")
+            // Reading the log writes a line to it for every piece read; those are left out.
+            .filter { ($0.contains("[BT]") || $0.contains("[BLE]")) && !$0.contains("diag served") }.suffix(60)
+        let sent = (try? await Relay.current?.saveGlassesLog(log)) != nil
+        let phone = LinkJournal.text
+        return (sent, lines.joined(separator: "\n") + (phone.isEmpty ? "" : "\n\nThis phone's side:\n" + phone))
+    }
+
+    /// Which apps' phone notifications the glasses show. Kept here; the glasses are told again
+    /// each time they connect.
+    var notifications: NotifyApps.Choice {
+        get {
+            let store = UserDefaults.standard
+            var choice = NotifyApps.Choice()
+            choice.on = store.bool(forKey: "notifyOn")
+            if let apps = store.stringArray(forKey: "notifyApps") { choice.apps = Set(apps) }
+            choice.others = store.bool(forKey: "notifyOthers")
+            return choice
+        }
+        set {
+            let store = UserDefaults.standard
+            store.set(newValue.on, forKey: "notifyOn")
+            store.set(newValue.apps.sorted(), forKey: "notifyApps")
+            store.set(newValue.others, forKey: "notifyOthers")
+            bridge?.post(.notify(NotifyApps.rows(newValue)))
+        }
+    }
+
+    /// Off: what you say is sent after three seconds unless you turn the crown. On: it waits for a press.
+    var confirmBeforeSending: Bool {
+        get {
+            access(keyPath: \.confirmBeforeSending)
+            return UserDefaults.standard.bool(forKey: Self.confirmKey)
+        }
+        set {
+            withMutation(keyPath: \.confirmBeforeSending) {
+                UserDefaults.standard.set(newValue, forKey: Self.confirmKey)
+            }
+            let bridge = bridge
+            Task { await bridge?.setSendAfter(newValue ? nil : .seconds(3)) }
+        }
+    }
+
+    /// Six bytes that name this phone to the glasses, made up once.
+    private var phone: Data {
+        if let saved = UserDefaults.standard.data(forKey: Self.phoneKey), saved.count == 6 { return saved }
+        let made = Data((0..<6).map { _ in UInt8.random(in: 0...255) })
+        UserDefaults.standard.set(made, forKey: Self.phoneKey)
+        return made
+    }
+
+    func start() {
+        guard enabled, loop == nil else { return }
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                // After a link that had been working, the glasses are asked for again at once:
+                // in the background Lens runs only for a moment after the link ends, and a
+                // connection asked for by then is one iOS holds while Lens sleeps.
+                if await self?.connectOnce() == true { continue }
+                // Otherwise a short wait, which iOS is asked to let run its length.
+                let grace = UIApplication.shared.beginBackgroundTask(withName: "Glasses link")
+                try? await Task.sleep(for: .seconds(5))
+                guard grace != .invalid else { continue }
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    UIApplication.shared.endBackgroundTask(grace)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        loop?.cancel()
+        loop = nil
+        BluetoothCentral.shared.letGo()
+        session = nil
+        state = .off
+    }
+
+    /// A fresh, signed-in connection for one job outside the dashboard, such as a firmware update.
+    /// The caller closes the link when done.
+    func openSession() async throws -> (link: BluetoothLink, session: GlassesSession) {
+        try? await Relay.current?.releaseGlasses()
+        let known = UserDefaults.standard.string(forKey: Self.knownKey).flatMap(UUID.init(uuidString:))
+        let link = BluetoothLink(known: known)
+        do {
+            let found = try await link.open()
+            UserDefaults.standard.set(found.uuidString, forKey: Self.knownKey)
+            // Stock firmware needs a moment after connecting before it answers.
+            try await Task.sleep(for: .seconds(3))
+            let session = GlassesSession(transport: link, phone: phone)
+            try await session.signIn()
+            try await Task.sleep(for: .seconds(2))
+            return (link, session)
+        } catch {
+            link.close()
+            throw error
+        }
+    }
+
+    /// Returns whether the link had been working for a while before it ended.
+    private func connectOnce() async -> Bool {
+        Crumbs.mark("glasses: searching")
+        state = .searching
+        // The desktop can hold the glasses' one Bluetooth connection too. Ask it to let go,
+        // without waiting for its answer: the glasses are asked for meanwhile.
+        Task { try? await Relay.current?.releaseGlasses() }
+        readyAt = nil
+        let known = UserDefaults.standard.string(forKey: Self.knownKey).flatMap(UUID.init(uuidString:))
+        let link = BluetoothLink(known: known)
+        defer { link.close() }
+        do {
+            let found = try await link.open()
+            UserDefaults.standard.set(found.uuidString, forKey: Self.knownKey)
+            Crumbs.mark("glasses: found, signing in")
+            let session = GlassesSession(transport: link, phone: phone)
+            let bridge = GlassesBridge(
+                session: session, backend: RelayBackend(), voice: PhoneMicrophone.shared,
+                sendAfter: confirmBeforeSending ? nil : .seconds(3)
+            )
+            self.bridge = bridge
+            bridge.post(.nav(Navigator.shared.frame))
+            bridge.post(.notify(NotifyApps.rows(notifications)))
+            bridge.post(.pause(until: ListeningPause.shared.until))
+            bridge.post(.timers(Timers.shared.wire))
+            let ticker = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(15))
+                    bridge.post(.refresh)
+                }
+            }
+            defer {
+                ticker.cancel()
+                self.session = nil
+                self.bridge = nil
+                GlassesEars.shared.disconnected()
+            }
+            let level = UIDevice.current.batteryLevel
+            let charging = [.charging, .full].contains(UIDevice.current.batteryState)
+            try await bridge.run(battery: level < 0 ? 100 : Int(level * 100), charging: charging) { [weak self] in
+                Crumbs.mark("glasses: connected")
+                await self?.ready(session)
+            }
+        } catch is CancellationError {
+            return false
+        } catch {
+            LinkJournal.note("Lens gave the link up: \(error.localizedDescription)")
+            if !Task.isCancelled { state = .waiting(error.localizedDescription) }
+        }
+        return readyAt.map { Date().timeIntervalSince($0) > 10 } ?? false
+    }
+
+    private func ready(_ session: GlassesSession) async {
+        self.session = session
+        state = .connected
+        readyAt = Date()
+        if let status = try? await session.status() {
+            firmware = status.firmware
+            battery = status.battery
+        }
+        // Orange starts with its own defaults every time. Put back what was last saved from Lens.
+        if let saved = UserDefaults.standard.data(forKey: Self.settingsKey),
+           let current = try? await session.readSettings(), current.count == saved.count, current != saved {
+            _ = try? await session.writeSettings(saved)
+        }
+        Ahead.shared.glassesConnected()
+        GlassesEars.shared.connected(session)
+    }
+
+    // MARK: Settings, straight to the glasses
+
+    /// Send the desktop's Orange build to the glasses over this connection. They check it, write
+    /// it and restart; the connection ends there and Lens finds them again by itself.
+    func install(_ offer: Relay.OrangeUpdate, progress: @escaping @Sendable (Double) -> Void) async throws {
+        guard let relay = Relay.current else { throw RelayError.badURL }
+        let session = try live()
+        let payload = try await relay.orangePayload()
+        let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        guard payload.count == offer.size, hash == offer.sha256 else {
+            throw RNLink.Failure("The update changed on the desktop while it was being fetched. Check again.")
+        }
+        LinkJournal.note("sending \(offer.version) to the glasses")
+        try await session.install(payload, crc32: offer.crc32, sha256: offer.sha256, progress: progress)
+        LinkJournal.note("the glasses took \(offer.version) and are writing it")
+    }
+
+    private func live() throws -> GlassesSession {
+        guard let session else { throw RNLink.Failure("The glasses are not connected.") }
+        return session
+    }
+
+    private static func settings(from raw: Data) -> GlassesSettings {
+        let bytes = [UInt8](raw)
+        return GlassesSettings(captionsEnabled: bytes[10] != 0, translationEnabled: bytes[11] != 0, headUpAngle: Int(bytes[8]))
+    }
+
+    func readSettings() async throws -> GlassesSettings {
+        Self.settings(from: try await live().readSettings())
+    }
+
+    /// How the picture sits in front of the eyes.
+    struct Picture: Equatable, Sendable {
+        /// 0 near (about 1.5 m), 1 middle (about 2.5 m), 2 far.
+        var distance: Int
+        /// 0 to 255.
+        var brightness: Int
+        /// Where the picture sits on the panel, 0 to 60; nil when the firmware has no such setting.
+        var row: Int?
+    }
+
+    private static func picture(from raw: Data) -> Picture {
+        let bytes = [UInt8](raw)
+        return Picture(distance: min(2, Int(bytes[3])), brightness: Int(bytes[4]), row: bytes.count > 12 ? min(60, Int(bytes[12])) : nil)
+    }
+
+    func readPicture() async throws -> Picture {
+        Self.picture(from: try await live().readSettings())
+    }
+
+    /// Change only what Lens shows; whatever else the glasses have set stays as it is.
+    func write(_ settings: GlassesSettings, picture: Picture? = nil) async throws -> (GlassesSettings, Picture) {
+        let session = try live()
+        var raw = [UInt8](try await session.readSettings())
+        raw[8] = UInt8(clamping: min(60, max(0, settings.headUpAngle)))
+        raw[10] = settings.captionsEnabled ? 1 : 0
+        raw[11] = settings.translationEnabled ? 1 : 0
+        if let picture {
+            raw[3] = UInt8(min(2, max(0, picture.distance)))
+            raw[4] = UInt8(clamping: picture.brightness)
+            if raw.count > 12, let row = picture.row { raw[12] = UInt8(min(60, max(0, row))) }
+        }
+        let back = try await session.writeSettings(Data(raw))
+        // Orange forgets its settings when it restarts, so Lens puts them back on the next connection.
+        UserDefaults.standard.set(back, forKey: Self.settingsKey)
+        return (Self.settings(from: back), Self.picture(from: back))
+    }
+}

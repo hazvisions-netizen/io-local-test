@@ -1,0 +1,13 @@
+build/
+.DS_Store
+node_modules/
+.rapp/
+__pycache__/
+*.pyc
+.claude/
+target/
+# Local values. See README.md.
+/local.env
+/local/
+/relay/local.json
+/ios/Local.xcconfig

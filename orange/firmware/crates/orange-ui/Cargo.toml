@@ -1,0 +1,27 @@
+[package]
+name = "orange-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+legacy-hud = [
+    "dep:orange-display",
+    "dep:orange-gpu",
+    "orange-gpu/legacy-bitmap-font",
+    "dep:embedded-graphics",
+    "dep:embedded-graphics-core",
+    "dep:heapless",
+]
+
+[dependencies]
+orange-anim = { workspace = true }
+orange-icons = { workspace = true }
+libm.workspace = true
+
+orange-display = { workspace = true, optional = true }
+orange-gpu = { workspace = true, optional = true }
+embedded-graphics = { workspace = true, optional = true }
+embedded-graphics-core = { workspace = true, optional = true }
+heapless = { workspace = true, optional = true }
