@@ -36,6 +36,7 @@ struct MaintenanceView: View {
     @State private var valuesNote: String?
     @State private var confirmRadioRestart = false
     @State private var memory: ExtraMemory.State?
+    @State private var memoryOff = ExtraMemory.OffTime.halfMinute
     @State private var memoryNote: String?
     @State private var memoryBusy = false
     @State private var compass = CompassKeeper.shared
@@ -413,6 +414,12 @@ struct MaintenanceView: View {
 
             Section {
                 ForEach(ExtraMemory.Step.allCases, id: \.self) { step in
+                    if step == .retain {
+                        Picker("Clock off for", selection: $memoryOff) {
+                            ForEach(ExtraMemory.OffTime.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .disabled(memoryBusy)
+                    }
                     Button(step.title) { memoryStep(step) }
                         .disabled(memoryBusy || !link.connected)
                     Text(step.explained).font(.footnote).foregroundStyle(Theme.dim)
@@ -420,19 +427,30 @@ struct MaintenanceView: View {
                         Text(words).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
+                Button("Check the pattern now") { checkMemoryPattern() }
+                    .disabled(memoryBusy || !link.connected || memory?.waiting != true)
                 Button("Let the clock go again") { releaseMemory() }
                     .disabled(memoryBusy || !link.connected)
-                Text("Ends step 2, as a restart of the glasses does.").font(.footnote).foregroundStyle(Theme.dim)
+                Text("Ends step 2, as a restart of the glasses does. The Extra memory switch under On the glasses holds the clock by itself.").font(.footnote).foregroundStyle(Theme.dim)
                 if let memoryNote {
                     Text(memoryNote).font(.footnote).foregroundStyle(.orange)
                 }
             } header: {
                 Text("Extra memory")
             } footer: {
-                Text("A test of memory the glasses have and do not use yet. Do the steps in order, by hand; each needs the one before it to have passed since the glasses last started. After each step a copy of the glasses' log goes to your desktop.")
+                Text("A test of memory the glasses have and do not use yet. Do the steps in order, by hand; each needs the one before it to have passed since the glasses last started. Step 5 needs only step 3, or the Extra memory switch on and ready. After each step a copy of the glasses' log goes to your desktop.")
             }
             .task(id: link.connected) {
                 if !memoryBusy { memory = link.connected ? try? await link.memoryState() : nil }
+                // Step 5 goes on by itself in the glasses: how far it is.
+                while link.connected, !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    guard !Task.isCancelled, !memoryBusy, memory?.waiting == true else { continue }
+                    if let now = try? await link.memoryState(), !memoryBusy {
+                        memory = now
+                        if !now.waiting, now.running == nil { _ = try? await link.sendLog() }
+                    }
+                }
             }
 
             Section {
@@ -748,11 +766,25 @@ struct MaintenanceView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             do {
-                memory = try await link.memoryStep(step) { state in
+                memory = try await link.memoryStep(step, off: memoryOff) { state in
                     Task { @MainActor in
                         if memoryBusy { memory = state }
                     }
                 }
+                _ = try? await link.sendLog()
+            } catch {
+                memoryNote = error.localizedDescription
+            }
+        }
+    }
+
+    private func checkMemoryPattern() {
+        memoryBusy = true
+        memoryNote = nil
+        Task {
+            defer { memoryBusy = false }
+            do {
+                memory = try await link.checkMemoryPattern()
                 _ = try? await link.sendLog()
             } catch {
                 memoryNote = error.localizedDescription

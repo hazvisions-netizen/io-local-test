@@ -12,6 +12,8 @@
 //! - `0x04`: [`HandoffCmd`] (Phone -> Glasses, 3 bytes total)
 //! - `0x05`: [`GlassesStatus`] (Glasses -> Phone, 10 bytes total)
 //! - `0x06`: explicit settings read, answered with [`SettingsSync`]
+//! - `0x07`: [`OwnSettings`] (Phone <-> Glasses, 9 bytes): the settings the glasses keep
+//!   themselves. Every one from the phone is answered with all of them as they then stand
 
 use crate::PROTOCOL_VERSION;
 use crate::wire::{ProtoError, Reader, Writer};
@@ -29,6 +31,14 @@ pub const TAG_SETTINGS_SYNC: u8 = 0x03;
 pub const TAG_HANDOFF_CMD: u8 = 0x04;
 pub const TAG_GLASSES_STATUS: u8 = 0x05;
 pub const TAG_SETTINGS_READ: u8 = 0x06;
+pub const TAG_OWN_SETTINGS: u8 = 0x07;
+
+/// What the third byte of [`OwnSettings`] says: which settings there are. A later one adds its
+/// own after these and raises this; these stay where they are.
+pub const OWN_SETTINGS_REVISION: u8 = 1;
+
+/// In [`OwnSettings`], a setting that is left as it is.
+const LEAVE: u8 = 0xFF;
 
 /// Wall-clock time synchronization from Phone to Glasses (`tag = 0x01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +108,23 @@ pub struct SettingsSync {
     pub picture_row: u8,
 }
 
+/// The settings that are kept on the glasses, where the wearer changes them too (`tag = 0x07`).
+/// From the phone: those to change, `None` for the rest (all `None` only asks). From the
+/// glasses: every one as it stands. They are apart from [`SettingsSync`] because the phone
+/// writes that whole record back at each connection, and these must not be written over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnSettings {
+    pub look_around: Option<bool>,
+    /// "Motion": true is Full, false Reduced.
+    pub motion_full: Option<bool>,
+    /// "Crown": 0 Light, 1 Medium, 2 Firm.
+    pub crown_level: Option<u8>,
+    pub hold_to_open: Option<bool>,
+    pub extra_memory: Option<bool>,
+    /// From the glasses: how the extra memory stands (`io_local_hal::psram_keep::Keep::note`).
+    pub extra_memory_note: u8,
+}
+
 /// Cross-device continuity / handoff command from Phone to Glasses (`tag = 0x04`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +177,7 @@ pub enum SystemMessage {
     SettingsSync(SettingsSync),
     /// Explicit settings read request (`tag = 0x06`), answered with the current [`SettingsSync`].
     SettingsRead,
+    OwnSettings(OwnSettings),
     HandoffCmd(HandoffCmd),
     GlassesStatus(GlassesStatus),
 }
@@ -193,6 +221,16 @@ impl SystemMessage {
             }
             Self::SettingsRead => {
                 w.write_u8(TAG_SETTINGS_READ)?;
+            }
+            Self::OwnSettings(m) => {
+                w.write_u8(TAG_OWN_SETTINGS)?;
+                w.write_u8(OWN_SETTINGS_REVISION)?;
+                w.write_u8(m.look_around.map_or(LEAVE, u8::from))?;
+                w.write_u8(m.motion_full.map_or(LEAVE, u8::from))?;
+                w.write_u8(m.crown_level.unwrap_or(LEAVE))?;
+                w.write_u8(m.hold_to_open.map_or(LEAVE, u8::from))?;
+                w.write_u8(m.extra_memory.map_or(LEAVE, u8::from))?;
+                w.write_u8(m.extra_memory_note)?;
             }
             Self::HandoffCmd(cmd) => {
                 w.write_u8(TAG_HANDOFF_CMD)?;
@@ -279,6 +317,23 @@ impl SystemMessage {
                 }))
             }
             TAG_SETTINGS_READ => Ok(Self::SettingsRead),
+            TAG_OWN_SETTINGS => {
+                // A later revision only adds after these.
+                let _revision = r.read_u8()?;
+                let mut most = |top: u8| match r.read_u8()? {
+                    LEAVE => Ok(None),
+                    value if value <= top => Ok(Some(value)),
+                    _ => Err(ProtoError::InvalidTag),
+                };
+                Ok(Self::OwnSettings(OwnSettings {
+                    look_around: most(1)?.map(|on| on != 0),
+                    motion_full: most(1)?.map(|on| on != 0),
+                    crown_level: most(2)?,
+                    hold_to_open: most(1)?.map(|on| on != 0),
+                    extra_memory: most(1)?.map(|on| on != 0),
+                    extra_memory_note: r.read_u8()?,
+                }))
+            }
             TAG_HANDOFF_CMD => Ok(Self::HandoffCmd(HandoffCmd::from_u8(r.read_u8()?)?)),
             TAG_GLASSES_STATUS => Ok(Self::GlassesStatus(GlassesStatus {
                 screen_on: r.read_bool()?,

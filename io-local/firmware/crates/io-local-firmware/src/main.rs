@@ -9,7 +9,6 @@ mod compass;
 mod deep;
 mod display_care;
 mod events;
-#[cfg(feature = "memory-trial")]
 mod extra_memory;
 mod font_loader;
 mod heard;
@@ -64,6 +63,8 @@ use io_local_protocol::system::SystemMessage;
 use io_local_sensors::{HoldClickSuppressor, InputEvent, SensorHub, is_button_pressed};
 use io_local_shell::{HardwareSetting, IoLocalShell, PowerState, ShellInput, ShellOutbound};
 use io_local_ui::StereoPainter;
+use io_local_ui::timing::{First, Of, Parts, Timing};
+use io_local_ui::warm::{self, WarmUp};
 
 use crate::app_set::IoLocalAppSet;
 use crate::events::{
@@ -300,7 +301,9 @@ impl DiagProvider for IoLocalDiagProvider {
         // the microphone's reader stops.
         mic_clip::give_up_buffer();
     mic_live::give_up_buffer();
+        extra_memory::end_touch();
         FAST_OTA_ACTIVE.store(true, Ordering::Relaxed);
+        extra_memory::look();
         // power: full pace for the whole update, from before its first piece.
         pace::update_begins();
         io_local_boot::watchdog_feed();
@@ -459,7 +462,6 @@ impl DiagProvider for IoLocalDiagProvider {
         true
     }
 
-    #[cfg(feature = "memory-trial")]
     fn memory(&mut self, step: Option<u32>, release: bool, json: &mut heapless::String<192>) -> bool {
         extra_memory::answer(step, release, json);
         true
@@ -836,6 +838,10 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
         BleOutbound::SettingsSync(sync) => (
             rnlink::Business::System,
             SystemMessage::SettingsSync(sync).encode(&mut buf),
+        ),
+        BleOutbound::OwnSettings(own) => (
+            rnlink::Business::System,
+            SystemMessage::OwnSettings(own).encode(&mut buf),
         ),
         BleOutbound::Hosted(reply) => (rnlink::Business::NativeAppData, reply.encode(&mut buf)),
         BleOutbound::MusicControl(ctrl) => (
@@ -1844,6 +1850,7 @@ async fn sensors_task() {
         // rest: folded for long enough, the glasses rest; opened, everything comes back at once.
         // Too hot or too cold, they rest as if folded.
         rest::step(!last_temple_open || battery_care::must_rest(), io_local_hal::time::now_ms() as u32);
+        extra_memory::look();
         folded_watch.step(io_local_hal::time::now_ms() as u32, power_seen, FAST_OTA_ACTIVE.load(Ordering::Relaxed));
         clock_watch.step(io_local_hal::time::now_ms() as u32, screen_on, FAST_OTA_ACTIVE.load(Ordering::Relaxed));
         let resting = rest::resting();
@@ -1923,9 +1930,15 @@ async fn sensors_task() {
                             // deferred ButtonClick/ButtonDoubleClick window drains.
                             hold_suppressor.mark_release(ev_now_ms);
                         }
+                        InputEvent::ButtonFirstClick => {
+                            if !hold_suppressor.suppresses_first_click() {
+                                PRESS_ENDED_US.store(clock_us_low().max(1), Ordering::Relaxed);
+                                post_os_event(OsEvent::CrownFirstPress);
+                            }
+                        }
                         InputEvent::ButtonClick => {
                             if !hold_suppressor.take_suppressed_click() {
-                                post_os_event(OsEvent::CrownShortPress);
+                                post_os_event(OsEvent::CrownPressSettled);
                             }
                         }
                         InputEvent::ButtonDoubleClick => {
@@ -2064,7 +2077,6 @@ async fn sensors_task() {
         if !pressed_now && !hold_active && cur_ms.saturating_sub(spent_ms) >= 60_000 {
             let (left, right) = hub.battery_drain();
             power_log::say(cur_ms - spent_ms, spent_mark, left, right, power_seen);
-            #[cfg(feature = "memory-trial")]
             extra_memory::say_again();
             spent_ms = cur_ms;
             spent_mark = power_log::mark();
@@ -2141,7 +2153,8 @@ fn apply_os_event_shell(
     shell.set_now_ms(io_local_hal::time::now_ms() as u32);
     match ev {
         OsEvent::CrownRotate(steps) => shell.handle_input(ShellInput::CrownRotate(steps), apps),
-        OsEvent::CrownShortPress => shell.handle_input(ShellInput::CrownShortPress, apps),
+        OsEvent::CrownFirstPress => shell.handle_input(ShellInput::CrownFirstPress, apps),
+        OsEvent::CrownPressSettled => shell.handle_input(ShellInput::CrownPressSettled, apps),
         OsEvent::CrownDoubleClick => shell.handle_input(ShellInput::CrownDoubleClick, apps),
         OsEvent::CrownHoldUpdate { holding, dt_s } => {
             shell.handle_input(ShellInput::CrownHoldProgress { holding, dt_s }, apps);
@@ -2359,6 +2372,7 @@ async fn dispatch_shell_outbound(
             ShellOutbound::SyncSettings(sync) => {
                 post_ble_outbound(BleOutbound::SettingsSync(sync));
             }
+            ShellOutbound::TellOwnSettings(own) => post_ble_outbound(BleOutbound::OwnSettings(own)),
             ShellOutbound::ApplyHardwareSetting(setting) => {
                 apply_hardware_setting(setting, display, manual_brightness_override);
             }
@@ -2408,6 +2422,10 @@ fn record_eye_commands(
 struct PrebuiltLeftEye {
     stats: GpuFrameStats,
     overflow_l: bool,
+    /// Letters newly drawn for it, the time they took, and what it is the first frame of.
+    new_glyphs: u16,
+    glyphs_us: u32,
+    first: First,
 }
 
 /// Result of Phase A (`scan_L || render_R`), carrying the dirty row span for Phase B (`scan_R`).
@@ -2417,6 +2435,26 @@ struct LeftPresentRightRender {
     scan_y0: u16,
     scan_rows: u16,
     replayed: bool,
+}
+
+/// When the last press ended (the low 32 bits of the clock, in microseconds; 0: taken).
+static PRESS_ENDED_US: AtomicU32 = AtomicU32::new(0);
+
+fn clock_us_low() -> u32 {
+    io_local_hal::time::now_us() as u32
+}
+
+/// `shell` has taken an event, or has been stepped: note what it began.
+fn note_began(timing: &mut Timing, app_seen: &mut AppId, shell: &IoLocalShell) {
+    let now_us = io_local_hal::time::now_us();
+    if PRESS_ENDED_US.load(Ordering::Relaxed) != 0 {
+        let ended = PRESS_ENDED_US.swap(0, Ordering::Relaxed);
+        timing.began(Of::Press, now_us - (now_us as u32).wrapping_sub(ended) as u64);
+    }
+    if *app_seen != shell.active_app() {
+        *app_seen = shell.active_app();
+        timing.began(Of::Open, now_us);
+    }
 }
 
 /// Pin the glyph atlas frame generation once for BOTH stereoscopic eyes, record the Left eye
@@ -2431,9 +2469,15 @@ async fn render_left_eye_into_gray4(
     font_data: Option<&FirmwareFontData>,
     shell: &mut IoLocalShell,
     apps: &mut IoLocalAppSet,
+    timing: &mut Timing,
 ) -> Result<PrebuiltLeftEye, GpuError> {
     // Advance atlas frame generation ONCE before Left eye so both eyes share frame-pinned cells.
     gfx.atlas.begin_frame();
+    if font_data.is_some_and(|data| !data.in_ram()) {
+        // More new letters at once while nothing moves: the page is whole sooner.
+        let moving = shell.has_active_animations() || apps.capabilities(shell.active_app()).continuous_render;
+        gfx.atlas.set_max_misses_per_frame(io_local_ui::warm::per_frame(moving));
+    }
     let overflow_l = record_eye_commands(gpu, gfx, font_ref, font_data, shell, apps, 1.0);
     // Do NOT yield before ringing GC265 CMD_CTRL: `finish_eye_into_gray4_async` immediately
     // yields to Embassy while GC265 hardware renders, overlapping 200 Hz IMU & sensor tasks
@@ -2447,7 +2491,9 @@ async fn render_left_eye_into_gray4(
             DitherMode::Round,
         )
         .await?;
-    Ok(PrebuiltLeftEye { stats, overflow_l })
+    let (new_glyphs, glyphs_us) = gfx.atlas.frame_new_glyphs();
+    let whole = !gfx.atlas.has_deferred_misses() && !shell.transitions().is_active();
+    Ok(PrebuiltLeftEye { stats, overflow_l, new_glyphs, glyphs_us, first: timing.drawn(whole) })
 }
 
 /// Phase A: Overlap Left-eye LCDC QSPI scanout with Right-eye (`-1.0`) GC265 render + Gray4 pack.
@@ -2550,6 +2596,8 @@ async fn prepare_next_left_eye(
     last_tick_us: &mut u64,
     phone_clock_synced: &mut bool,
     force_render: bool,
+    timing: &mut Timing,
+    app_seen: &mut AppId,
 ) -> Result<(Option<PrebuiltLeftEye>, Option<u8>), GpuError> {
     let mut got_imu_motion = false;
     let mut deferred_ambient: Option<u8> = None;
@@ -2580,6 +2628,7 @@ async fn prepare_next_left_eye(
         shell.advance_clock(raw_dt_s - dt_s);
     }
     shell.tick(dt_s, apps);
+    note_began(timing, app_seen, shell);
 
     if !shell.should_power_display() {
         return Ok((None, deferred_ambient));
@@ -2602,7 +2651,7 @@ async fn prepare_next_left_eye(
     }
 
     let prebuilt =
-        render_left_eye_into_gray4(gpu, fb_left, gfx, font_ref, font_data, shell, apps).await?;
+        render_left_eye_into_gray4(gpu, fb_left, gfx, font_ref, font_data, shell, apps, timing).await?;
     Ok((Some(prebuilt), deferred_ambient))
 }
 
@@ -2722,10 +2771,12 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     // - PSRAM (zero-latency RAM): 16 glyphs/frame hydrates a full screen in ~10 frames (< 2 ms/frame).
     // - SPI NAND streaming: 4 glyphs/frame fits inside the ~4–5 ms `scan_R` overlap window so
     //   continuous 60 Hz scrolling never stutters when new CJK lines enter the bottom fade zone.
-    if let Some(ref mf) = mounted_font
-        && !mf.in_psram
-    {
-        gfx.atlas.set_max_misses_per_frame(4);
+    // (`render_left_eye_into_gray4` sets it for each frame: more while nothing moves.)
+    gfx.atlas.set_clock(clock_us_low);
+    // The common letters, got ready one by one while nothing happens.
+    let mut warm = WarmUp::new();
+    if font_data_ref.is_none_or(|data| data.in_ram()) {
+        warm.stop();
     }
 
     // Construct IoLocalAppSet + IoLocalShell inside a `#[inline(never)]` helper so LLVM never
@@ -2786,6 +2837,9 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     let mut last_tick_us = io_local_hal::time::now_us();
     let mut fps_win_start_us = last_tick_us;
     let mut fps_win_frames: u32 = 0;
+    let mut timing = Timing::new();
+    let mut app_seen = shell.active_app();
+    let mut wake_event_us = last_tick_us;
 
     loop {
         // 0. Fast Rust BLE OTA pause guard: give BLE 100% CPU & bus bandwidth during transfer.
@@ -2804,6 +2858,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             continue;
         }
 
+        // Before the phone's messages are taken, which may ask for it.
+        shell.system_mut().extra_memory_note = extra_memory::note();
         let mut prebuilt = prebuilt_left.take();
         let mut got_imu_motion = false;
         let mut tick_now_us = last_tick_us;
@@ -2861,6 +2917,10 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 shell.advance_clock(raw_dt_s - dt_s);
             }
             shell.tick(dt_s, apps);
+            note_began(&mut timing, &mut app_seen, shell);
+        }
+        if let Some(minute) = timing.minute(io_local_hal::time::now_us()) {
+            log_println!("[UI] {}", minute);
         }
 
         // 3. Dispatch outbound hardware settings, BLE pushes, and stock rollback requests.
@@ -2935,6 +2995,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             }
             pending_event = Some(wake_ev);
             last_tick_us = wake_now_us;
+            wake_event_us = wake_now_us;
             continue;
         }
 
@@ -2942,6 +3003,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         //    The first picture after a start comes this way too: `init` leaves the panels off.
         if !display.is_powered() {
             prebuilt = None;
+            timing.began(Of::Wake, wake_event_us);
             io_local_boot::watchdog_feed();
             // The panels' start holds the processor for about 0.3 s.
             charge_feed::poke();
@@ -3020,6 +3082,32 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 if active_app == AppId::Dashboard && heard::lately(io_local_hal::time::now_ms() as u32, 900) {
                     sleep_ms = sleep_ms.min(100);
                 }
+                // The wait is as long as it ever was. Until the common letters are ready it is
+                // spent on them, a letter at a time, and any event ends that as it ends the wait.
+                let wait_until_ms = io_local_hal::time::now_ms() + sleep_ms;
+                while pending_event.is_none()
+                    && warm.due(io_local_hal::time::now_ms(), FAST_OTA_ACTIVE.load(Ordering::Relaxed), !OS_EVENT_CH.is_empty())
+                    && io_local_hal::time::now_ms() + warm::GAP_MS < wait_until_ms
+                {
+                    if let Either::First(ev) = select(OS_EVENT_CH.receive(), Timer::after(Duration::from_millis(warm::GAP_MS))).await {
+                        pending_event = Some(ev);
+                    } else if !FAST_OTA_ACTIVE.load(Ordering::Relaxed)
+                        && let Some((ch, size)) = warm.take()
+                    {
+                        if !gfx.atlas.warm(font_ref, font_data_ref, ch, size) {
+                            warm.stop();
+                        }
+                        // As after a frame's new letters: the GPU is to see them.
+                        cortex_m::asm::dsb();
+                        if !warm.left() {
+                            log_println!("[UI] common letters ready");
+                        }
+                    }
+                }
+                if pending_event.is_some() {
+                    continue;
+                }
+                let sleep_ms = wait_until_ms.saturating_sub(io_local_hal::time::now_ms()).max(1);
                 if let Either::First(ev) = select(
                     OS_EVENT_CH.receive(),
                     Timer::after(Duration::from_millis(sleep_ms)),
@@ -3049,10 +3137,12 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                         font_data_ref,
                         shell,
                         apps,
+                        &mut timing,
                     )
                     .await
                 }
             };
+            let (first, new_glyphs, glyphs_us) = left_res.as_ref().map_or((First::default(), 0, 0), |left| (left.first, left.new_glyphs, left.glyphs_us));
             let phase_a_res = match left_res {
                 Ok(left) => {
                     present_left_and_render_right(
@@ -3077,6 +3167,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                     gpu_consec_errors = 0;
                     shell.finish_frame(apps);
                     let had_deferred_misses = gfx.atlas.has_deferred_misses();
+                    let left_shown_us = io_local_hal::time::now_us();
 
                     // Populate Debug HUD telemetry before Phase B builds Frame N+1 so the HUD
                     // reflects Frame N's latest timings immediately.
@@ -3124,6 +3215,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                                 &mut last_tick_us,
                                 &mut phone_clock_synced,
                                 had_deferred_misses,
+                                &mut timing,
+                                &mut app_seen,
                             ),
                         )
                         .await;
@@ -3153,6 +3246,19 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
                     let scan_total_us = pr.scan_l_us.saturating_add(display.last_scan_us());
                     shell.system_mut().perf_scan_us = scan_total_us;
+                    let parts = Parts {
+                        layout: pr.combined.build_us.saturating_sub(glyphs_us),
+                        glyphs: glyphs_us,
+                        new_glyphs,
+                        gpu: pr.combined.gpu_us,
+                        pack: pr.combined.pack_us,
+                        send: scan_total_us,
+                    };
+                    // The right eye's picture followed the left's by the time it took to send,
+                    // whatever was done beside that.
+                    if let Some(line) = timing.shown(first, left_shown_us + display.last_scan_us() as u64, parts) {
+                        log_println!("[UI] {}", line);
+                    }
                     update_diag(|s| {
                         s.gpu_last_build_us = pr.combined.build_us;
                         s.gpu_last_us = pr.combined.gpu_us;
@@ -3346,8 +3452,7 @@ pub extern "C" fn io_local_main() -> ! {
         if let Ok(task) = mic_probe_task() {
             spawner.spawn(task);
         }
-        // A trial, asleep until the phone asks for a step of it: the same.
-        #[cfg(feature = "memory-trial")]
+        // The extra memory's check and trial, asleep until one is due: the same.
         if let Ok(task) = extra_memory::task() {
             spawner.spawn(task);
         }

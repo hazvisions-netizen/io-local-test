@@ -133,6 +133,8 @@ impl fmt::Display for Event {
                     1 => "BEGUN",
                     2 => "done",
                     3 => "failed",
+                    5 => "WAITS",
+                    6 => "done, NOT KEPT",
                     _ => "stopped",
                 }
             ),
@@ -381,6 +383,7 @@ mod tests {
         assert_eq!(Event(0).what(), None);
         assert_eq!(Event::new(9, What::Memory, 0x31).what(), Some(What::Memory));
         assert_eq!(Event::new(9, What::Memory, 0x31).to_string(), "9s extra memory step 3 BEGUN");
+        assert_eq!(Event::new(99, What::Memory, 0x56).to_string(), "99s extra memory step 5 done, NOT KEPT");
         assert_eq!(Event::new(99, What::Memory, 0x42).to_string(), "99s extra memory step 4 done");
         // The longest line fits.
         let mut events = Events::new();

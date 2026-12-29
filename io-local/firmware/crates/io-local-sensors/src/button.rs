@@ -35,6 +35,9 @@ pub enum InputEvent {
     ButtonPressDown,
     /// Debounced crown button transitioned from pressed to released (~10 ms latency).
     ButtonRelease,
+    /// A short press has just ended (`< 600 ms`). Another may follow within `350 ms`: then
+    /// [`Self::ButtonDoubleClick`] comes, and if none does, [`Self::ButtonClick`].
+    ButtonFirstClick,
     /// Single short press (`< 600 ms`) with no follow-up click within `350 ms`.
     ButtonClick,
     /// Two short presses within `350 ms`.
@@ -348,6 +351,7 @@ impl ButtonInput {
                         let _ = out.push(InputEvent::ButtonDoubleClick);
                     } else {
                         self.pending_click_release_ms = Some(edge_ms);
+                        let _ = out.push(InputEvent::ButtonFirstClick);
                     }
                 }
             }
@@ -468,6 +472,12 @@ impl HoldClickSuppressor {
         }
     }
 
+    /// Whether a `ButtonFirstClick` belongs to a suppressed hold. Suppression stays as it is:
+    /// the `ButtonClick` or `ButtonDoubleClick` that ends the window is still to be swallowed.
+    pub const fn suppresses_first_click(&self) -> bool {
+        self.suppress
+    }
+
     /// Consume a `ButtonClick` if it belongs to a suppressed hold. Returns `true` if swallowed.
     pub fn take_suppressed_click(&mut self) -> bool {
         if self.suppress {
@@ -516,7 +526,7 @@ mod tests {
         assert_eq!(btn.next_deadline_ms(), Some(200 + BUTTON_DEBOUNCE_MS));
         assert_eq!(
             poll_at(&mut btn, false, false, 200 + BUTTON_DEBOUNCE_MS).as_slice(),
-            &[InputEvent::ButtonRelease]
+            &[InputEvent::ButtonRelease, InputEvent::ButtonFirstClick]
         );
         assert!(!btn.is_pressed());
 
@@ -543,7 +553,7 @@ mod tests {
         assert!(poll_at(&mut btn, false, false, 80).is_empty());
         assert_eq!(
             poll_at(&mut btn, false, false, 90).as_slice(),
-            &[InputEvent::ButtonRelease]
+            &[InputEvent::ButtonRelease, InputEvent::ButtonFirstClick]
         );
 
         // Second press (180..250 ms, within 350 ms window)
@@ -623,7 +633,7 @@ mod tests {
         assert!(poll_at(&mut btn, false, false, 80).is_empty());
         assert_eq!(
             poll_at(&mut btn, false, false, 90).as_slice(),
-            &[InputEvent::ButtonRelease]
+            &[InputEvent::ButtonRelease, InputEvent::ButtonFirstClick]
         );
 
         // Second press within double-click window held >= 800 ms
@@ -701,10 +711,13 @@ mod tests {
         sup.mark_hold_engaged();
         // Released early at 450 ms (< SHORT_PRESS_MAX_MS=600 ms).
         sup.mark_release(450);
+        // The first click comes with the release, and must not act; asking leaves the rest swallowed.
+        assert!(sup.suppresses_first_click());
         // ButtonClick arrives 350 ms later at 800 ms -> MUST be swallowed!
         assert!(sup.take_suppressed_click());
 
         // Subsequent normal click must NOT be swallowed.
+        assert!(!sup.suppresses_first_click());
         sup.on_press_down(1_200);
         sup.mark_release(1_300);
         assert!(!sup.take_suppressed_click());

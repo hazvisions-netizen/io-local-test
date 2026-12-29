@@ -39,7 +39,7 @@ use io_local_protocol::{AppPayload, HostedReply};
 use io_local_protocol::music::MusicControl;
 use io_local_protocol::notify::{NotificationToast, NotifyMessage};
 use io_local_protocol::reader::ReaderProgress;
-use io_local_protocol::system::{GlassesStatus, HandoffCmd, SettingsSync, SystemMessage, WakeMode};
+use io_local_protocol::system::{GlassesStatus, HandoffCmd, OwnSettings, SettingsSync, SystemMessage, WakeMode};
 use io_local_ui::motion::{MotionInputs, MotionPolicy, Walk};
 use io_local_ui::{
     DirtyTracker, HitTable, ImuPointer, RectF, RenderBackend, StateHasher, StereoPainter,
@@ -98,6 +98,12 @@ pub enum ShellInput {
     CrownRotate(i16),
     /// Short crown press (wakes Glance -> Active, clicks hovered Quick Panel item, or confirms).
     CrownShortPress,
+    /// A short press has just ended and another may follow: what can be taken back is done now,
+    /// what cannot waits for [`Self::CrownPressSettled`]. [`Self::CrownDoubleClick`] in its
+    /// place takes the press back. ([`Self::CrownShortPress`] is the two in one.)
+    CrownFirstPress,
+    /// No second press followed the last [`Self::CrownFirstPress`].
+    CrownPressSettled,
     /// Double-click crown: toggles the Double-Click Quick Control Panel overlay.
     CrownDoubleClick,
     /// Incremental crown hold update driving the `0.85 s` Long-Press Exit Charge Ring.
@@ -148,6 +154,8 @@ pub enum ShellOutbound {
     PushGlassesStatus(GlassesStatus),
     /// Mirror locally modified settings back to the companion phone (`0x0F`, tag `0x03`).
     SyncSettings(SettingsSync),
+    /// Answer the phone with the settings the glasses keep themselves (`0x0F`, tag `0x07`).
+    TellOwnSettings(OwnSettings),
     /// Apply a hardware / UX preference change to peripherals.
     ApplyHardwareSetting(HardwareSetting),
     /// Request safe rollback reboot into the stock Venus firmware partition.
@@ -159,6 +167,37 @@ pub const ACTIVE_IDLE_SLEEP_S: f32 = 30.0;
 
 /// How long the dashboard stays up after a look woke the display and nothing was touched.
 pub const LOOK_SLEEP_S: f32 = 12.0;
+
+/// How long apps that follow the head hold still after the display has come on.
+const WAKE_HOLD_S: f32 = 0.24;
+
+/// A first press is over by itself after this long, should word of it never come.
+const FIRST_PRESS_STALE_MS: u32 = 1_500;
+
+/// What the wearer can change with one press or a turn, as it was before a first press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeptSettings {
+    sync: SettingsSync,
+    look_around: bool,
+    dwell_open: bool,
+    motion_full: bool,
+    factory_depth: bool,
+    crown_level: u8,
+}
+
+/// What was done about a first press while a second may still follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstPress {
+    /// Nothing yet: it cannot be taken back.
+    Waits,
+    /// It put the display on.
+    Woke,
+    /// It put a banner of the glasses' own away.
+    Banner,
+    /// It acted: in which app, which was in front after it, whether the quick panel was
+    /// open, and the settings before it.
+    Acted { before: AppId, after: AppId, panel: bool, kept: KeptSettings },
+}
 
 /// Core io-local Shell, Window Manager, and Power-Saving Director.
 pub struct IoLocalShell {
@@ -181,6 +220,10 @@ pub struct IoLocalShell {
 
     glance: GlanceState,
     transitions: TransitionDirector,
+    /// Seconds left of [`WAKE_HOLD_S`].
+    wake_hold_s: f32,
+    /// The press a second one may still follow, and when it came.
+    first_press: Option<(FirstPress, u32)>,
     quick_panel: QuickPanel,
     toast: ToastOverlay,
     charge_ring: LongPressCharge,
@@ -245,6 +288,8 @@ impl IoLocalShell {
             dirty,
             glance: GlanceState::new(),
             transitions: TransitionDirector::new(),
+            wake_hold_s: 0.0,
+            first_press: None,
             quick_panel: QuickPanel::new(),
             toast: ToastOverlay::new(),
             charge_ring: LongPressCharge::new(),
@@ -526,7 +571,7 @@ impl IoLocalShell {
             registry.on_enter(self.active_app, &self.sys);
             self.app_entered = true;
         }
-        self.transitions.start_wake_active(self.active_app);
+        self.wake_transition(self.active_app, !was_glance);
         self.sync_pointer_for_current_state(registry);
         self.dirty.reset();
         self.emit_status();
@@ -542,6 +587,7 @@ impl IoLocalShell {
             1.0
         };
         self.sleep_collapse_bg_dim = pre_sleep_bg_dim;
+        self.first_press = None;
 
         self.charge_ring.cancel_immediate();
         self.pointer.set_enabled(false);
@@ -585,6 +631,7 @@ impl IoLocalShell {
     /// Hard power cut into [`PowerState::Off`] with zero exit animations (e.g., temples folded).
     pub fn sleep_immediate(&mut self) {
         self.end_handoff_if_active();
+        self.first_press = None;
         self.power_state = PowerState::Off;
         self.sleep_collapse_bg_dim = 1.0;
         self.glance.hide_immediate();
@@ -657,6 +704,7 @@ impl IoLocalShell {
             input,
             ShellInput::CrownRotate(_)
                 | ShellInput::CrownShortPress
+                | ShellInput::CrownFirstPress
                 | ShellInput::CrownDoubleClick
                 | ShellInput::CrownLongPressStart
                 | ShellInput::CrownHoldProgress { holding: true, .. }
@@ -686,6 +734,7 @@ impl IoLocalShell {
                 input,
                 ShellInput::CrownRotate(_)
                     | ShellInput::CrownShortPress
+                    | ShellInput::CrownFirstPress
                     | ShellInput::CrownDoubleClick
                     | ShellInput::TempleTap
                     | ShellInput::NodConfirm
@@ -694,7 +743,27 @@ impl IoLocalShell {
             return;
         }
 
+        // The crown pressed again and held means what holding it means on what was in front
+        // before the first of the two.
+        if matches!(input, ShellInput::CrownLongPressStart | ShellInput::CrownHoldProgress { holding: true, .. })
+            && !self.charge_ring.is_holding()
+        {
+            self.take_back_first_press(registry);
+        }
+
         match input {
+            ShellInput::CrownFirstPress => self.first_press(registry),
+
+            ShellInput::CrownPressSettled => {
+                if let Some((FirstPress::Waits, _)) = self.first_press.take() {
+                    self.take_input(ShellInput::CrownShortPress, registry);
+                }
+            }
+
+            // Pressing the crown jolts the glasses, which can be felt as a tap. It must not act
+            // on what the press has only now opened.
+            ShellInput::TempleTap if self.pending_first_press().is_some() => {}
+
             ShellInput::WakeGesture => {
                 // A look brings the dashboard straight up, with nothing to press, and for a
                 // shorter while than a touch does. Looking again while it is up keeps it up.
@@ -792,6 +861,18 @@ impl IoLocalShell {
                     }
                 }
             },
+
+            // The first of the two has acted already: that is taken back, and what the double
+            // press means is what it means on what was in front before.
+            ShellInput::CrownDoubleClick if self.first_press.is_some() => {
+                let woke = matches!(self.pending_first_press(), Some(FirstPress::Woke));
+                self.take_back_first_press(registry);
+                if woke && self.power_state == PowerState::Active {
+                    self.open_quick_panel();
+                } else {
+                    self.take_input(ShellInput::CrownDoubleClick, registry);
+                }
+            }
 
             // In the app menu and in Settings a double press is the way back home; the quick
             // panel is for everywhere else, home included. (With no home app the menu is the
@@ -937,6 +1018,102 @@ impl IoLocalShell {
         }
     }
 
+    fn pending_first_press(&self) -> Option<FirstPress> {
+        self.first_press.filter(|(_, at)| self.sys.now_ms.wrapping_sub(*at) < FIRST_PRESS_STALE_MS).map(|(first, _)| first)
+    }
+
+    fn kept_settings(&self) -> KeptSettings {
+        KeptSettings {
+            sync: self.settings_sync(),
+            look_around: self.sys.look_around,
+            dwell_open: self.sys.dwell_open,
+            motion_full: self.sys.motion_full,
+            factory_depth: self.sys.factory_depth,
+            crown_level: self.sys.crown_level,
+        }
+    }
+
+    /// A press another may follow. It acts now, unless what it would do cannot be taken back.
+    fn first_press(&mut self, registry: &mut impl AppRegistry) {
+        self.first_press = None;
+        let active = self.power_state == PowerState::Active;
+        let panel = self.quick_panel.is_open();
+        let banner = self.own_toast_presenting();
+        let waits = active
+            && !banner
+            && if panel {
+                // The display off and Settings opened are more than a value to put back.
+                self.pointer.hovered().and_then(QuickAction::from_widget_id).is_some_and(|action| matches!(action, QuickAction::OpenSettings | QuickAction::SleepNow))
+            } else {
+                (self.pointer.enabled && self.pointer.hovered().is_some()) || registry.press_waits(self.active_app, &self.sys)
+            };
+        let (before, kept) = (self.active_app, self.kept_settings());
+        if !waits {
+            self.take_input(ShellInput::CrownShortPress, registry);
+        }
+        let first = if waits {
+            FirstPress::Waits
+        } else if banner {
+            FirstPress::Banner
+        } else if !active {
+            FirstPress::Woke
+        } else {
+            FirstPress::Acted { before, after: self.active_app, panel, kept }
+        };
+        self.first_press = Some((first, self.sys.now_ms));
+    }
+
+    /// Put back what the first of two presses did. Nothing is put back when something else has
+    /// come to the front in the meantime.
+    fn take_back_first_press(&mut self, registry: &mut impl AppRegistry) {
+        let first = self.pending_first_press();
+        self.first_press = None;
+        let Some(FirstPress::Acted { before, after, panel, kept }) = first else {
+            return;
+        };
+        if self.power_state != PowerState::Active || self.active_app != after {
+            return;
+        }
+        self.restore_settings(kept);
+        if after != before {
+            self.open_app_internal(before, (VIEWPORT_CX, VIEWPORT_CY), registry);
+            self.transitions.finish_immediate();
+        } else if !panel {
+            registry.undo_press(before);
+        }
+        self.dirty.mark_dirty();
+    }
+
+    fn restore_settings(&mut self, kept: KeptSettings) {
+        if self.kept_settings() == kept {
+            return;
+        }
+        let (factory_depth, crown_level) = (self.sys.factory_depth, self.sys.crown_level);
+        self.sys.look_around = kept.look_around;
+        self.sys.dwell_open = kept.dwell_open;
+        self.sys.motion_full = kept.motion_full;
+        self.sys.factory_depth = kept.factory_depth;
+        self.sys.crown_level = kept.crown_level;
+        if factory_depth != kept.factory_depth {
+            self.push_outbound(ShellOutbound::ApplyHardwareSetting(HardwareSetting::FactoryDepth(kept.factory_depth)));
+        }
+        if crown_level != kept.crown_level {
+            self.push_outbound(ShellOutbound::ApplyHardwareSetting(HardwareSetting::CrownLevel(kept.crown_level)));
+        }
+        if self.settings_sync() != kept.sync {
+            self.sys.wake_mode = kept.sync.wake_mode;
+            self.sys.distance_preset = kept.sync.distance_preset;
+            self.sys.brightness = kept.sync.brightness;
+            self.sys.parallax_pct = kept.sync.parallax_pct;
+            self.sys.light_home = kept.sync.light_home;
+            self.sys.tap_sensitivity = kept.sync.tap_sensitivity;
+            self.sys.wake_angle_deg = kept.sync.wake_angle_deg;
+            self.sys.debug_hud = kept.sync.debug_hud;
+            self.push_outbound(ShellOutbound::ApplyHardwareSetting(HardwareSetting::All(kept.sync)));
+        }
+        self.push_outbound(ShellOutbound::SyncSettings(self.settings_sync()));
+    }
+
     // ========================================================================
     // Inbound Protocol Handling (`0x0F`, `0x15`, `0xF1`)
     // ========================================================================
@@ -981,6 +1158,27 @@ impl IoLocalShell {
             }
             SystemMessage::SettingsRead => {
                 self.push_outbound(ShellOutbound::SyncSettings(self.settings_sync()));
+            }
+            SystemMessage::OwnSettings(asked) => {
+                if asked != OwnSettings::default() {
+                    self.sys.look_around = asked.look_around.unwrap_or(self.sys.look_around);
+                    self.sys.motion_full = asked.motion_full.unwrap_or(self.sys.motion_full);
+                    self.sys.dwell_open = asked.hold_to_open.unwrap_or(self.sys.dwell_open);
+                    self.sys.extra_memory = asked.extra_memory.unwrap_or(self.sys.extra_memory);
+                    if let Some(level) = asked.crown_level {
+                        self.sys.crown_level = level.min(2);
+                        self.push_outbound(ShellOutbound::ApplyHardwareSetting(HardwareSetting::CrownLevel(self.sys.crown_level)));
+                    }
+                    self.dirty.mark_dirty();
+                }
+                self.push_outbound(ShellOutbound::TellOwnSettings(OwnSettings {
+                    look_around: Some(self.sys.look_around),
+                    motion_full: Some(self.sys.motion_full),
+                    crown_level: Some(self.sys.crown_level),
+                    hold_to_open: Some(self.sys.dwell_open),
+                    extra_memory: Some(self.sys.extra_memory),
+                    extra_memory_note: self.sys.extra_memory_note,
+                }));
             }
             SystemMessage::HandoffCmd(cmd) => {
                 self.handle_handoff_cmd(cmd, registry);
@@ -1080,7 +1278,8 @@ impl IoLocalShell {
 
         // Under a banner, and while the display comes on or changes apps, apps that move with
         // the head hold still.
-        self.sys.hold_still = self.toast.is_visible() || self.transitions.is_active();
+        self.sys.hold_still = self.toast.is_visible() || self.transitions.is_active() || self.wake_hold_s > 0.0;
+        self.wake_hold_s = (self.wake_hold_s - dt_s).max(0.0);
         // Whether things move: as the wearer set it, and not while walking or on a low battery.
         self.sys.motion = MotionPolicy::resolve(MotionInputs {
             setting_full: self.sys.motion_full,
@@ -1089,8 +1288,11 @@ impl IoLocalShell {
             display_on: self.should_power_display(),
         });
         if self.sys.motion == MotionPolicy::Reduced {
-            // A banner is there, or gone, at once.
+            // A banner is there, or gone, at once, and so is an app.
             self.toast.settle_now();
+            if !self.transitions.is_sleep_collapsing() {
+                self.transitions.finish_immediate();
+            }
         }
 
         // 8. Tick foreground app when awake (or finishing a sleep collapse from Active)
@@ -1686,6 +1888,7 @@ impl IoLocalShell {
         anchor: (f32, f32),
         registry: &mut impl AppRegistry,
     ) {
+        let was_off = self.power_state == PowerState::Off;
         if self.power_state != PowerState::Active {
             let was_glance = self.power_state == PowerState::Glance;
             self.power_state = PowerState::Active;
@@ -1712,13 +1915,28 @@ impl IoLocalShell {
         } else if !self.app_entered {
             registry.on_enter(target, &self.sys);
             self.app_entered = true;
-            self.transitions.start_wake_active(target);
+            self.wake_transition(target, was_off);
         } else {
-            self.transitions.start_wake_active(target);
+            self.wake_transition(target, was_off);
+        }
+        if was_off {
+            // What was in front when the display went off is not shown again on the way.
+            self.wake_transition(target, true);
         }
         self.sync_pointer_for_current_state(registry);
         self.dirty.reset();
         self.emit_status();
+    }
+
+    /// The display comes on with `app` in front. On one that was off nothing grows or fades in:
+    /// the first picture is the whole one.
+    fn wake_transition(&mut self, app: AppId, was_off: bool) {
+        if was_off {
+            self.transitions.finish_immediate();
+            self.wake_hold_s = WAKE_HOLD_S;
+        } else {
+            self.transitions.start_wake_active(app);
+        }
     }
 
     fn close_to_hub_internal(&mut self, registry: &mut impl AppRegistry) {
@@ -2015,6 +2233,9 @@ impl IoLocalShell {
                 self.push_outbound(ShellOutbound::ApplyHardwareSetting(
                     HardwareSetting::FactoryDepth(self.sys.factory_depth),
                 ));
+            }
+            SettingDelta::ToggleExtraMemory => {
+                self.sys.extra_memory = !self.sys.extra_memory;
             }
             SettingDelta::SetCrownLevel(level) => {
                 self.sys.crown_level = level.min(2);

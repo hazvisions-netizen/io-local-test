@@ -48,7 +48,9 @@ const FALLBACK_FONT_ID: u8 = 7;
 /// Caches `(font_id, char) -> (ttf_hit, advance_units)` so `measure_text` and whitespace layout
 /// never re-read `cmap`/`hmtx` from SPI NAND on subsequent frames at any font size.
 const ADV_CACHE_SLOTS: usize = 512;
-const ADV_CACHE_MASK: usize = ADV_CACHE_SLOTS - 1;
+/// The first slots are ASCII's own in the first font, one for each: two letters on one page
+/// that shared a slot had the font read again for both, in every frame.
+const ADV_ASCII_SLOTS: usize = 128;
 const ADV_SLOT_VALID: u64 = 1 << 48;
 const ADV_SLOT_TTF_HIT: u64 = 1 << 49;
 
@@ -203,6 +205,9 @@ pub struct GlyphAtlas<const W: usize, const H: usize, const SLOTS: usize> {
     frame_misses: u16,
     /// `true` if any non-empty glyph in the current frame was deferred due to budget or pinning.
     frame_deferred: bool,
+    /// The caller's clock, microseconds, and the time new glyphs took in the current frame.
+    clock_us: Option<fn() -> u32>,
+    frame_glyph_us: u32,
     scratch: RasterScratch,
 }
 
@@ -232,6 +237,8 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             max_misses_per_frame: 0,
             frame_misses: 0,
             frame_deferred: false,
+            clock_us: None,
+            frame_glyph_us: 0,
             scratch: RasterScratch::new(),
         }
     }
@@ -321,6 +328,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         } else {
             self.frame_gen = next;
         }
+        self.frame_glyph_us = 0;
         self.frame_misses = 0;
         self.frame_deferred = false;
     }
@@ -331,6 +339,51 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
     pub fn set_max_misses_per_frame(&mut self, max: u16) {
         self.max_misses_per_frame = max;
     }
+
+    /// Have the time new glyphs take measured. The clock is read only when there is one.
+    pub fn set_clock(&mut self, clock_us: fn() -> u32) {
+        self.clock_us = Some(clock_us);
+    }
+
+    /// The glyphs newly drawn in the current frame, and the time they took in microseconds.
+    pub const fn frame_new_glyphs(&self) -> (u16, u32) {
+        (self.frame_misses, self.frame_glyph_us)
+    }
+
+    /// Get one glyph ready between two frames, for a frame to come. It only ever takes a cell
+    /// nothing is in, and leaves [`Self::WARM_SPARE`] of those: nothing that was drawn is
+    /// thrown out for it. False when there is no such cell (or no font), and none will come.
+    ///
+    /// Not to be called while the GPU draws. Where the atlas is kept makes no difference here.
+    pub fn warm<D: FontData + ?Sized>(&mut self, font: Option<&TtfFont>, data: Option<&D>, ch: char, size_px: u8) -> bool {
+        let small = Self::LAYOUT.small_cap;
+        let free = self.slots[..small].iter().filter(|slot| slot.flags & SLOT_OCCUPIED == 0).count();
+        if font.is_none() || data.is_none() || free <= Self::WARM_SPARE || size_px > SMALL_MAX_SIZE_PX {
+            return false;
+        }
+        if self.hash_find(pack_key(ch, size_px, 0)).is_some() {
+            return true;
+        }
+        // The search for a cell takes the first empty one it comes to, but would take one in
+        // use before it: so it starts at an empty one. A few of the widest letters at the
+        // largest size need a large cell; with none of those empty that size is passed over.
+        let empty = |slots: &[CacheSlot]| slots.iter().position(|slot| slot.flags & SLOT_OCCUPIED == 0);
+        let large = empty(&self.slots[small..small + Self::LAYOUT.large_cap]);
+        if size_px == SMALL_MAX_SIZE_PX && large.is_none() {
+            return true;
+        }
+        self.small_hand = empty(&self.slots[..small]).unwrap_or(0);
+        self.large_hand = large.unwrap_or(self.large_hand);
+        // What the last frame counted, and whether it owes another, is not this one's to change.
+        let (max, misses, deferred, us) = (self.max_misses_per_frame, self.frame_misses, self.frame_deferred, self.frame_glyph_us);
+        self.max_misses_per_frame = 0;
+        self.get_or_rasterize_font(0, font, data, ch, size_px);
+        (self.max_misses_per_frame, self.frame_misses, self.frame_deferred, self.frame_glyph_us) = (max, misses, deferred, us);
+        true
+    }
+
+    /// The empty cells [`Self::warm`] leaves for glyphs nobody thought of.
+    pub const WARM_SPARE: usize = 24;
 
     /// Returns `true` if any non-empty glyph lookup in the current frame was deferred due to
     /// either the per-frame cold-miss budget or all cells in its bucket being frame-pinned.
@@ -380,7 +433,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         };
         let eff_id = font_id % FALLBACK_FONT_ID;
         let adv_key = pack_adv_key(ch, eff_id);
-        let idx = hash_u32(adv_key) & ADV_CACHE_MASK;
+        let idx = adv_slot(adv_key);
         let raw = self.adv_cache[idx].get();
         if (raw & ADV_SLOT_VALID) != 0 && (raw as u32) == adv_key {
             if (raw & ADV_SLOT_TTF_HIT) != 0 {
@@ -486,6 +539,8 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             };
         }
 
+        let began_us = self.clock_us.map(|clock| clock());
+
         // Check if this glyph is empty (zero-area outline) before consuming a cell,
         // resolving `hmtx`, `loca`, and the 10-byte `glyf` header only once per cache miss.
         let ttf_gid = match (font, data) {
@@ -499,7 +554,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             let scale = f.scale_for_px(size_px as f32);
             let (adv_units, _) = f.hmetrics(d, gid);
             let adv_key = pack_adv_key(ch, effective_font_id);
-            self.adv_cache[hash_u32(adv_key) & ADV_CACHE_MASK].set(
+            self.adv_cache[adv_slot(adv_key)].set(
                 (adv_key as u64) | ((adv_units as u64) << 32) | ADV_SLOT_VALID | ADV_SLOT_TTF_HIT,
             );
             let advance_x = adv_units as f32 * scale;
@@ -613,6 +668,9 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
         self.hash_insert(key, slot_idx);
         self.frame_misses = self.frame_misses.saturating_add(1);
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
+        if let (Some(clock), Some(began)) = (self.clock_us, began_us) {
+            self.frame_glyph_us = self.frame_glyph_us.wrapping_add(clock().wrapping_sub(began));
+        }
 
         entry
     }
@@ -631,7 +689,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
             && effective_font_id < FALLBACK_FONT_ID
         {
             let adv_key = pack_adv_key(ch, effective_font_id);
-            let idx = hash_u32(adv_key) & ADV_CACHE_MASK;
+            let idx = adv_slot(adv_key);
             let raw = self.adv_cache[idx].get();
             if (raw & ADV_SLOT_VALID) != 0 && (raw as u32) == adv_key {
                 if (raw & ADV_SLOT_TTF_HIT) != 0 {
@@ -850,6 +908,16 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
 #[inline]
 const fn pack_key(ch: char, size_px: u8, font_id: u8) -> u32 {
     (((font_id & 0x07) as u32) << 29) | ((size_px as u32) << 21) | ((ch as u32) & 0x1F_FFFF)
+}
+
+/// Where the advance of the character with this key is kept.
+#[inline]
+fn adv_slot(adv_key: u32) -> usize {
+    if (adv_key as usize) < ADV_ASCII_SLOTS {
+        adv_key as usize
+    } else {
+        ADV_ASCII_SLOTS + hash_u32(adv_key) % (ADV_CACHE_SLOTS - ADV_ASCII_SLOTS)
+    }
 }
 
 /// Losslessly pack size-independent `(ch: 21 bits, font_id: 3 bits)` into a `u32`.

@@ -1,12 +1,13 @@
 //! Global nonlinear page & power-state transition director ([`TransitionDirector`]).
 //!
 //! Choreographs smooth optical waveguide transitions:
-//! - **Hub -> App (`OpenApp`)**: [`TransitionKind::SpatialZoom`] (`0.30 s`) rendering BOTH
+//! - **Hub -> App (`OpenApp`)**: [`TransitionKind::SpatialZoom`] (`0.16 s`) rendering BOTH
 //!   the outgoing Hub (gently scaling down & fading) and the incoming App (expanding smoothly
 //!   from the launch icon anchor).
-//! - **App -> Hub (`CloseApp`)**: inverse smooth shrink-back transition (`0.28 s`), shrinking
+//! - **App -> Hub (`CloseApp`)**: inverse smooth shrink-back transition (`0.12 s`), shrinking
 //!   the outgoing App back toward its launch anchor while bringing the Hub gently forward.
-//! - **Wake -> Active**: crisp optical expansion (`0.24 s`).
+//! - **Glance -> Active**: crisp optical expansion (`0.16 s`). From a display that is off there is
+//!   none: what is on it is whole in the first picture.
 //! - **Active -> Sleep (`Off`)**: smooth optical collapse (`0.24 s`), or brisk shake-damped
 //!   collapse (`0.22 s`) for unconditional `ShakeSleep`.
 
@@ -14,17 +15,22 @@ use io_local_anim::{EaseKind, TransitionKind, TransitionState, clamp01, lerp};
 use io_local_app_sdk::AppId;
 use io_local_ui::{VIEWPORT_CX, VIEWPORT_CY, VisualProps, depth};
 
-/// Duration of the Hub -> App spatial zoom transition (`0.30 s`).
-pub const OPEN_APP_DURATION_S: f32 = 0.30;
+/// Something arrives, the same for the whole system ([`io_local_ui::motion::ms::IN`]).
+const IN_S: f32 = io_local_ui::motion::ms::IN as f32 / 1000.0;
+/// Something leaves ([`io_local_ui::motion::ms::OUT`]).
+const OUT_S: f32 = io_local_ui::motion::ms::OUT as f32 / 1000.0;
 
-/// Duration of the App -> Hub inverse shrink-back transition (`0.28 s`).
-pub const CLOSE_APP_DURATION_S: f32 = 0.28;
+/// Duration of the Hub -> App spatial zoom transition.
+pub const OPEN_APP_DURATION_S: f32 = IN_S;
 
-/// Duration of the cross-app spatial switch transition (`0.26 s`).
-pub const SWITCH_APP_DURATION_S: f32 = 0.26;
+/// Duration of the App -> Hub inverse shrink-back transition.
+pub const CLOSE_APP_DURATION_S: f32 = OUT_S;
 
-/// Duration of the optical wake-to-Active expand transition (`0.24 s`).
-pub const WAKE_ACTIVE_DURATION_S: f32 = 0.24;
+/// Duration of the cross-app spatial switch transition.
+pub const SWITCH_APP_DURATION_S: f32 = IN_S;
+
+/// Duration of the optical Glance-to-Active expand transition.
+pub const WAKE_ACTIVE_DURATION_S: f32 = IN_S;
 
 /// Duration of the normal Active -> Off sleep collapse transition (`0.24 s`).
 pub const SLEEP_COLLAPSE_DURATION_S: f32 = 0.24;
@@ -38,7 +44,7 @@ pub enum ShellTransitionMode {
     /// No transition running; active view renders at full opacity and identity transform.
     #[default]
     Idle,
-    /// Opening an app from Hub (`SpatialZoom`, `0.30 s`).
+    /// Opening an app from Hub (`SpatialZoom`).
     OpenApp,
     /// Returning from an app back to Hub (inverse shrink-back).
     CloseToHub,
@@ -83,7 +89,7 @@ impl TransitionDirector {
         }
     }
 
-    /// Begin a `0.30 s` [`TransitionKind::SpatialZoom`] from `from` (typically Hub) to `to`
+    /// Begin a [`TransitionKind::SpatialZoom`] from `from` (typically Hub) to `to`
     /// anchored at `anchor` in logical viewport coordinates.
     pub fn start_open_app(&mut self, from: AppId, to: AppId, anchor: (f32, f32)) {
         let safe_anchor = sanitize_anchor(anchor);

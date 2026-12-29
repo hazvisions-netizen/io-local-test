@@ -588,15 +588,18 @@ fn cut<B: RenderBackend>(painter: &StereoPainter<'_, B>, text: &str, size: u8, w
         return out;
     }
     let dots = painter.measure_text("...", size).0;
+    // A line is as wide as its letters are together: each is measured once.
+    let mut wide = 0.0;
+    let mut letter = [0u8; 4];
     for ch in text.chars() {
         if out.len() + ch.len_utf8() + 3 > 64 {
             break;
         }
-        let _ = out.push(ch);
-        if painter.measure_text(&out, size).0 + dots > width {
-            out.pop();
+        wide += painter.measure_text(ch.encode_utf8(&mut letter), size).0;
+        if wide + dots > width {
             break;
         }
+        let _ = out.push(ch);
     }
     while out.ends_with(' ') {
         out.pop();
@@ -1073,9 +1076,11 @@ impl HomeMotion {
         }
     }
 
-    /// The dashboard has come up on a display that was off or showing something else.
-    pub fn wake(&mut self, policy: MotionPolicy) {
-        self.clock.wake(self.now, policy);
+    /// The dashboard has come up on a display that was off or showing something else. It is
+    /// whole in its first picture: the clock and a count are there to be read, not written.
+    pub fn wake(&mut self) {
+        self.clock = ClockMotion::Rest;
+        self.count = Run::REST;
         self.shown.clear();
         self.counted = false;
         self.lines = u8::MAX;
@@ -1103,9 +1108,9 @@ impl HomeMotion {
                 }
                 self.shown = home.clock.clone();
             }
-            // The count writes itself when it takes the place of a time.
+            // The count writes itself when it takes the place of a time that was showing.
             let counting = matches!(home.big, Big::Count { .. });
-            if counting && !self.counted {
+            if counting && !self.counted && self.lines != u8::MAX {
                 self.count = Run::begin(now, motion::ms::DRAW_ON, policy);
             }
             self.counted = counting;

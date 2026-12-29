@@ -4,6 +4,7 @@ import SwiftUI
 struct FirmwareUpdateView: View {
     @State private var updater = FirmwareUpdater()
     @State private var typed = ""
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Form {
@@ -33,6 +34,9 @@ struct FirmwareUpdateView: View {
                     Label("The glasses are ready for this package.", systemImage: "checkmark.circle").foregroundStyle(.green)
                 case .blocked(let problems):
                     ForEach(problems, id: \.self) { Label($0, systemImage: "xmark.circle").foregroundStyle(.orange) }
+                case .custom:
+                    Text("The glasses already run the custom firmware. This page is only for glasses on the stock firmware. Go back and use \"Update the glasses\".")
+                    Button("Go back") { dismiss() }
                 case .sending(let fraction):
                     ProgressView(value: fraction) { Text("Sending: \(Int(fraction * 100))%") }
                     if !updater.note.isEmpty { Text(updater.note).font(.footnote).foregroundStyle(.secondary) }

@@ -164,6 +164,9 @@ struct Provider {
     /// The extra memory's trial, and how many times it was asked after since a step began.
     memory: io_local_hal::psram_trial::Trial,
     memory_asked: u8,
+    /// Step 5's pattern lies there until it is asked for; the seconds it was to lie.
+    memory_lies: bool,
+    memory_want_s: u32,
 }
 
 struct RadioNote([u32; 2]);
@@ -560,7 +563,7 @@ impl DiagProvider for Provider {
     // The trial of the extra memory, with the firmware's own order and answer. Each step is done
     // by the second asking (the last by the third) and passes; there is no memory here.
     fn memory(&mut self, step: Option<u32>, release: bool, json: &mut String<192>) -> bool {
-        use io_local_hal::psram_trial::{Conditions, Found, Outcome, Step, Why};
+        use io_local_hal::psram_trial::{self, Changed, Conditions, Found, Outcome, Step, Why};
         let now = Conditions {
             since_start_ms: 100_000,
             latch: Some(true),
@@ -568,16 +571,31 @@ impl DiagProvider for Provider {
             folded: false,
             battery_pct: Some(80),
             warm: Some(false),
+            // As with the setting "Extra memory" on and checked.
+            kept: true,
         };
         let mut refused = None;
         if release {
             refused = self.memory.let_go().err();
+        } else if step == Some(psram_trial::CHECK_NOW) {
+            if self.memory.parted() {
+                self.memory_lies = false;
+                self.memory.part(Some(true));
+            } else {
+                refused = Some(Why::Order);
+            }
         } else if let Some(number) = step {
             refused = Step::from_number(number).ok_or(Why::Order).and_then(|step| self.memory.ask(step, &now)).err();
             self.memory_asked = 0;
+            if let (None, Some(ms)) = (refused, psram_trial::off_time_ms(number)) {
+                (self.memory_lies, self.memory_want_s) = (number != Step::Retain as u32, (ms / 1_000) as u32);
+            }
         } else if let Some(step) = self.memory.going() {
             self.memory_asked += 1;
-            if step != Step::All || self.memory_asked > 1 {
+            if step == Step::Retain && self.memory_lies {
+                // A longer wait: the pattern lies there until it is asked for.
+                self.memory.part(Some(false));
+            } else if step != Step::All || self.memory_asked > 1 {
                 if step == Step::Hold {
                     self.memory.hold();
                 }
@@ -585,7 +603,7 @@ impl DiagProvider for Provider {
             }
         }
         let pct = if self.memory.going().is_some() { 40 } else { 100 };
-        let found = Found { pct, kib: 65_536, wrote: 21_000, read: 9_000, bad: None };
+        let found = Found { pct, kib: 65_536, wrote: 21_000, read: 9_000, bad: None, changed: Changed::default(), off_s: 30, want_s: self.memory_want_s };
         self.memory.answer(&found, refused, json).is_ok()
     }
 
@@ -827,6 +845,7 @@ fn send_outbound(shell: &mut IoLocalShell, link: &mut LinkService, out: &mut imp
                 Business::System,
                 SystemMessage::SettingsSync(*sync).encode(&mut body).ok(),
             ),
+            ShellOutbound::TellOwnSettings(own) => (Business::System, SystemMessage::OwnSettings(*own).encode(&mut body).ok()),
             ShellOutbound::SendDashboardAction(action) => (
                 Business::AppUpdate,
                 io_local_bt::dashboard_wire::encode_action(
@@ -904,6 +923,8 @@ fn main() {
         radio_probe: 0,
         memory: io_local_hal::psram_trial::Trial::new(),
         memory_asked: 0,
+        memory_lies: false,
+        memory_want_s: 0,
         dashboard: DashboardAppRuntime::new(MemoryNor(vec![0xFF; APP_STORE_SIZE])),
         update: None,
         version: "io-local 0.1.0".into(),
@@ -913,6 +934,8 @@ fn main() {
     let mut shell = IoLocalShell::new_active(&mut apps);
     // As on the glasses: the dashboard is home, and the app menu is one press from it.
     shell.set_home(io_local_app_sdk::AppId::Dashboard, &mut apps);
+    // The extra memory checked and ready.
+    shell.system_mut().extra_memory_note = 1;
     let _ = shell.drain_outbound();
     // How long the glasses have been running: it moves only when `T` says time passes.
     let mut uptime_ms = 0u32;

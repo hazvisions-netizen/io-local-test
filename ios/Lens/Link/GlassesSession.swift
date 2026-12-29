@@ -182,7 +182,7 @@ actor GlassesSession {
 
     /// Send one frame and wait for the first frame back that `match` accepts.
     private func request(
-        _ business: RNLink.Business, _ payload: Data, sequence fixed: UInt16? = nil,
+        _ business: RNLink.Business, _ payload: Data, sequence fixed: UInt16? = nil, patience: Duration? = nil,
         match: @escaping @Sendable (RNLink.Frame) -> Bool
     ) async throws -> RNLink.Frame {
         await lock()
@@ -190,7 +190,7 @@ actor GlassesSession {
         if let failure { throw failure }
         waitID += 1
         let id = waitID
-        let timeout = timeout
+        let timeout = patience ?? timeout
         let timer = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             if !Task.isCancelled { await self?.timedOut(id) }
@@ -312,6 +312,18 @@ actor GlassesSession {
     func writeSettings(_ settings: Data) async throws -> Data {
         guard (12...13).contains(settings.count), settings.prefix(2) == Data([1, 0x03]) else { throw RNLink.Failure("Those are not glasses settings.") }
         return try await request(.system, settings, match: Self.isSettings).payload
+    }
+
+    /// The settings the glasses keep themselves (`OwnSettings`): change one, or with no change only
+    /// ask. Returns all of them as they now stand. Firmware without them does not answer.
+    func ownSettings(
+        _ change: OwnSettings.Change? = nil, patience: Duration = .seconds(3), tag: UInt8 = OwnSettings.tag
+    ) async throws -> OwnSettings {
+        let frame = try await request(.system, OwnSettings.message(change, tag: tag), patience: patience) { frame in
+            frame.business == RNLink.Business.system.rawValue && OwnSettings(frame.payload) != nil
+        }
+        guard let settings = OwnSettings(frame.payload) else { throw RNLink.Failure("The glasses did not answer.") }
+        return settings
     }
 
     /// Ask the firmware-update service something and wait for its answer of the same kind.

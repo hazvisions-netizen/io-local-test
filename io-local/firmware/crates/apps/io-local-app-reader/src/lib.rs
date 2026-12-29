@@ -274,6 +274,18 @@ pub fn roll_target_multiplier(roll_deg: f32) -> f32 {
     ReaderHeadControl::new().roll_speed_multiplier(roll_deg)
 }
 
+/// What a press can change, as it was before it.
+#[derive(Debug, Clone, Copy)]
+struct BeforePress {
+    mode: ReaderMode,
+    paused: bool,
+    head_control: ReaderHeadControl,
+    needs_pitch_calibration: bool,
+    scroll_y: f32,
+    scroll_velocity: f32,
+    roll_multiplier: f32,
+}
+
 /// Offline & BLE-streamed Chinese book reader application (`AppId::Reader`).
 #[derive(Debug, Clone)]
 pub struct ReaderApp {
@@ -314,6 +326,8 @@ pub struct ReaderApp {
     last_roll_deg: f32,
     has_imu_sample: bool,
     needs_pitch_calibration: bool,
+    /// How things were before the last press; see `undo_press`.
+    before: Option<BeforePress>,
     imu_credit_s: f32,
 
     // --- Subtle UI feedback, HUD auto-fade & BLE sync throttling ---
@@ -395,6 +409,7 @@ impl ReaderApp {
             last_roll_deg: 0.0,
             has_imu_sample: false,
             needs_pitch_calibration: false,
+            before: None,
             imu_credit_s: 0.0,
 
             recal_flash_s: 0.0,
@@ -1843,6 +1858,23 @@ impl IoLocalApp for ReaderApp {
         }
     }
 
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        false
+    }
+
+    fn undo_press(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.set_mode(before.mode);
+            self.paused = before.paused;
+            self.head_control = before.head_control;
+            self.needs_pitch_calibration = before.needs_pitch_calibration;
+            self.scroll_y = before.scroll_y;
+            self.scroll_velocity = before.scroll_velocity;
+            self.roll_multiplier = before.roll_multiplier;
+            self.mode_flash_s = 0.0;
+        }
+    }
+
     fn on_enter(&mut self, _sys: &SystemSnapshot) {
         // Lock the wearer's current comfortable head pitch on the first incoming IMU sample.
         self.needs_pitch_calibration = true;
@@ -1875,6 +1907,15 @@ impl IoLocalApp for ReaderApp {
         }
         match input {
             AppInput::CrownPress => {
+                self.before = Some(BeforePress {
+                    mode: self.mode,
+                    paused: self.paused,
+                    head_control: self.head_control,
+                    needs_pitch_calibration: self.needs_pitch_calibration,
+                    scroll_y: self.scroll_y,
+                    scroll_velocity: self.scroll_velocity,
+                    roll_multiplier: self.roll_multiplier,
+                });
                 self.set_mode(self.mode.toggle());
             }
             AppInput::TempleTap => match self.mode {

@@ -18,9 +18,10 @@ struct GlassesView: View {
 
     /// The pages reached from here. They are named so the one that is open stays open, with
     /// whatever it is in the middle of, when the phone is folded or unfolded.
-    enum Page: Hashable { case notifications, apps, maintenance }
+    enum Page: Hashable { case notifications, apps, dashboards, maintenance }
     @State private var path: [Page] = []
     @State private var hosted = HostedApps.shared
+    @State private var dashboards = DashboardLibrary.shared
 
     var body: some View {
         FoldSplit {
@@ -34,6 +35,8 @@ struct GlassesView: View {
                         pick(.notifications, symbol: "bell.badge", title: "Phone notifications", detail: link.notifications.on ? "On" : "Off")
                         Rule()
                         pick(.apps, symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
+                        Rule()
+                        pick(.dashboards, symbol: "rectangle.3.group", title: "Dashboards", detail: dashboards.line)
                         Rule()
                         pick(.maintenance, symbol: "wrench.and.screwdriver", title: "Maintenance", detail: "Firmware and the glasses' log")
                     }
@@ -56,6 +59,11 @@ struct GlassesView: View {
                             Rule()
                             NavigationLink(value: Page.apps) {
                                 RowLabel(symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
+                            }
+                            .buttonStyle(.plain)
+                            Rule()
+                            NavigationLink(value: Page.dashboards) {
+                                RowLabel(symbol: "rectangle.3.group", title: "Dashboards", detail: dashboards.line)
                             }
                             .buttonStyle(.plain)
                             Rule()
@@ -83,6 +91,7 @@ struct GlassesView: View {
                         switch page {
                         case .notifications: NotificationsView()
                         case .apps: HostedAppsView()
+                        case .dashboards: DashboardCreatorView()
                         case .maintenance: MaintenanceView()
                         }
                     }
@@ -95,6 +104,11 @@ struct GlassesView: View {
                     guard show else { return }
                     hosted.showPage = false
                     path = [.apps]
+                }
+                .onChange(of: dashboards.showPage, initial: true) { _, show in
+                    guard show else { return }
+                    dashboards.showPage = false
+                    path = [.dashboards]
                 }
                 .onChange(of: link.connected) { _, _ in Task { await load() } }
                 .refreshable { await load() }
@@ -198,6 +212,8 @@ struct GlassesView: View {
             Text("Changes reach the glasses as you make them. Setting a brightness turns off automatic brightness.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
         }
+
+        OwnSettingsSection { problem = $0 }
     }
 
     @ViewBuilder
@@ -317,6 +333,7 @@ struct GlassesView: View {
             // The phone has the glasses' one Bluetooth connection, so the desktop is not asked to use it.
             if link.connected, let current = try? await link.readSettings() { settings = current }
             picture = link.connected ? try? await link.readPicture() : nil
+            await link.readOwnSettings()
             return
         }
         guard let relay = Relay.current else {

@@ -65,7 +65,7 @@ pub use notify::{
 };
 pub use reader::{APP_TAG_READER, BookMeta, BookTextChunk, ReaderMessage, ReaderProgress};
 pub use system::{
-    CHANNEL_SYSTEM, ClockSync, GlassesStatus, HandoffCmd, PhoneState, SYSTEM_PROTO_VERSION,
+    CHANNEL_SYSTEM, ClockSync, GlassesStatus, HandoffCmd, OwnSettings, PhoneState, SYSTEM_PROTO_VERSION,
     SettingsSync, SystemMessage, WakeMode,
 };
 pub use wire::{ProtoError, Reader, Writer, str_trunc};
@@ -224,6 +224,21 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    fn the_glasses_own_settings_are_as_lens_writes_them() {
+        // `ios/Lens/Link/OwnSettings.swift` writes and reads these bytes.
+        let asks = [1, 0x07, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
+        let mut buf = [0u8; 16];
+        let n = SystemMessage::OwnSettings(OwnSettings::default()).encode(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &asks);
+        // A later revision, with a setting more: these are read, the new one is passed over.
+        let crown = SystemMessage::OwnSettings(OwnSettings { crown_level: Some(0), ..OwnSettings::default() });
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 2, 0xFF, 0xFF, 0, 0xFF, 0xFF, 0, 9]), Ok(crown));
+        // A value there is not changes nothing at all.
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 1, 0, 0xFF, 3, 0xFF, 0xFF, 0]), Err(ProtoError::InvalidTag));
+        assert_eq!(SystemMessage::decode(&[1, 0x07, 1, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0]), Err(ProtoError::InvalidTag));
+    }
+
+    #[test]
     fn system_all_messages_roundtrip() {
         let cases = [
             SystemMessage::ClockSync(ClockSync {
@@ -281,6 +296,15 @@ mod tests {
                 picture_row: 60,
             }),
             SystemMessage::SettingsRead,
+            SystemMessage::OwnSettings(OwnSettings::default()),
+            SystemMessage::OwnSettings(OwnSettings {
+                look_around: Some(false),
+                motion_full: Some(true),
+                crown_level: Some(2),
+                hold_to_open: None,
+                extra_memory: Some(true),
+                extra_memory_note: 29,
+            }),
             SystemMessage::HandoffCmd(HandoffCmd::StartNav),
             SystemMessage::HandoffCmd(HandoffCmd::StartMusic),
             SystemMessage::HandoffCmd(HandoffCmd::StartReader),

@@ -16,6 +16,7 @@ pub mod probe;
 #[cfg(test)]
 #[allow(dead_code)]
 mod psram;
+pub mod psram_keep;
 pub mod psram_trial;
 pub mod silicon;
 pub mod time;

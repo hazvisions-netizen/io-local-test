@@ -193,8 +193,12 @@ final class GlassesLink {
         try await ExtraMemory.ask(live())
     }
 
-    func memoryStep(_ step: ExtraMemory.Step, progress: @escaping @Sendable (ExtraMemory.State) -> Void) async throws -> ExtraMemory.State {
-        try await ExtraMemory.make(live(), step, note: { LinkJournal.note($0) }, progress: progress)
+    func memoryStep(_ step: ExtraMemory.Step, off: ExtraMemory.OffTime, progress: @escaping @Sendable (ExtraMemory.State) -> Void) async throws -> ExtraMemory.State {
+        try await ExtraMemory.make(live(), step, off: off, note: { LinkJournal.note($0) }, progress: progress)
+    }
+
+    func checkMemoryPattern() async throws -> ExtraMemory.State {
+        try await ExtraMemory.checkNow(live(), note: { LinkJournal.note($0) })
     }
 
     func releaseMemory() async throws -> ExtraMemory.State {
@@ -372,6 +376,7 @@ final class GlassesLink {
 
     private func ready(_ session: GlassesSession) async {
         self.session = session
+        own.connected()
         state = .connected
         readyAt = Date()
         if let status = try? await session.status() {
@@ -410,6 +415,36 @@ final class GlassesLink {
     private func live() throws -> GlassesSession {
         guard let session else { throw RNLink.Failure("The glasses are not connected.") }
         return session
+    }
+
+    /// The settings saved on the glasses themselves, as they last said them. Not kept on this phone
+    /// and never sent at a connection: the glasses are where they are right (`OwnSettings`).
+    private(set) var own = OwnSettingsShown()
+
+    /// Ask the glasses for them. Glasses that do not answer twice have none, and are not asked
+    /// again until they next connect.
+    func readOwnSettings() async {
+        guard let session, connected, own.has != false else { return }
+        for _ in 0..<(own.has == nil ? 2 : 1) {
+            let turn = own.turn
+            guard let settings = try? await session.ownSettings() else { continue }
+            if session === self.session { own.answered(settings, turn: turn) }
+            return
+        }
+        if session === self.session, connected, own.has == nil { own.unknown() }
+    }
+
+    func changeOwnSetting(_ change: OwnSettings.Change) async throws {
+        let session = try live()
+        own.changing(change)
+        let turn = own.turn
+        do {
+            let settings = try await session.ownSettings(change)
+            if session === self.session { own.answered(settings, turn: turn) }
+        } catch {
+            own.failed(turn: turn)
+            throw error
+        }
     }
 
     private static func settings(from raw: Data) -> GlassesSettings {

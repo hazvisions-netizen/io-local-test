@@ -13,7 +13,7 @@ use io_local_protocol::notify::{
 };
 use io_local_protocol::reader::{ReaderMessage, ReaderProgress};
 use io_local_protocol::system::{
-    ClockSync, HandoffCmd, PhoneState, SettingsSync, SystemMessage, WakeMode,
+    ClockSync, HandoffCmd, OwnSettings, PhoneState, SettingsSync, SystemMessage, WakeMode,
 };
 use io_local_ui::{
     DirtyTracker, HitTable, RectF, RenderBackend, StateHasher, StereoPainter, TextAlign, Tilt25D,
@@ -934,6 +934,50 @@ fn dirty_tracker_gates_gpu_once_settled_and_wakes_immediately_on_change() {
 // ============================================================================
 
 #[test]
+fn an_app_arrives_in_160_ms_and_leaves_in_120_and_a_dark_display_comes_on_whole() {
+    let took = |shell: &mut IoLocalShell, reg: &mut MockRegistry| {
+        let mut ms = 0;
+        while shell.transitions().is_active() {
+            shell.tick(0.001, reg);
+            ms += 1;
+        }
+        ms
+    };
+    let mut reg = MockRegistry::default();
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    assert!(!shell.transitions().is_active(), "whole from the first picture");
+    shell.open_settings(&mut reg);
+    assert!((159..=161).contains(&took(&mut shell, &mut reg)));
+    shell.open_menu(&mut reg);
+    assert!((119..=121).contains(&took(&mut shell, &mut reg)));
+
+    // Off and on again, by a press and by a look: whole, though another app was in front; and
+    // what follows the head waits a moment as ever.
+    shell.open_settings(&mut reg);
+    took(&mut shell, &mut reg);
+    shell.set_home(AppId::Dashboard, &mut reg);
+    for look in [false, true] {
+        shell.open_settings(&mut reg);
+        shell.sleep(false);
+        shell.tick(1.0, &mut reg);
+        assert!(!shell.should_power_display());
+        shell.handle_input(if look { ShellInput::WakeGesture } else { ShellInput::CrownFirstPress }, &mut reg);
+        shell.tick(0.001, &mut reg);
+        assert_eq!((shell.power_state(), shell.active_app()), (PowerState::Active, AppId::Dashboard));
+        assert!(!shell.transitions().is_active() && shell.system().hold_still);
+        shell.tick(0.3, &mut reg);
+        shell.tick(0.001, &mut reg);
+        assert!(!shell.system().hold_still);
+    }
+
+    // Motion reduced: at once.
+    shell.system_mut().motion_full = false;
+    shell.open_settings(&mut reg);
+    shell.tick(0.001, &mut reg);
+    assert!(!shell.transitions().is_active());
+}
+
+#[test]
 fn spatial_zoom_open_and_inverse_close_render_both_outgoing_and_incoming_apps() {
     let mut reg = MockRegistry::default();
     let mut shell = IoLocalShell::new_active(&mut reg);
@@ -941,7 +985,7 @@ fn spatial_zoom_open_and_inverse_close_render_both_outgoing_and_incoming_apps() 
 
     step_and_render(&mut shell, &mut reg, &mut backend, 25, 0.016);
 
-    // Hub emits OpenApp { Nav, anchor } -> runs 0.30s SpatialZoom
+    // Hub emits OpenApp { Nav, anchor } -> runs SpatialZoom
     reg.pending_cmd = Some(ShellCmd::OpenApp {
         app: AppId::Nav,
         anchor: (140.0, 95.0),
@@ -2668,4 +2712,48 @@ fn hold_to_open_is_off_until_switched_on() {
     reg.pending_cmd = Some(ShellCmd::UpdateSetting(SettingDelta::ToggleDwellOpen));
     shell.handle_input(ShellInput::CrownShortPress, &mut reg);
     assert!(!shell.system().dwell_open);
+}
+
+#[test]
+fn the_glasses_own_settings_are_changed_one_at_a_time_from_the_phone_and_answered_whole() {
+    let mut reg = MockRegistry::default();
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    let _ = shell.drain_outbound();
+    shell.system_mut().extra_memory_note = 2;
+    let as_they_come = OwnSettings {
+        look_around: Some(true),
+        motion_full: Some(true),
+        crown_level: Some(1),
+        hold_to_open: Some(false),
+        extra_memory: Some(true),
+        extra_memory_note: 2,
+    };
+    // Asked, nothing is changed.
+    shell.on_system_message(SystemMessage::OwnSettings(OwnSettings::default()), &mut reg);
+    assert_eq!(shell.drain_outbound().as_slice(), &[ShellOutbound::TellOwnSettings(as_they_come)]);
+    // One is changed and the others stay. The record Lens writes back is not sent for it.
+    let off = OwnSettings { look_around: Some(false), ..OwnSettings::default() };
+    shell.on_system_message(SystemMessage::OwnSettings(off), &mut reg);
+    let now = OwnSettings { look_around: Some(false), ..as_they_come };
+    assert_eq!(shell.drain_outbound().as_slice(), &[ShellOutbound::TellOwnSettings(now)]);
+    assert!(!shell.system().look_around && shell.system().motion_full);
+    // The crown is told at once.
+    let firm = OwnSettings {
+        crown_level: Some(2),
+        hold_to_open: Some(true),
+        motion_full: Some(false),
+        extra_memory: Some(false),
+        ..OwnSettings::default()
+    };
+    shell.on_system_message(SystemMessage::OwnSettings(firm), &mut reg);
+    let now = OwnSettings { look_around: Some(false), extra_memory_note: 2, ..firm };
+    assert_eq!(
+        shell.drain_outbound().as_slice(),
+        &[ShellOutbound::ApplyHardwareSetting(HardwareSetting::CrownLevel(2)), ShellOutbound::TellOwnSettings(now)]
+    );
+    assert!(shell.system().dwell_open && !shell.system().motion_full && shell.system().crown_level == 2);
+    // The record Lens writes back at each connection leaves them alone.
+    let record = shell.settings_sync();
+    shell.on_system_message(SystemMessage::SettingsSync(record), &mut reg);
+    assert!(!shell.system().look_around && shell.system().dwell_open && shell.system().crown_level == 2);
 }

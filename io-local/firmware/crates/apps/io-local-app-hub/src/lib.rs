@@ -214,6 +214,11 @@ impl IoLocalApp for HubApp {
         }
     }
 
+    /// Opening an app or a view can be taken back by the shell, which knows where from.
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        false
+    }
+
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         self.dwell = sys.dwell_open;
         self.reset_focus();

@@ -74,6 +74,16 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [$(BUNDLE_ID_PREFIX).glasses.rpk]
+          - CFBundleTypeName: Glasses dashboard
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes: [$(BUNDLE_ID_PREFIX).glasses.iodash]
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: $(BUNDLE_ID_PREFIX).glasses.iodash
+            UTTypeDescription: Glasses dashboard
+            UTTypeConformsTo: [public.json]
+            UTTypeTagSpecification:
+              public.filename-extension: [iodash]
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: $(BUNDLE_ID_PREFIX).glasses.rpk
             UTTypeDescription: Glasses app

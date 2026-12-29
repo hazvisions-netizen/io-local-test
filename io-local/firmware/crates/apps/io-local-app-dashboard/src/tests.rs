@@ -1557,6 +1557,27 @@ fn look_around_is_off_until_switched_on_and_then_a_glance_shows_what_is_beside_h
 }
 
 #[test]
+fn look_around_switched_off_from_the_phone_with_a_side_page_in_front_goes_home_and_stays() {
+    let mut glasses = Glasses::new();
+    hear(1, "c", 54000, "The Treaty of Ghent ended the War of 1812.");
+    let mut yaw = 0.0;
+    turn_head(&mut glasses, &mut yaw, 1.0, 10.0, 1.5);
+    turn_head(&mut glasses, &mut yaw, 18.0, 80.0, 0.5);
+    assert_eq!(glasses.app.look_page(), Some(look::Page::Card));
+    glasses.sys.look_around = false;
+    turn_head(&mut glasses, &mut yaw, 0.0, 1.0, 0.1);
+    assert_eq!((glasses.app.look_page(), glasses.app.look_px()), (None, 0.0));
+    let caps = glasses.app.capabilities();
+    assert!(!caps.uses_imu_spatial && !caps.continuous_render);
+    // On again: home is where the head points now, and a glance works as before.
+    glasses.sys.look_around = true;
+    turn_head(&mut glasses, &mut yaw, 0.0, 1.0, 1.0);
+    assert_eq!(glasses.app.look_page(), None);
+    turn_head(&mut glasses, &mut yaw, 18.0, 80.0, 0.5);
+    assert_eq!(glasses.app.look_page(), Some(look::Page::Card));
+}
+
+#[test]
 fn the_side_pages_hold_what_home_has_no_room_for() {
     let mut glasses = Glasses::new();
     glasses.sys.look_around = true;
@@ -1935,7 +1956,11 @@ fn what_moves_on_the_dashboard_is_not_in_what_says_it_must_be_drawn_again() {
     let mut cmds = ShellCmdQueue::new();
     glasses.app.on_enter(&glasses.sys);
     glasses.app.tick(1.0 / 60.0, &glasses.sys, &mut glasses.anim, &mut cmds);
-    // The clock is writing itself: frames are wanted, and what the page shows is the same.
+    // It comes up whole: nothing writes itself, and no frame is wanted after the first.
+    assert!(!glasses.app.capabilities().continuous_render);
+    // The minute turns. The clock rolls: frames are wanted, and what the page shows is the same.
+    glasses.sys.minute += 1;
+    glasses.app.tick(1.0 / 60.0, &glasses.sys, &mut glasses.anim, &mut cmds);
     assert!(glasses.app.capabilities().continuous_render);
     let shown = hash(&glasses.app);
     for _ in 0..40 {

@@ -697,6 +697,12 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
         self.stack[self.top]
     }
 
+    /// [`Self::current`] without a copy: this is looked at several times for every shape.
+    #[inline]
+    fn layer(&self) -> &VisualProps {
+        &self.stack[self.top]
+    }
+
     /// Return the current nesting depth (`0` at the root identity layer).
     #[inline]
     pub fn layer_depth(&self) -> usize {
@@ -804,14 +810,14 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
     /// Transform a local point `(x, y)` through the active layer's `(scale, offset)`.
     #[inline]
     pub fn transform_point(&self, x: f32, y: f32) -> (f32, f32) {
-        let cur = self.current();
+        let cur = self.layer();
         (x * cur.scale + cur.offset_x, y * cur.scale + cur.offset_y)
     }
 
     /// Transform a local [`RectF`] through the active layer's `(scale, offset)`.
     #[inline]
     pub fn transform_rect(&self, r: RectF) -> RectF {
-        let cur = self.current();
+        let cur = self.layer();
         let s = if cur.scale > 0.0 { cur.scale } else { 0.0 };
         RectF {
             x: r.x * cur.scale + cur.offset_x,
@@ -824,19 +830,20 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
     /// Compute the effective 8-bit alpha after multiplying by the active layer's `opacity`.
     #[inline]
     pub fn effective_alpha(&self, alpha: u8) -> u8 {
-        luma::scale_alpha(alpha, self.current().opacity)
+        luma::scale_alpha(alpha, self.layer().opacity)
     }
 
     #[inline]
     fn sync_backend_state(&mut self) {
-        let cur = self.current();
-        if self.synced_depth.is_nan() || libm::fabsf(self.synced_depth - cur.depth) > 1e-6 {
-            self.backend.set_depth(cur.depth);
-            self.synced_depth = cur.depth;
+        let cur = self.layer();
+        let (depth, tilt) = (cur.depth, cur.tilt);
+        if self.synced_depth.is_nan() || libm::fabsf(self.synced_depth - depth) > 1e-6 {
+            self.backend.set_depth(depth);
+            self.synced_depth = depth;
         }
-        if cur.tilt != self.synced_tilt {
-            self.backend.set_tilt(cur.tilt);
-            self.synced_tilt = cur.tilt;
+        if tilt != self.synced_tilt {
+            self.backend.set_tilt(tilt);
+            self.synced_tilt = tilt;
         }
     }
 
@@ -864,9 +871,9 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let tr = self.transform_rect(r);
-        self.backend.fill_rect(tr, radius * cur.scale, luma, a);
+        self.backend.fill_rect(tr, radius * layer_scale, luma, a);
     }
 
     /// Stroke a rounded rectangle outline transformed by the active layer.
@@ -876,10 +883,10 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let tr = self.transform_rect(r);
         self.backend
-            .stroke_rect(tr, radius * cur.scale, stroke_w * cur.scale, luma, a);
+            .stroke_rect(tr, radius * layer_scale, stroke_w * layer_scale, luma, a);
     }
 
     /// Fill a rounded rectangle with a linear gradient transformed by the active layer.
@@ -901,12 +908,12 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let tr = self.transform_rect(r);
         let tp0 = self.transform_point(p0.0, p0.1);
         let tp1 = self.transform_point(p1.0, p1.1);
         self.backend
-            .fill_linear_grad_rect(tr, radius * cur.scale, tp0, tp1, luma0, luma1, a0, a1);
+            .fill_linear_grad_rect(tr, radius * layer_scale, tp0, tp1, luma0, luma1, a0, a1);
     }
 
     /// Fill a circle transformed by the active layer.
@@ -916,9 +923,9 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let (tcx, tcy) = self.transform_point(cx, cy);
-        self.backend.fill_circle(tcx, tcy, r * cur.scale, luma, a);
+        self.backend.fill_circle(tcx, tcy, r * layer_scale, luma, a);
     }
 
     /// Stroke a circle transformed by the active layer.
@@ -936,10 +943,10 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let (tcx, tcy) = self.transform_point(cx, cy);
         self.backend
-            .stroke_circle(tcx, tcy, r * cur.scale, stroke_w * cur.scale, luma, a);
+            .stroke_circle(tcx, tcy, r * layer_scale, stroke_w * layer_scale, luma, a);
     }
 
     /// Stroke a circular arc transformed by the active layer.
@@ -960,15 +967,15 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let (tcx, tcy) = self.transform_point(cx, cy);
         self.backend.stroke_arc(
             tcx,
             tcy,
-            r * cur.scale,
+            r * layer_scale,
             start_rad,
             sweep_rad,
-            stroke_w * cur.scale,
+            stroke_w * layer_scale,
             luma,
             a,
         );
@@ -992,7 +999,7 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let (tx0, ty0) = self.transform_point(x0, y0);
         let (tx1, ty1) = self.transform_point(x1, y1);
         self.backend.stroke_line(
@@ -1000,7 +1007,7 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             ty0,
             tx1,
             ty1,
-            stroke_w * cur.scale,
+            stroke_w * layer_scale,
             round_caps,
             luma,
             a,
@@ -1014,8 +1021,8 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
-        if cur.offset_x == 0.0 && cur.offset_y == 0.0 && cur.scale == 1.0 {
+        let layer_scale = self.layer().scale;
+        if self.layer().offset_x == 0.0 && self.layer().offset_y == 0.0 && layer_scale == 1.0 {
             self.backend.fill_poly(pts, luma, a);
             return;
         }
@@ -1045,9 +1052,9 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
-        let sw = stroke_w * cur.scale;
-        if cur.offset_x == 0.0 && cur.offset_y == 0.0 && cur.scale == 1.0 {
+        let layer_scale = self.layer().scale;
+        let sw = stroke_w * layer_scale;
+        if self.layer().offset_x == 0.0 && self.layer().offset_y == 0.0 && layer_scale == 1.0 {
             self.backend.stroke_polyline(pts, sw, closed, luma, a);
             return;
         }
@@ -1103,14 +1110,14 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let (tcx, tcy) = self.transform_point(cx, cy);
         self.backend.draw_icon(
             icon,
             tcx,
             tcy,
-            size * cur.scale,
-            rot_rad + cur.tilt.roll_rad,
+            size * layer_scale,
+            rot_rad + self.layer().tilt.roll_rad,
             luma,
             a,
         );
@@ -1129,12 +1136,12 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
         align: TextAlign,
     ) {
         let a = self.effective_alpha(alpha);
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         if a == 0
             || text.is_empty()
             || size_px == 0
-            || !cur.scale.is_finite()
-            || cur.scale <= 0.0
+            || !layer_scale.is_finite()
+            || layer_scale <= 0.0
             || self.is_clip_empty()
         {
             return;
@@ -1142,7 +1149,7 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
         self.sync_backend_state();
         let (tx, ty) = self.transform_point(x, y);
         self.backend
-            .draw_text_scaled(text, tx, ty, size_px, cur.scale, luma, a, align);
+            .draw_text_scaled(text, tx, ty, size_px, layer_scale, luma, a, align);
     }
 
     /// Render text with a smooth horizontal brightness sweep transformed by the active layer.
@@ -1161,12 +1168,12 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
         align: TextAlign,
     ) {
         let a = self.effective_alpha(alpha);
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         if a == 0
             || text.is_empty()
             || size_px == 0
-            || !cur.scale.is_finite()
-            || cur.scale <= 0.0
+            || !layer_scale.is_finite()
+            || layer_scale <= 0.0
             || self.is_clip_empty()
         {
             return;
@@ -1178,9 +1185,9 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             tx,
             ty,
             size_px,
-            cur.scale,
+            layer_scale,
             clamp01(progress_01),
-            feather_px * cur.scale,
+            feather_px * layer_scale,
             bright_luma,
             dim_luma,
             a,
@@ -1208,12 +1215,12 @@ impl<'a, B: RenderBackend> StereoPainter<'a, B> {
             return;
         }
         self.sync_backend_state();
-        let cur = self.current();
+        let layer_scale = self.layer().scale;
         let (tcx, tcy) = self.transform_point(cx, cy);
         self.backend.apply_radial_dim(
             tcx,
             tcy,
-            outer_r * cur.scale,
+            outer_r * layer_scale,
             clamp01(inner_factor),
             a,
         );

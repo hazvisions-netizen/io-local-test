@@ -205,6 +205,11 @@ pub struct SystemSnapshot {
     pub factory_depth: bool,
     /// How far the crown is turned for one step: `0` Light, `1` Medium (as it comes), `2` Firm.
     pub crown_level: u8,
+    /// "Extra memory": its clock is kept on, for apps to use it. On as it comes.
+    pub extra_memory: bool,
+    /// How that stands: 0 off, 1 ready, 2 not now, 3 switched off by itself, 4 in use by the
+    /// trial's step 5, 16 and up not available (`io_local_hal::psram_keep::Keep::note`).
+    pub extra_memory_note: u8,
     /// Whether things move now: the setting, and Reduced whatever it says while the wearer
     /// walks or the battery is low. The shell keeps this; apps only read it.
     pub motion: io_local_ui::motion::MotionPolicy,
@@ -290,6 +295,8 @@ impl Default for SystemSnapshot {
             motion_full: true,
             factory_depth: false,
             crown_level: 1,
+            extra_memory: true,
+            extra_memory_note: 0,
             motion: io_local_ui::motion::MotionPolicy::Full,
             speech_level: 0,
             compass_deg: None,
@@ -396,6 +403,7 @@ pub enum SettingDelta {
     ToggleDwellOpen,
     ToggleMotion,
     ToggleFactoryDepth,
+    ToggleExtraMemory,
     SetCrownLevel(u8),
     ToggleDebugHud,
     SetDebugHud(bool),
@@ -572,6 +580,18 @@ pub trait IoLocalApp {
         false
     }
 
+    /// Whether a press of the crown must wait until it is known that no second press follows
+    /// (about a third of a second), rather than act at once. True for what cannot be taken
+    /// back: something is sent, or done for good. An app that says nothing waits.
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        true
+    }
+
+    /// The press just acted on was the first of a double press, which means something else:
+    /// put things back as they were before it. The app is still the one on the display.
+    /// Called only after a press for which [`Self::press_waits`] was false.
+    fn undo_press(&mut self) {}
+
     /// Contribute visible app state into `hasher` so `DirtyTracker` skips redundant frames
     /// and sleeps GPU/display clocks whenever nothing on screen has changed.
     fn state_hash(&self, hasher: &mut StateHasher);
@@ -604,6 +624,12 @@ pub trait AppRegistry {
     fn look_in_ms(&self, _id: AppId) -> Option<u32> {
         None
     }
+    /// See [`IoLocalApp::press_waits`].
+    fn press_waits(&self, _id: AppId, _sys: &SystemSnapshot) -> bool {
+        true
+    }
+    /// See [`IoLocalApp::undo_press`].
+    fn undo_press(&mut self, _id: AppId) {}
     fn on_enter(&mut self, id: AppId, sys: &SystemSnapshot);
     fn on_exit(&mut self, id: AppId);
     fn on_input(

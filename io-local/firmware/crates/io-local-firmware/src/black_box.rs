@@ -103,7 +103,6 @@ pub fn note(what: What, more: u8) {
 
 /// Something happened that the next start must know of whatever becomes of this one: on the
 /// storage chip before this returns. For the few seconds before something that may hang.
-#[cfg(feature = "memory-trial")]
 pub fn note_at_once(what: What, more: u8) {
     note(what, more);
     let value = STATE.lock(|state| state.borrow().now.to_value());

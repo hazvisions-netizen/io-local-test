@@ -270,7 +270,7 @@ fn every_former_tile_has_a_row_and_there_are_three_new_ones() {
         assert!(labels.contains(&tile), "no row for the old tile {tile:?}");
     }
     let new: Vec<&&str> = labels.iter().filter(|label| !FORMER_TILES.contains(label)).collect();
-    assert_eq!(new, [&"Hold to open", &"Motion", &"Factory depth", &"Crown"]);
+    assert_eq!(new, [&"Hold to open", &"Motion", &"Factory depth", &"Crown", &"Extra memory"]);
     assert_eq!(labels.len(), SETTINGS_COUNT);
     // The first four are those of the approved mock-up, in its order.
     assert_eq!(labels[..4], ["Brightness", "Focus", "Look Around", "Sensitivity"]);
@@ -295,6 +295,7 @@ fn a_press_flips_each_switch() {
         (SettingRow::DebugHud, SettingDelta::ToggleDebugHud),
         (SettingRow::Motion, SettingDelta::ToggleMotion),
         (SettingRow::FactoryDepth, SettingDelta::ToggleFactoryDepth),
+        (SettingRow::ExtraMemory, SettingDelta::ToggleExtraMemory),
     ] {
         assert_eq!(row.kind(), RowKind::Switch);
         for input in [AppInput::CrownPress, AppInput::TempleTap] {
@@ -318,6 +319,17 @@ fn factory_depth_comes_off_and_says_what_it_is() {
     rig.tick();
     assert!(rig.draw().text("On").is_some());
     assert_ne!(rig.hash(), off.1, "drawn again when it changes");
+}
+
+#[test]
+fn the_extra_memory_row_says_when_there_is_none() {
+    let mut rig = Rig::on(SettingRow::ExtraMemory);
+    for (on, note, said) in [(true, 1, "On"), (true, 2, "On"), (true, 28, "Not available"), (false, 28, "Off"), (false, 3, "Off")] {
+        (rig.sys.extra_memory, rig.sys.extra_memory_note) = (on, note);
+        rig.tick();
+        assert!(rig.draw().text(said).is_some(), "{on} {note}");
+    }
+    assert!(rig.draw().text("64 MB for apps, about 2 mA").is_some());
 }
 
 /// Medium as it comes; opened with a press, the crown sets Light or Firm and stops at the ends.
@@ -689,7 +701,7 @@ fn four_large_rows_with_the_chosen_one_in_brackets_and_its_value_at_the_right() 
         frame.text("Press: adjust  \u{b7}  press twice: back").map(|t| (t.0, t.2, t.3)),
         Some((118.0, 16, 187))
     );
-    assert_eq!(frame.text("2 of 14").map(|t| (t.0, t.2)), Some((484.0, 16)));
+    assert_eq!(frame.text("2 of 15").map(|t| (t.0, t.2)), Some((484.0, 16)));
 }
 
 #[test]

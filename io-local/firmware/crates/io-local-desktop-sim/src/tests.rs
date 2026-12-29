@@ -1596,9 +1596,9 @@ fn what_moves_on_the_dashboard_asks_for_frames_only_while_it_moves_and_never_wak
         }
         asked
     };
-    // The dashboard comes up: the clock writes itself for 400 ms, and then nothing is asked.
+    // The dashboard comes up over the menu in 160 ms, whole, and then nothing is asked.
     let woke = run(&mut shell, &mut apps, 60);
-    assert!((20..=45).contains(&woke), "{woke} frames as the dashboard came up");
+    assert!((9..=13).contains(&woke), "{woke} frames as the dashboard came up");
     assert_eq!(run(&mut shell, &mut apps, 120), 0, "at rest");
 
     // The minute turns: the numeral rolls for 160 ms (ten frames, and the one at rest).

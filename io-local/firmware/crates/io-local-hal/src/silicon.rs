@@ -5,7 +5,7 @@
 //! All register addresses and sequences are derived from the BEST1700 / RayNeo iO
 //! hardware specifications and remain 100% compatible with the Renode board model.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use io_local_pac::{base, cmu, modify32, read32, write32};
 
@@ -126,6 +126,7 @@ static NAND_HW_ENABLED: AtomicBool = AtomicBool::new(false);
 static PSC_DISPLAY_USERS: AtomicU16 = AtomicU16::new(0);
 static DISP_BUS_0E_USERS: AtomicU8 = AtomicU8::new(0);
 static PLL1_USERS: AtomicU16 = AtomicU16::new(0);
+static PLL1_STARTS: AtomicU32 = AtomicU32::new(0);
 static DISP_LCDC_RESET_DONE: AtomicBool = AtomicBool::new(false);
 static DISP_CLOCKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GPU_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -556,6 +557,7 @@ fn pll1_enable(user_bit: u8) {
     let mask = 1u16 << (user_bit & 15);
     let prev = critical_section::with(|_| PLL1_USERS.fetch_or(mask, Ordering::AcqRel));
     if prev == 0 {
+        PLL1_STARTS.fetch_add(1, Ordering::Relaxed);
         unsafe {
             write32(base::CMU + CMU_PLL1_EN, 0x02);
             let _ = read32(base::CMU);
@@ -612,6 +614,11 @@ pub fn release_memory_clock() {
 pub fn pll1_in_use() -> (bool, bool) {
     let users = PLL1_USERS.load(Ordering::Acquire);
     (users & 1 << PLL1_USER_DISPLAY != 0, users != 0)
+}
+
+/// How often PLL1 has been switched on since the start.
+pub fn pll1_starts() -> u32 {
+    PLL1_STARTS.load(Ordering::Relaxed)
 }
 
 /// Acquire a reference on the shared Display/GPU bus gate (`CMU +0x000/+0x038 = 0x4000`).

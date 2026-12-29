@@ -48,6 +48,10 @@ enum FirmwareInstall {
         var confirmed: Bool
         var room: Bool
 
+        /// They already run the custom firmware, which this package is not for. "iOrange" is what
+        /// builds before the firmware was renamed call themselves.
+        var custom: Bool { ["io-local", "iOrange"].contains { firmware.contains($0) } }
+
         /// Why an install must not start, in words for the wearer. Empty when it may.
         func problems(for package: FirmwarePackage) -> [String] {
             var problems: [String] = []

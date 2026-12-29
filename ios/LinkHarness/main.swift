@@ -1234,7 +1234,12 @@ await test("a whole firmware update is served to glasses that pull it, and they 
     try await link.signIn()
     let package = try FirmwarePackage(version: "Strix OS 1.0.8.22", manifest: fileList, members: files)
     let ready = try await FirmwareInstall.check(link, packageBytes: 4000)
-    try expect(ready.problems(for: package).isEmpty, "ready: \(ready)")
+    try expect(ready.problems(for: package).isEmpty && !ready.custom, "ready: \(ready)")
+    for name in ["io-local 261229.0958", "iOrange 0.1.0"] {
+        var ours = ready
+        ours.firmware = name
+        try expect(ours.custom, "\(name) taken for stock")
+    }
     let steps = Steps()
     try await FirmwareInstall.run(link, package: package, zipBytes: 4000) { steps.add($0) }
     try expect(await glasses.received == files, "the glasses hold different bytes")
@@ -1593,6 +1598,68 @@ await test("the radio trials are chosen one at a time, used by one restart, and 
     try expect(RadioCheck.refusal("soon").contains("original software"), RadioCheck.refusal("soon"))
 }
 
+await test("the glasses' own settings are read, set one at a time and read back, and the glasses' own changes show") {
+    let first = try await session.ownSettings()
+    try expect(first.lookAround && first.fullMotion && first.crown == 1 && !first.holdToOpen && first.extraMemory && first.memory == .ready, "as they come: \(first)")
+    var expected = first
+    for change in [OwnSettings.Change.lookAround(false), .fullMotion(false), .crown(2), .holdToOpen(true), .crown(0), .extraMemory(false)] {
+        expected = expected.with(change)
+        let answer = try await session.ownSettings(change)
+        let back = try await session.ownSettings()
+        try expect(answer == expected && back == expected, "after \(change): \(answer), then \(back)")
+    }
+    // What Lens puts back at a connection is another record, and leaves these alone.
+    _ = try await session.writeSettings(try await session.readSettings())
+    try expect(try await session.ownSettings() == expected, "the settings record changed them")
+
+    // Changed on the glasses: the app menu, its last item (Settings), the third row, a press.
+    await wearer("home", "press", "up", "press", "down", "down", "press")
+    expected.lookAround = true
+    try expect(try await session.ownSettings() == expected, "not what the wearer chose: \(try await session.ownSettings())")
+    for change in [OwnSettings.Change.fullMotion(true), .crown(1), .holdToOpen(false), .extraMemory(true)] { _ = try await session.ownSettings(change) }
+    try expect(try await session.ownSettings() == first, "not put back")
+    await wearer("home")
+}
+
+await test("glasses without their own settings on the link do not answer, and Lens hides the section") {
+    var shown = OwnSettingsShown()
+    try expect(shown.offered(connected: false) && !shown.usable(connected: false), "not there before the first connection")
+    shown.connected()
+    try expect(!shown.offered(connected: true), "there before the glasses said they have them")
+    do {
+        // Tag 0x7E is nothing the glasses know, as 0x07 is nothing to an older firmware.
+        _ = try await session.ownSettings(patience: .milliseconds(300), tag: 0x7E)
+        throw Failed(message: "tag 0x7E was answered")
+    } catch is RNLink.Failure {
+        shown.unknown()
+    }
+    try expect(!shown.offered(connected: true) && !shown.offered(connected: false), "shown for an older firmware")
+    // What the glasses say of the extra memory, in words.
+    let says = { (on: UInt8, note: UInt8) in OwnSettings(Data([1, 7, 1, 1, 1, 1, 0, on, note])) }
+    try expect(says(0, 1)?.memory == .off && says(0, 3)?.memory == .cutShort && says(1, 0)?.memory == .notNow && says(1, 4)?.memory == .testing, "the plain states")
+    for (note, word) in [(17, "latch"), (28, "setup"), (29, "plloff"), (32, "word"), (33, "nomark")] as [(UInt8, String)] {
+        try expect(says(1, note)?.memory == .notAvailable(word) && says(1, note)?.memoryWords?.contains("would not (") == false, "\(note)")
+    }
+    try expect(says(1, 99)?.memory == .notAvailable("99") && says(2, 0) == nil, "what this Lens does not know")
+    // The link goes on as before, and newer firmware brings the section back.
+    shown.connected()
+    let told = try await session.ownSettings()
+    shown.answered(told, turn: shown.turn)
+    try expect(shown.usable(connected: true) && shown.values == told, "\(shown)")
+    // Two quick changes: the answer to the first does not undo the second; no answer brings back what was said.
+    shown.changing(.lookAround(false))
+    let early = shown.turn
+    shown.changing(.crown(2))
+    shown.answered(told.with(.lookAround(false)), turn: early)
+    try expect(shown.values == told.with(.lookAround(false)).with(.crown(2)), "\(shown)")
+    shown.failed(turn: shown.turn)
+    try expect(shown.values == told.with(.lookAround(false)), "\(shown)")
+    // Away: still seen, not usable. Back: not usable until the glasses have said how they stand.
+    try expect(shown.offered(connected: false) && !shown.usable(connected: false), "\(shown)")
+    shown.connected()
+    try expect(shown.offered(connected: true) && !shown.usable(connected: true), "\(shown)")
+}
+
 await test("the radio and battery values are read when asked, and glasses that cannot say nothing") {
     let read = try await RadioCheck.read(session, pause: .milliseconds(5))
     try expect(read.probe == 2 && read.lines == 26, "\(read)")
@@ -1610,7 +1677,7 @@ await test("the extra memory's trial goes a step at a time, in order, and lets i
     let said = Notes()
     let note: @Sendable (String) -> Void = { said.add($0) }
     let idle = try await ExtraMemory.ask(session)
-    try expect(idle.outcomes == [.notMade, .notMade, .notMade, .notMade] && !idle.held && idle.running == nil, "\(idle)")
+    try expect(idle.outcomes == [.notMade, .notMade, .notMade, .notMade, .notMade] && !idle.held && idle.running == nil, "\(idle)")
     // Out of order: refused by the glasses, and said plainly.
     for step in [ExtraMemory.Step.hold, .words, .all] {
         do {
@@ -1636,6 +1703,25 @@ await test("the extra memory's trial goes a step at a time, in order, and lets i
     } catch let failure as RNLink.Failure {
         try expect(failure.message.contains("step 2 first"), failure.message)
     }
+    // Step 5 does without the others while the setting holds the clock, as it does here.
+    let kept = try await ExtraMemory.make(session, .retain, pause: .milliseconds(5), note: note)
+    try expect(ExtraMemory.words(kept, .retain)?.hasPrefix("Passed: all of 1 MB") == true, "\(kept)")
+    // A longer wait: Lens leaves it to the glasses, sees it going on, and has it read back.
+    let lies = try await ExtraMemory.make(session, .retain, off: .untilAsked, pause: .milliseconds(5), note: note)
+    try expect(lies.waiting && ExtraMemory.words(lies, .retain)?.contains("check it whenever") == true, "\(lies)")
+    try expect(try await ExtraMemory.ask(session).waiting, "no longer there")
+    let checked = try await ExtraMemory.checkNow(session, pause: .milliseconds(5), note: note)
+    try expect(checked.outcome(.retain) == .passed && !checked.waiting, "\(checked)")
+    do {
+        _ = try await ExtraMemory.checkNow(session, pause: .milliseconds(5), note: note)
+        throw Failed(message: "checked with nothing there")
+    } catch let failure as RNLink.Failure {
+        try expect(failure.message.contains("No pattern"), failure.message)
+    }
+    let lost = ExtraMemory.state(json: Data(#"{"ok":1,"run":0,"st":[2,2,2,2],"hold":1,"r5":2,"off":600,"want":600,"chg":12,"flip":15}"#.utf8))
+    try expect(lost.flatMap { ExtraMemory.words($0, .retain) }?.hasPrefix("Not kept: 12 of 262144 words (15 bits) changed in 10 min") == true, "\(String(describing: lost))")
+    let folded = ExtraMemory.state(json: Data(#"{"ok":1,"run":0,"st":[0,0,0,0],"hold":0,"r5":4,"w5":"folded"}"#.utf8))
+    try expect(folded.flatMap { ExtraMemory.words($0, .retain) }?.contains("folded or at rest") == true, "\(String(describing: folded))")
     let bad = ExtraMemory.state(json: Data(#"{"ok":1,"run":0,"st":[2,2,2,3],"hold":1,"pct":80,"kib":65536,"why":"word","at":"38123450"}"#.utf8))
     try expect(bad.flatMap { ExtraMemory.words($0, .all) } == "Did not pass: the word at 38123450 did not read back.", "\(String(describing: bad))")
     try expect(ExtraMemory.state(json: Data("{\"ok\":0}".utf8)) == nil, "a refusal read as an answer")
@@ -1900,6 +1986,7 @@ await test("on foot the route carries the bearing to walk and the glasses turn t
 }
 
 await hostedTests()
+await dashboardTests()
 
 running.cancel()
 log("\(passed) passed")

@@ -41,8 +41,8 @@ const AGAIN_SOON_MS: u64 = 5_000;
 const AGAIN_LATER_MS: u64 = 600_000;
 
 /// Values waiting to be written. More than this many different keys at once are not expected
-/// (there are nine keys); one more would be refused and said.
-const WAITING: usize = 9;
+/// (there are ten keys); one more would be refused and said.
+const WAITING: usize = 10;
 
 #[derive(Clone, Copy)]
 struct Waiting {
@@ -249,6 +249,25 @@ pub fn flush(why: &str) {
     }
 }
 
+/// Notes a value and writes it now: whether it is on the storage chip. For what has to be there
+/// before the next thing is done. If it is not, it waits to be written like any other.
+pub fn save_now(key: u16, value: &[u8]) -> bool {
+    set_bytes(key, value);
+    let waits = || WAITS.lock(|waits| waits.borrow().iter().any(|wait| wait.key == key));
+    for _ in 0..200 {
+        if !waits() {
+            // Written, or never noted: only what the chip gives back counts.
+            let mut back = [0u8; MAX_VALUE];
+            let len = with_store(false, |store, chip, _, _| store.get(chip, key, &mut back)).ok().flatten();
+            return len.is_some_and(|len| back[..len] == *value);
+        }
+        if !matches!(write_one(), Wrote::More) {
+            return false;
+        }
+    }
+    false
+}
+
 /// The task that writes. It waits for a change and has nothing to do until one.
 #[embassy_executor::task]
 pub async fn task() {
@@ -283,6 +302,7 @@ const KEY_MOTION: u16 = 5;
 
 fn switches(sys: &SystemSnapshot) -> u8 {
     sys.look_around as u8 | (sys.dwell_open as u8) << 1 | (sys.motion_full as u8) << 2 | (sys.factory_depth as u8) << 3
+        | (sys.extra_memory as u8) << 4
 }
 
 /// At the start, before anything is drawn: the saved switches into the shell's settings.
@@ -295,11 +315,12 @@ pub fn load_settings(sys: &mut SystemSnapshot) {
     sys.motion_full = get_bool(KEY_MOTION, sys.motion_full);
     sys.factory_depth = get_bool(key::FACTORY_DEPTH, sys.factory_depth);
     sys.crown_level = get_u8(key::CROWN_LEVEL, sys.crown_level).min(2);
+    sys.extra_memory = crate::extra_memory::load();
     CROWN.store(sys.crown_level, Relaxed);
     SWITCHES.store(switches(sys), Relaxed);
     log_println!(
-        "[SAVE] look around {}, hold to open {}, motion full {}, factory depth {}, crown {}",
-        sys.look_around as u8, sys.dwell_open as u8, sys.motion_full as u8, sys.factory_depth as u8, sys.crown_level
+        "[SAVE] look around {}, hold to open {}, motion full {}, factory depth {}, crown {}, extra memory {}",
+        sys.look_around as u8, sys.dwell_open as u8, sys.motion_full as u8, sys.factory_depth as u8, sys.crown_level, sys.extra_memory as u8
     );
 }
 
@@ -318,6 +339,10 @@ pub fn watch(sys: &SystemSnapshot) {
     }
     if (now ^ was) & 8 != 0 {
         set_bool(key::FACTORY_DEPTH, sys.factory_depth);
+    }
+    if (now ^ was) & 16 != 0 {
+        // It has more than on and off to save.
+        crate::extra_memory::switched(sys.extra_memory);
     }
     if CROWN.swap(sys.crown_level, Relaxed) != sys.crown_level {
         set_u8(key::CROWN_LEVEL, sys.crown_level);

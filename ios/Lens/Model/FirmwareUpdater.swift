@@ -13,6 +13,8 @@ final class FirmwareUpdater {
         /// Checked and allowed to install.
         case ready
         case blocked([String])
+        /// The glasses run the custom firmware already: this is not the way to update them.
+        case custom
         case sending(Double)
         case installing
         case failed(String)
@@ -77,7 +79,7 @@ final class FirmwareUpdater {
                 let ready = try await FirmwareInstall.check(session, packageBytes: info.size)
                 glasses = ready
                 let problems = ready.problems(for: package)
-                phase = problems.isEmpty ? .ready : .blocked(problems)
+                phase = ready.custom ? .custom : problems.isEmpty ? .ready : .blocked(problems)
             }
         } catch {
             phase = .failed(error.localizedDescription)

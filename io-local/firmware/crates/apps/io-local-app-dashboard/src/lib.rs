@@ -296,6 +296,27 @@ pub struct DashboardApp {
     edge: EdgeGuard,
     /// The time at the last tick, for [`Self::look_in_ms`].
     now_ms: u32,
+    /// How things were before the last press; see `undo_press`.
+    before: Before,
+}
+
+/// What a press that acts at once can change, as it was before it.
+#[derive(Debug, Clone, Default)]
+struct Before {
+    view: View,
+    menu_at: u8,
+    at: u8,
+    agent: u8,
+    option: u8,
+    scroll: u8,
+    show_actions: bool,
+    rewind: u8,
+    needs_seen: u8,
+    needs_shown: bool,
+    needs_age_s: f32,
+    sent: Option<u8>,
+    unread: u8,
+    tick_off: focus::TickOff,
 }
 
 /// "PAUSED 29m" while the phone keeps and sends nothing it hears, else nothing.
@@ -345,7 +366,42 @@ impl DashboardApp {
             policy: MotionPolicy::Full,
             edge: EdgeGuard::new(),
             now_ms: 0,
+            before: Before {
+                view: View::Glance,
+                menu_at: 0,
+                at: 0,
+                agent: 0,
+                option: 0,
+                scroll: 0,
+                show_actions: false,
+                rewind: 0,
+                needs_seen: 0,
+                needs_shown: false,
+                needs_age_s: 0.0,
+                sent: None,
+                unread: 0,
+                tick_off: focus::TickOff::new(),
+            },
         }
+    }
+
+    fn keep_before(&mut self) {
+        self.before = Before {
+            view: self.view,
+            menu_at: self.menu_at,
+            at: self.at,
+            agent: self.agent,
+            option: self.option,
+            scroll: self.scroll,
+            show_actions: self.show_actions,
+            rewind: self.rewind,
+            needs_seen: self.needs_seen,
+            needs_shown: self.needs_shown,
+            needs_age_s: self.needs_age_s,
+            sent: self.sent,
+            unread: board().unread() as u8,
+            tick_off: self.tick_off.clone(),
+        };
     }
 
     /// The crown was turned past the end of a page: whether that leaves it.
@@ -1383,15 +1439,55 @@ impl IoLocalApp for DashboardApp {
         true
     }
 
+    /// What only opens, closes or moves something here acts at once; so does ticking off a
+    /// to-do on the resting dashboard, which the phone hears of only after three seconds. What
+    /// the phone acts on waits: a question or a translation begun, a draft sent, a to-do done
+    /// in the list, an answer to an agent, a pause.
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        if self.stage() != Stage::Idle {
+            return true;
+        }
+        match self.view {
+            View::Menu => self.menu_at == MENU_PAUSE,
+            View::Todos | View::Translate | View::Ask => true,
+            View::Agent => {
+                let output = match self.open_needs() {
+                    Some(needs) => answers(&needs).len(),
+                    None => 1 + board().quick_replies().len(),
+                };
+                self.needs_changed() || self.sent.is_some() || self.option as usize != output
+            }
+            View::Glance | View::Meetings | View::Agents | View::Output | View::Notices | View::Live => false,
+        }
+    }
+
+    fn undo_press(&mut self) {
+        let before = core::mem::take(&mut self.before);
+        if self.view == View::Notices && before.view != View::Notices {
+            board_mut().unread_again(before.unread);
+        }
+        self.view = before.view;
+        self.menu_at = before.menu_at;
+        self.at = before.at;
+        self.agent = before.agent;
+        self.option = before.option;
+        self.scroll = before.scroll;
+        self.show_actions = before.show_actions;
+        self.rewind = before.rewind;
+        self.needs_seen = before.needs_seen;
+        self.needs_shown = before.needs_shown;
+        self.needs_age_s = before.needs_age_s;
+        self.sent = before.sent;
+        self.tick_off = before.tick_off;
+    }
+
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         // Always start on the dashboard, with whatever the phone last said, and ask for the rest:
         // unless the app menu asked for one of the views.
         *self = Self::new();
         self.edge.entered(sys.now_ms);
-        // The display has come on, or the dashboard has come back in front: the clock
-        // writes itself and the marks fill, once.
         self.policy = sys.motion;
-        self.moves.wake(self.policy);
+        self.moves.wake();
         self.view = match sys.launch_view {
             Some(DashboardView::Todos) => View::Todos,
             Some(DashboardView::Live) => View::Live,
@@ -1420,6 +1516,7 @@ impl IoLocalApp for DashboardApp {
         }
         if input == AppInput::CrownPress {
             self.edge.cancel();
+            self.keep_before();
         }
         match input {
             AppInput::ImuMotion { yaw_deg, yaw_rate_dps, pitch_rate_dps, .. } if self.look_on => {
@@ -1486,6 +1583,10 @@ impl IoLocalApp for DashboardApp {
         let turn = if driving && self.view == View::Glance { turn_mark(board().nav()) } else { 0 };
         let arrow = if turn != 0 { walking_arrow(board().nav(), sys) } else { None };
         self.moves.tick(dt_s, resting, card, turn, sys.speech_level, arrow, self.policy);
+        if self.look_on && !sys.look_around {
+            // Switched off from the phone, perhaps with a side page in front: back to home.
+            self.look = look::LookAround::new();
+        }
         self.look_on = sys.look_around;
         self.look.set_at_once(self.policy == MotionPolicy::Reduced);
         if self.look_on {

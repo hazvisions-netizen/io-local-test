@@ -12,7 +12,7 @@ use io_local_hal::ispi::RtcDateTime;
 use io_local_protocol::music::MusicControl;
 use io_local_protocol::notify::NotifyMessage;
 use io_local_protocol::reader::ReaderProgress;
-use io_local_protocol::system::{GlassesStatus, SettingsSync, SystemMessage};
+use io_local_protocol::system::{GlassesStatus, OwnSettings, SettingsSync, SystemMessage};
 use io_local_protocol::AppPayload;
 
 /// Unified OS event delivered to `display_ui_task` (`IoLocalShell` + `IoLocalAppSet`).
@@ -21,7 +21,10 @@ use io_local_protocol::AppPayload;
 pub enum OsEvent {
     // --- Optical crown, button & hall inputs ---
     CrownRotate(i16),
-    CrownShortPress,
+    /// A short press has ended; another may follow.
+    CrownFirstPress,
+    /// None followed.
+    CrownPressSettled,
     CrownDoubleClick,
     CrownHoldUpdate {
         holding: bool,
@@ -77,6 +80,7 @@ pub enum BleOutbound {
     RequestReaderChunk { book_id: u32, offset: u32 },
     GlassesStatus(GlassesStatus),
     SettingsSync(SettingsSync),
+    OwnSettings(OwnSettings),
     /// The microphone stream has blocks the phone has not read (`0xF3`, kind 34); `head` is
     /// the number of the next block to be finished.
     AudioReady { head: u32 },

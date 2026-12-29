@@ -29,6 +29,8 @@ pub mod motion;
 pub mod pointer;
 pub mod spatial;
 pub mod stroke;
+pub mod timing;
+pub mod warm;
 
 pub use backend::{
     MAX_LAYER_DEPTH, RectF, RenderBackend, StereoPainter, TextAlign, Tilt25D, VIEWPORT_CX,

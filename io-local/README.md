@@ -72,6 +72,7 @@ routes for cars only, so the route can be wrong for a walk.
 | Motion | Full or Reduced. With Reduced, pages change at once. Motion is also reduced while you walk and under 20% battery. | Full |
 | Factory depth | Uses the picture position that the factory stored for each eye. On my pair the picture then looks farther away. | Off |
 | Crown | Light, Medium or Firm. A firmer crown needs a larger turn for each step. | Medium |
+| Extra memory | Keeps the clock of the extra memory on while the glasses are open. It costs about 2 mA. | On |
 | About | The battery, the version and the state of the compass. | |
 | Roll Back | Goes back to the stock firmware. Press, turn to "Roll back", and press again. | |
 
@@ -89,7 +90,7 @@ the More page.
 
 Sound is kept in the part of the storage chip that the stock firmware uses for its data, blocks 465
 to 1003. io-local writes to no other block of this chip. The last four blocks hold the saved
-settings: Look Around, Hold to open, Motion, Factory depth, Crown, the compass, and the last events.
+settings: Look Around, Hold to open, Motion, Factory depth, Crown, Extra memory, the compass, and the last events.
 The write waits three seconds after a change. Nothing is written in the first 75 seconds after a
 start or during an update. The trial switches are never saved, so they are off after each start.
 
@@ -197,17 +198,26 @@ China, hosts of RayNeo and TCL, and the large Chinese clouds are always refused.
 
 ## The extra memory
 
-The glasses have memory that io-local does not use yet. Lens, Maintenance, has a trial of it in four
-steps. You start each step by hand, and each step needs the one before it.
+The glasses have 64 MB of memory that io-local does not use yet. The setting Extra memory keeps its
+clock on, so that apps can use it later. It is on as it comes.
+
+After the first 75 seconds of a start, the glasses look at the registers of the memory once and try
+six words. If something is not as expected, the memory is not available until the next start. If this
+check hangs, the next start switches the setting off. The clock is let go while the glasses are
+folded or at rest, during an update, below 10% battery, and when the batteries are too hot or too
+cold. This part is not proven on the glasses.
+
+Lens, Maintenance, has a trial of the memory in five steps. You start each step by hand.
 
 1. Read the values of the clock and the memory. This only reads.
 2. Keep the clock of the memory on.
 3. Write six words, read them, and put the old words back.
 4. Test all of it.
+5. Write a pattern, let the clock go for a time, and see if the pattern is still there.
 
-It is built. It is not proven: I have not made these steps on the glasses. An earlier trial of this
-memory hung the glasses, and only the 10-second hold of the crown brought them back. Nothing in
-io-local depends on this memory. You do not need the trial.
+Steps 1 to 4 passed on one pair. Step 5 is not proven. An earlier trial of this memory hung the
+glasses, and only the 10-second hold of the crown brought them back. Nothing in io-local depends on
+this memory. You do not need the trial.
 
 ## Build and audit a candidate
 
@@ -355,7 +365,7 @@ Built and tested on a computer, but not proven on the glasses:
 - The recovery of the link and the record of the last events.
 - The levels of the crown and the stop at the end of a page. They are new.
 - Hosted apps on the real glasses, and their effect on the battery.
-- The four steps of the extra memory.
+- The setting Extra memory, and step 5 of its trial.
 - Deep sleep with the clock stopped, and ship mode.
 
 Not covered at all:

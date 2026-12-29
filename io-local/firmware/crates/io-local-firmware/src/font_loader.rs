@@ -179,6 +179,9 @@ impl NandCacheSlot {
 
 struct NandStreamCache {
     tick: u32,
+    /// The slot of the last hit: the next read is most often from the same page, and looking
+    /// at 64 slots two kilobytes apart is slow.
+    last: usize,
     slots: [NandCacheSlot; NAND_STREAM_CACHE_SLOTS],
 }
 
@@ -186,6 +189,7 @@ impl NandStreamCache {
     const fn new() -> Self {
         Self {
             tick: 0,
+            last: 0,
             slots: [NandCacheSlot::EMPTY; NAND_STREAM_CACHE_SLOTS],
         }
     }
@@ -250,18 +254,15 @@ impl FontData for NandFontSource {
 
             // Fast path: serve from any hit inside the 64-slot × 2 KiB LRU page cache.
             let mut cache = self.cache.borrow_mut();
-            let mut hit_idx: Option<usize> = None;
-            for (i, slot) in cache.slots.iter().enumerate() {
-                if slot.valid_len > 0
+            let holds = |slot: &NandCacheSlot| {
+                slot.valid_len > 0
                     && cur >= slot.valid_start
                     && cur < slot.valid_start + slot.valid_len
-                {
-                    hit_idx = Some(i);
-                    break;
-                }
-            }
+            };
+            let hit_idx = if holds(&cache.slots[cache.last]) { Some(cache.last) } else { cache.slots.iter().position(holds) };
 
             if let Some(idx) = hit_idx {
+                cache.last = idx;
                 let tick = cache.tick.wrapping_add(1);
                 cache.tick = tick;
                 let slot = &mut cache.slots[idx];
@@ -347,6 +348,13 @@ pub enum FirmwareFontData {
     Psram(&'static [u8]),
     /// Direct streaming over SPI NAND LittleFS when PSRAM is unavailable or font > 18 MiB.
     Nand(NandFontSource),
+}
+
+impl FirmwareFontData {
+    /// Read at no cost: letters need not be got ready, nor new ones rationed so strictly.
+    pub const fn in_ram(&self) -> bool {
+        matches!(self, Self::Psram(_))
+    }
 }
 
 impl FontData for FirmwareFontData {
@@ -708,8 +716,8 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
     // `StockApplied` is a state io-local never comes to, so nothing below touches the memory.
     // The reason is not its delay line, which BOOT2 locks and then stops: it is the memory's
     // clock. That comes from PLL1, which io-local keeps on only while the display draws, and a
-    // read of the memory with PLL1 off never ends. Whether it works with PLL1 held is what the
-    // trial from Lens is to show (`extra_memory`, `io_local_hal::psram_trial`).
+    // read of the memory with PLL1 off never ends. The setting "Extra memory" holds PLL1, but only
+    // from 75 s after the start; who wants the memory asks `extra_memory::available`.
     let psram_phy_ready =
         io_local_boot::last_analog_report().state == io_local_boot::analog::AnalogState::StockApplied;
     let psram_base_ok = psram_phy_ready && probe_uncached_psram_range(64);

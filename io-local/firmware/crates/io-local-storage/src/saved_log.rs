@@ -69,6 +69,9 @@ pub mod key {
     pub const LAST_RUN: u16 = 8;
     /// How far the crown is turned for one step: one byte, 0 Light, 1 Medium, 2 Firm.
     pub const CROWN_LEVEL: u16 = 9;
+    /// "Extra memory" (its clock kept on): one byte, 0 off, 1 on, 2 on and being tried (a start
+    /// that finds this switches it off), 3 switched off by such a start. `io_local_hal::psram_keep`.
+    pub const EXTRA_MEMORY: u16 = 10;
 }
 
 const BLOCK_MAGIC: u32 = 0x5641_534F; // "OSAV"

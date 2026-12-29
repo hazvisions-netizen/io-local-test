@@ -62,7 +62,6 @@ pub fn empty() -> bool {
 
 /// Whether the batteries are as warm as the wearer is told of, or worse (or too cold): `None`
 /// until they have been read.
-#[cfg(feature = "memory-trial")]
 pub fn warm() -> Option<bool> {
     match WARM.load(Relaxed) {
         0 => None,

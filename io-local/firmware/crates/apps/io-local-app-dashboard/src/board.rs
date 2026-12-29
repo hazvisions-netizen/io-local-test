@@ -784,6 +784,14 @@ impl Board {
         }
     }
 
+    /// Notices opened by a press that is being taken back are as new as they were.
+    pub(crate) fn unread_again(&mut self, count: u8) {
+        if count > self.unread {
+            self.unread = count.min(MAX_NOTICES as u8);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub fn todos(&self) -> &[Todo] {
         &self.todos[..self.todo_list.count as usize]
     }

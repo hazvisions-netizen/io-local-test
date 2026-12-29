@@ -116,6 +116,11 @@ struct RootView: View {
         }
         .onOpenURL { link in
             // An app file from Files or the share sheet: taken in, and its page shown.
+            if link.isFileURL, link.pathExtension.lowercased() == "iodash" {
+                DashboardLibrary.shared.open(link)
+                tab = .glasses
+                return
+            }
             if link.isFileURL {
                 HostedApps.shared.open(link)
                 HostedApps.shared.showPage = true

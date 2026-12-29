@@ -67,6 +67,30 @@ impl AppRegistry for IoLocalAppSet {
         id == AppId::Dashboard && self.dashboard.go_home(sys, cmds)
     }
 
+    fn press_waits(&self, id: AppId, sys: &SystemSnapshot) -> bool {
+        match id {
+            AppId::Hub => self.hub.press_waits(sys),
+            AppId::Nav => self.nav.press_waits(sys),
+            AppId::Reader => self.reader.press_waits(sys),
+            AppId::Music => self.music.press_waits(sys),
+            AppId::Settings => self.settings.press_waits(sys),
+            AppId::Dashboard => self.dashboard.press_waits(sys),
+            AppId::Hosted => self.hosted.press_waits(sys),
+        }
+    }
+
+    fn undo_press(&mut self, id: AppId) {
+        match id {
+            AppId::Hub => self.hub.undo_press(),
+            AppId::Nav => self.nav.undo_press(),
+            AppId::Reader => self.reader.undo_press(),
+            AppId::Music => self.music.undo_press(),
+            AppId::Settings => self.settings.undo_press(),
+            AppId::Dashboard => self.dashboard.undo_press(),
+            AppId::Hosted => self.hosted.undo_press(),
+        }
+    }
+
     #[inline]
     fn capabilities(&self, id: AppId) -> AppCapabilities {
         match id {

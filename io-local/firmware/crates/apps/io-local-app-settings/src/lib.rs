@@ -29,7 +29,7 @@ use io_local_ui::{
 };
 
 /// How many rows the list has.
-pub const SETTINGS_COUNT: usize = 14;
+pub const SETTINGS_COUNT: usize = 15;
 /// How many of them are in view at once.
 pub const ROWS_IN_VIEW: usize = 4;
 
@@ -86,10 +86,12 @@ pub enum SettingRow {
     FactoryDepth = 10,
     /// How far the crown is turned for one step: Light, Medium or Firm.
     CrownFeel = 11,
+    /// "Extra memory": its clock is kept on, at a small cost.
+    ExtraMemory = 12,
     /// Batteries and link.
-    AboutSystem = 12,
+    AboutSystem = 13,
     /// Back to the stock firmware, after a second press.
-    StockRollback = 13,
+    StockRollback = 14,
 }
 
 /// Alias for [`SettingRow`].
@@ -120,6 +122,7 @@ impl SettingRow {
         Self::Motion,
         Self::FactoryDepth,
         Self::CrownFeel,
+        Self::ExtraMemory,
         Self::AboutSystem,
         Self::StockRollback,
     ];
@@ -149,6 +152,7 @@ impl SettingRow {
             Self::Motion => "Motion",
             Self::FactoryDepth => "Factory depth",
             Self::CrownFeel => "Crown",
+            Self::ExtraMemory => "Extra memory",
             Self::AboutSystem => "About",
             Self::StockRollback => "Roll Back",
         }
@@ -169,6 +173,7 @@ impl SettingRow {
             Self::Motion => MenuIcon::Motion,
             Self::FactoryDepth => MenuIcon::Focus,
             Self::CrownFeel => MenuIcon::RollBack,
+            Self::ExtraMemory => MenuIcon::Apps,
             Self::AboutSystem => MenuIcon::About,
             Self::StockRollback => MenuIcon::RollBack,
         }
@@ -182,7 +187,8 @@ impl SettingRow {
             | Self::LightHome
             | Self::DebugHud
             | Self::Motion
-            | Self::FactoryDepth => RowKind::Switch,
+            | Self::FactoryDepth
+            | Self::ExtraMemory => RowKind::Switch,
             Self::Brightness
             | Self::DistancePreset
             | Self::TapSensitivity
@@ -217,6 +223,8 @@ struct Shown {
     motion_full: bool,
     factory_depth: bool,
     crown_level: u8,
+    extra_memory: bool,
+    extra_memory_note: u8,
     debug_hud: bool,
     ble_connected: bool,
     font_ready: bool,
@@ -240,6 +248,8 @@ impl Shown {
             motion_full: sys.motion_full,
             factory_depth: sys.factory_depth,
             crown_level: sys.crown_level,
+            extra_memory: sys.extra_memory,
+            extra_memory_note: sys.extra_memory_note,
             debug_hud: sys.debug_hud,
             ble_connected: sys.ble_connected,
             font_ready: sys.font_ready,
@@ -269,6 +279,9 @@ pub struct SettingsApp {
     rollback_idle_s: f32,
     about_show_ble: bool,
     shown: Option<Shown>,
+    /// Before the last press: the value open, Roll Back's choices open, its choice, and what
+    /// About showed. See `undo_press`.
+    before: (bool, bool, bool, bool),
     /// Where the brackets are, in rows: they glide to the row chosen.
     mark: Glide,
     /// The time, in milliseconds since the app was made, for the glide.
@@ -300,6 +313,7 @@ impl SettingsApp {
             rollback_idle_s: 0.0,
             about_show_ble: false,
             shown: None,
+            before: (false, false, false, false),
             mark: Glide::at(0.0),
             now: 0,
             part_ms: 0.0,
@@ -451,11 +465,13 @@ impl SettingsApp {
 
     /// A press or a tap on the chosen row.
     fn press(&mut self, cmds: &mut ShellCmdQueue) {
+        self.before = (self.editing, self.rollback_armed, self.rollback_chosen, self.about_show_ble);
         let setting = match self.selected_row() {
             SettingRow::LookAround => Some(SettingDelta::ToggleLookAround),
             SettingRow::HoldToOpen => Some(SettingDelta::ToggleDwellOpen),
             SettingRow::Motion => Some(SettingDelta::ToggleMotion),
             SettingRow::FactoryDepth => Some(SettingDelta::ToggleFactoryDepth),
+            SettingRow::ExtraMemory => Some(SettingDelta::ToggleExtraMemory),
             SettingRow::LightHome => Some(SettingDelta::ToggleLightHome),
             SettingRow::DebugHud => Some(SettingDelta::ToggleDebugHud),
             SettingRow::AboutSystem => {
@@ -537,6 +553,8 @@ impl SettingsApp {
             SettingRow::HoldToOpen => on_off(sys.dwell_open),
             SettingRow::DebugHud => on_off(sys.debug_hud),
             SettingRow::FactoryDepth => on_off(sys.factory_depth),
+            SettingRow::ExtraMemory if sys.extra_memory && sys.extra_memory_note >= 16 => "Not available",
+            SettingRow::ExtraMemory => on_off(sys.extra_memory),
             SettingRow::Motion => {
                 if sys.motion_full { "Full" } else { "Reduced" }
             }
@@ -570,6 +588,17 @@ impl IoLocalApp for SettingsApp {
             // A nod is a pitch of the head, and pitch moves the rows here: it confirms nothing.
             allow_nod_confirm: false,
         }
+    }
+
+    /// Roll Back's answer cannot be taken back, and the extra memory is started by its switch.
+    /// Of the rest the shell keeps what a setting was.
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        self.rollback_armed || self.selected_row() == SettingRow::ExtraMemory
+    }
+
+    fn undo_press(&mut self) {
+        (self.editing, self.rollback_armed, self.rollback_chosen, self.about_show_ble) = self.before;
+        self.rollback_idle_s = 0.0;
     }
 
     fn on_enter(&mut self, sys: &SystemSnapshot) {
@@ -689,6 +718,8 @@ impl IoLocalApp for SettingsApp {
             hasher.write_bool(shown.motion_full);
             hasher.write_bool(shown.factory_depth);
             hasher.write_u8(shown.crown_level);
+            hasher.write_bool(shown.extra_memory);
+            hasher.write_u8(shown.extra_memory_note);
             hasher.write_bool(shown.debug_hud);
             hasher.write_bool(shown.ble_connected);
             hasher.write_bool(shown.font_ready);
@@ -792,6 +823,8 @@ impl IoLocalApp for SettingsApp {
             about.as_str()
         } else if row == SettingRow::FactoryDepth {
             "On: distances as measured for this pair"
+        } else if row == SettingRow::ExtraMemory {
+            "64 MB for apps, about 2 mA"
         } else if row == SettingRow::CrownFeel {
             "How far to turn for one step"
         } else if row.kind() == RowKind::Value {

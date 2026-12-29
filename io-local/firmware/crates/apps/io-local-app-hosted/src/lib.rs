@@ -373,6 +373,13 @@ impl IoLocalApp for HostedAppHost {
         AppCapabilities::default()
     }
 
+    /// An app is given single presses and no other: the first of two would be one it was never
+    /// meant to have, and what it does on the phone cannot be taken back. Opening one tells
+    /// the phone to start it.
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        true
+    }
+
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         self.connected = sys.ble_connected;
         self.to_list();

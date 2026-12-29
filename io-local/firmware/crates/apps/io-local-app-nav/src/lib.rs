@@ -505,6 +505,20 @@ impl IoLocalApp for NavApp {
         }
     }
 
+    /// Nothing is sent. With no route a press may start the sample again.
+    fn press_waits(&self, _sys: &SystemSnapshot) -> bool {
+        self.source == NavSource::Idle
+    }
+
+    /// In Lite the press showed or put away the junction, and that is turned back. In the
+    /// others it set the view straight ahead, which is where a wearer looking ahead has it.
+    fn undo_press(&mut self) {
+        if self.mode == NavDisplayMode::Lite && self.source != NavSource::Idle {
+            self.lite_junction_preview = !self.lite_junction_preview;
+            self.banner_animating = true;
+        }
+    }
+
     fn on_enter(&mut self, _sys: &SystemSnapshot) {
         // Recenter IMU yaw reference cleanly upon entering NavApp.
         self.imu_yaw_origin_deg = None;
