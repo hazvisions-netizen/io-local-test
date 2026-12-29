@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Installs the Orange firmware package from the desktop onto the glasses, from this phone.
+/// Installs the io-local firmware package from the desktop onto the glasses, from this phone.
 struct FirmwareUpdateView: View {
     @State private var updater = FirmwareUpdater()
     @State private var typed = ""
@@ -58,7 +58,7 @@ struct FirmwareUpdateView: View {
                     }
                     .disabled(typed.lowercased() != updater.confirmation)
                 } footer: {
-                    Text("This writes the glasses' firmware. Keep the glasses awake, charging and next to this phone, and keep Lens open on this screen until they restart. It takes a while. Orange then runs once for three minutes and the glasses return to their usual firmware.")
+                    Text("This writes the glasses' firmware. Keep the glasses awake, charging and next to this phone, and keep Lens open on this screen until they restart. It takes a while. io-local then runs once for three minutes and the glasses return to their usual firmware.")
                 }
             }
         }

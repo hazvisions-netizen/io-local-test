@@ -4,9 +4,14 @@ Runs on the desktop. The Lens iPhone app and the glasses app call it over Tailsc
 server (127.0.0.1:8178) for speech-to-text and the Claude API for answers, live notes and meeting write-ups.
 
 - `server.mjs`: the whole service. Binds to 127.0.0.1:8460. Only the tailnet node's owner is answered.
+- `package.json`: `npm test` runs the tests. They use a made-up Whisper and a made-up Claude.
 - `glasses-relay.service`: the user unit. Copy it to `~/.config/systemd/user/`. It expects this repo in `~/Projects/glasses`; change the path in `ExecStart` if yours is somewhere else.
 - Meetings are stored in `~/.local/share/glasses-relay/meetings/` (one JSON file each). Audio is not kept.
-- Clean-room glasses settings and firmware state are stored in `~/.local/share/glasses-relay/glasses-control.json` (mode 600). `GET`/`PUT /api/glasses/settings` (also `/config`) reads/updates validated settings; `GET /api/glasses/firmware`, `POST .../check`, and `POST .../install` expose firmware state, read-only RNLink/BLE prechecks, and guarded installation. Installation remains locked until an audited clean-room OTA candidate and transfer transport exist.
+- Clean-room glasses settings and firmware state are stored in
+  `~/.local/share/glasses-relay/glasses-control.json` (mode 600). `GET`/`PUT /api/glasses/settings` (also
+  `/config`) reads/updates validated settings; `GET /api/glasses/firmware`, `POST .../check`, and `POST
+  .../install` expose firmware state, read-only RNLink/BLE prechecks, and guarded installation. Installation from
+  this path is locked. To install io-local, use Lens or `io-local/tools/install_trial.py`.
 
 Put it on the tailnet once (needs sudo): `sudo tailscale serve --bg --https=8460 http://127.0.0.1:8460`
 
@@ -49,6 +54,10 @@ logged and no route returns them. The log has names, scores and timings only.
 - `POST /api/proactive?known=1` and, for all-day listening, `POST /api/meetings/<id>/audio?known=1` keep
   only what a named person said. Anything else, the television included, is dropped and not kept.
 
+The glasses mark the speech that is loud enough to be the wearer's, and the phone sends the marks with the sound.
+A sentence that is plainly marked is the wearer's, whatever the voiceprint says. The relay also learns the
+wearer's voice from such sentences (`own.mjs`).
+
 The thresholds in `voices.mjs` were measured on 19 real speakers reading aloud (9 English from LibriSpeech,
 10 German from Multilingual LibriSpeech; 268 clips of 3 to 8 seconds). Against a profile made from four
 clips, no other speaker scored above 0.53 and the right speaker fell below 0.55 in 1 clip in a hundred
@@ -85,6 +94,14 @@ plain question takes no longer than before:
   answered without `timer`. Asked for by "Hey Claude" while listening all day, the timer goes to the phone
   as `timers: [...]` on its next piece of audio or sentence, beside `reminders`.
 
+"Hey Claude" is what wakes it unless another phrase is chosen in Lens: `GET /api/wake-phrase` gives `{ phrase }`,
+and `PUT` with `{ phrase }` changes it or answers 400 with the reason in `error` and keeps the old one. It is
+kept in `wake-phrase.txt` in the data folder. The rules and the matching are in `wake.mjs`. A phrase has 2 to 4
+words, letters only, at least 3 syllables and at most 32 characters, and not only everyday words. A phrase of
+your own is matched by its sound as well as its spelling, so a word that Whisper writes wrong can still count.
+"Hey", "hi" and "okay" in front count as the same word. Without one of them in front, the same words in ordinary
+talk also wake it. The matching is tested with written text only. I have not measured it with real speech.
+
 Every answer fits the 240 bytes the glasses hold. The journal has which way a question went, sizes and
 timings, never the words.
 
@@ -97,6 +114,48 @@ pane no longer shows the prompt the `id` was made from, when the agent is no lon
 `continue`, and for any answer whose key is not certain (`approvals.mjs`): a plain yes is never the option
 that stops asking, a number is pressed only in Claude Code, and other agents are answered only with a key
 their own prompt names. The journal has the agent, the pane, the kind and the choice, never the command.
+
+## Translation
+
+`POST /api/translate` takes a WAV file of one sentence and answers `{ heard, english }`. `?from=` names the
+language, such as `de`, or a conversation in two languages: `de-en`, `es-en`, `hi-en` or `mr-en`. `auto` lets the
+relay find out. `?partial=1` is the sentence so far, sent while the person is still talking.
+
+- With `from=auto` and `two=1` the relay learns the language of the other person from what they say. The wearer
+  can also name it aloud: "in German". What the wearer then says in English comes back in that language. It is
+  forgotten after ten quiet minutes, or when Translate starts again.
+- With `say=1` the answer to the wearer's English also has a say-it line: how to say it, in plain letters with
+  the stressed part in capitals, such as `GOO-ten MOR-gen`. The glasses cannot draw Hindi, Marathi or Russian
+  letters, so for those languages the say-it line is what they show.
+- Who spoke is worked out from how loud the speech was at the glasses (`own.mjs`). It is a guess. A sentence that
+  is not clear counts as the wearer's.
+
+Whisper hears the words, and Claude does the finished sentence. For a sentence so far, the relay uses Whisper's
+own English or a quicker Claude model. The relay does not keep the audio. The log has language codes, sizes and
+timings, never the words. I have not measured how good the say-it lines are in each language.
+
+## Firmware for the glasses
+
+`io-local/build-candidate.sh` puts its results where the relay looks for them. The relay does not send them to
+the glasses. Lens fetches them and does that.
+
+- `GET /api/glasses/firmware/update` gives the name, size and sums of the update for glasses that run io-local.
+  `GET .../update/payload` gives the file.
+- `GET /api/glasses/firmware/package` lists the files of the package for glasses that run stock, and `GET
+  .../package/<name>` gives one of them.
+
+The relay offers neither until the package matches an audit report that says `PASS`. `GLASSES_FIRMWARE_CANDIDATE`
+and `GLASSES_IO_LOCAL_PAYLOAD` name other folders.
+
+`POST /api/glasses-backup/next` takes the read-only backup that Lens carries from the glasses. It is kept in
+`backup/` in the data folder. It holds the pairing keys of the glasses, so keep it private. `node
+relay/tools/verify-backup.mjs` checks it. The comparison with stock's files needs RayNeo's package, unpacked
+(`GLASSES_STOCK_PACKAGE` for the relay, `--package` for the tool).
+
+## Hosted apps
+
+`GET /api/hosted-apps` lists the `.rpk` files in `build/hosted/`, and `GET /api/hosted-apps/<name>.rpk` gives
+one. `GLASSES_HOSTED_APPS` names another folder. The relay does not run them. See `examples/hosted/README.md`.
 
 ## Brought up before it is asked for
 
@@ -122,30 +181,6 @@ is never sent to Claude. The journal has counts and timings, never the lines.
   written-up days and the earlier meeting write-ups that name one of the people or carry the title's
   words. A title that says nothing ("Weekly sync") is matched by its people alone. When nothing was kept
   about it the lines are empty and Claude is not asked.
-
-## Microphone test
-
-`POST /api/mic-test?mrate=<millihertz>&how=<1|2>[&version=<firmware>][&pin=<found|high>]` takes one clip of the
-test Orange records from its microphone when Lens asks it to, as Lens fetched it: 16-bit little-endian mono
-samples, 2 MB at most (`mictest.mjs`). A test is one clip; a firmware that tried the microphones' regulator
-pin both ways sent two, posted one after the other: `pin=found` with the pin as the glasses found it,
-`pin=high` with it driven high. `mrate` is the rate the
-glasses measured (`16000123` is 16000.123 Hz); `how` is 1 when the clip was read without gaps, 2 when it may
-have them. Each is kept in `~/.local/share/glasses-relay/mic-tests/` (folder 0700, files 0600) as `<time>.wav`,
-the whole clip at the rate measured, and `<time>.json` beside it: time, seconds, rate, how, version, pin, the
-levels (min, max, mean, RMS overall and for each half second, the share of samples at the rails, zero
-crossings) and what the speech server made of it. The first 100 ms, where a microphone starts with a thump, are
-left out of what the speech server is given and out of `levels`; `levelsWhole` is the whole clip and
-`skippedMs` says how much was left out (0 for a clip under half a second). A clip more than a fifth of a
-percent from 16 kHz is resampled for the speech server only. The reply is
-`{ ok, seconds, rate, how, pin, words, speech, file, transcribed, note? }`: how many words, never which; they
-are in the JSON file and nowhere else. With the speech server away the clip is kept all the same and
-`transcribed` is false.
-
-`how=stream` is not a test clip but up to a minute of what the glasses heard while listening, as Lens gave it
-to its sentence finder: the sound the glasses kept, with silence where they recorded nothing.
-`gaps=<start>+<length>,…` (milliseconds) says where that silence is. Nothing is left out of it; the JSON has
-`perSecond` (the RMS and the largest sample of each second) as well, `gaps`, and `silentMs`.
 
 ## Sound that arrives late
 

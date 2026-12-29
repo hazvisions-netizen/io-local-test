@@ -1,14 +1,12 @@
-import AVFoundation
+import Foundation
 
-/// The microphone as one unbroken stream, for translating while someone is still talking. It
-/// keeps what has been said since the last pause, so the sentence so far can be sent again and
-/// again as it grows, and nothing is lost between one sentence and the next.
+/// The glasses' microphone as one unbroken stream, for translating while someone is still
+/// talking. It keeps what has been said since the last pause, so the sentence so far can be
+/// sent again and again as it grows, and nothing is lost between one sentence and the next.
 ///
-/// The audio arrives on the system's own audio thread, so everything here is behind a lock and
-/// none of it belongs to the main actor.
-///
-/// The sound need not be the phone's: one made with `fed` takes what the glasses' microphone
-/// heard (`GlassesEars`) through `add` and `quiet`, and cuts it into sentences the same way.
+/// The sound is what the glasses heard: `GlassesEars` gives it through `add` and `quiet`. The
+/// phone's microphone is never used. Everything here is behind a lock and none of it belongs
+/// to the main actor.
 final class LiveMicrophone: @unchecked Sendable {
     struct Moment: Sendable {
         /// Someone has spoken since the last `take()`.
@@ -28,26 +26,22 @@ final class LiveMicrophone: @unchecked Sendable {
     static let rate = 16_000.0
     /// Someone is speaking when it is this much louder (decibels) than the room has been, and
     /// louder than the quietest a voice could be. A fixed level does not work: a voice across a
-    /// table is far quieter on the phone than the wearer's own.
+    /// table is far quieter than the wearer's own.
     static let aboveRoom: Float = 9
     static let faintest: Float = -62
     /// How loud the room is with nobody talking: drops at once to anything quieter, creeps up slowly.
     private var room: Float = 0
 
-    private lazy var engine = AVAudioEngine()
-    /// Given its sound from elsewhere, and whether any is coming now.
-    private let fed: Bool
-    private var feeding = false
     private let lock = NSLock()
     private var samples: [Int16] = []
-    /// For one that is fed by the glasses: whether each sample was loud enough there to be the wearer's
-    /// (`GlassesAudio.ownQuery`). As long as `samples`; empty for the phone's own microphone.
+    /// Whether each sample was loud enough at the glasses to be the wearer's
+    /// (`GlassesAudio.ownQuery`). As long as `samples`; empty while a voice sample is kept.
     private var own: [UInt8] = []
     /// The sentence last cut: how long its file is, and whose it was, as the desktop is told.
     private var cut: (bytes: Int, own: String)?
     private var spoke = false
     private var lastLoud = 0
-    /// Off, everything heard is thrown away but the last moment: the microphone is only being held.
+    /// Off, everything heard is thrown away but the last moment.
     private var capturing = false
     /// Keeping everything, quiet stretches too: a voice sample, not a sentence.
     private var whole = false
@@ -68,56 +62,6 @@ final class LiveMicrophone: @unchecked Sendable {
         samples.removeAll(keepingCapacity: true)
         spoke = false
         lastLoud = 0
-    }
-
-    init(fed: Bool = false) {
-        self.fed = fed
-    }
-
-    /// For one that is fed: sound is coming, or has stopped coming.
-    func feeding(_ on: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        feeding = on
-    }
-
-    func start() throws {
-        guard !fed else { return feeding(true) }
-        let input = engine.inputNode
-        let from = input.outputFormat(forBus: 0)
-        guard from.sampleRate > 0, from.channelCount > 0,
-              let to = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Self.rate, channels: 1, interleaved: true)
-        else { throw RNLink.Failure("The phone's microphone is busy.") }
-        Crumbs.mark("microphone: tap, input is \(from.sampleRate) Hz x\(from.channelCount)")
-        let pipe = Pipe(to: to)
-        // No format is named for the tap: it takes whatever the microphone gives at that moment,
-        // and each buffer says what it is. Naming one that has since changed is an error iOS
-        // answers by ending the app.
-        input.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
-            guard let self, let chunk = pipe.convert(buffer) else { return }
-            self.add(chunk)
-        }
-        Crumbs.mark("microphone: starting the engine")
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            throw error
-        }
-    }
-
-    func stop() {
-        guard !fed else { return feeding(false) }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-    }
-
-    var running: Bool {
-        guard fed else { return engine.isRunning }
-        lock.lock()
-        defer { lock.unlock() }
-        return feeding
     }
 
     /// Time in which nothing was recorded because nobody spoke (the glasses leave it out): it
@@ -162,7 +106,7 @@ final class LiveMicrophone: @unchecked Sendable {
     /// Called with the lock held.
     private func keep(_ chunk: [Int16], speaking: Bool, own marks: [Bool]?) {
         // Whose each sample is goes beside it, and is cut at the front as the samples are.
-        if fed, !whole {
+        if !whole {
             for at in 0..<chunk.count {
                 let frame = at / GlassesAudio.frameSamples
                 own.append(marks.map { frame < $0.count && $0[frame] ? GlassesAudio.ownYes : GlassesAudio.ownNo } ?? GlassesAudio.ownUnknown)
@@ -220,48 +164,5 @@ final class LiveMicrophone: @unchecked Sendable {
         file.append(contentsOf: Array("data".utf8)); put32(held.count * 2)
         held.withUnsafeBufferPointer { file.append(UnsafeBufferPointer(start: UnsafeRawPointer($0.baseAddress)?.assumingMemoryBound(to: UInt8.self), count: held.count * 2)) }
         return file
-    }
-
-    /// Turns what the microphone gives into 16 kHz mono. Used only from the audio thread.
-    private final class Pipe: @unchecked Sendable {
-        private var converter: AVAudioConverter?
-        private var from: AVAudioFormat?
-        private let to: AVAudioFormat
-
-        init(to: AVAudioFormat) {
-            self.to = to
-        }
-
-        private var told = false
-
-        func convert(_ buffer: AVAudioPCMBuffer) -> [Int16]? {
-            if !told {
-                told = true
-                Crumbs.mark("microphone: first buffer, \(buffer.format.sampleRate) Hz x\(buffer.format.channelCount), \(buffer.frameLength) frames")
-            }
-            // The microphone's format is whatever this buffer says, and it can change under way.
-            if from != buffer.format {
-                from = buffer.format
-                converter = AVAudioConverter(from: buffer.format, to: to)
-            }
-            guard let converter, buffer.format.sampleRate > 0, buffer.frameLength > 0 else { return nil }
-            let room = AVAudioFrameCount(Double(buffer.frameLength) * to.sampleRate / buffer.format.sampleRate) + 32
-            guard let out = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: room) else { return nil }
-            let fed = Fed()
-            var problem: NSError?
-            converter.convert(to: out, error: &problem) { _, status in
-                if fed.done {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                fed.done = true
-                status.pointee = .haveData
-                return buffer
-            }
-            guard problem == nil, out.frameLength > 0, let data = out.int16ChannelData else { return nil }
-            return Array(UnsafeBufferPointer(start: data[0], count: Int(out.frameLength)))
-        }
-
-        private final class Fed: @unchecked Sendable { var done = false }
     }
 }

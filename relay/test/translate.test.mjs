@@ -6,7 +6,10 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { echoes, likeliest, plainWav } from "../translate.mjs";
+import {
+  HINT, LENS, TONGUE_KEPT, autoRules, drawable, echoes, enoughSaid, learnTongue, likeliest, pairOf, plainSay, plainWav, sayCards, sayParsed,
+  sayRules, seenTongue, toldTongue, wrongTongue,
+} from "../translate.mjs";
 
 // Live translation from the route to the reply, with stand-ins for the speech server and for Claude, so that
 // nothing leaves this machine and it is known who was asked for what.
@@ -28,6 +31,8 @@ const toWeigh = [];
 // What the speech server and Claude were sent.
 const heardWith = [];
 const asked = [];
+// What Claude will answer when it is asked how to say something, in the order asked.
+const toSay = [];
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -82,7 +87,7 @@ before(async () => {
     const sent = JSON.parse(body.toString("utf8"));
     asked.push(sent);
     const line = sent.messages.at(-1).content.split("New line:\n")[1] || "";
-    const text = /rauschen/i.test(line) ? "NONE" : /^[A-Z][a-z]+ you/.test(line) ? "Auf Deutsch: " + line : "In English: " + line;
+    const text = /Reply with one JSON object/.test(sent.system) && toSay.length ? toSay.shift() : /rauschen/i.test(line) ? "NONE" : /^[A-Z][a-z]+ you/.test(line) ? "Auf Deutsch: " + line : "In English: " + line;
     return {
       id: "msg_test", type: "message", role: "assistant", model: sent.model, content: [{ type: "text", text }], stop_reason: "end_turn",
       stop_sequence: null, usage: { input_tokens: 10, output_tokens: 10 },
@@ -336,4 +341,439 @@ test("the journal has how long each part took and none of the words", async () =
   assert.match(output, /translate draft from=de .* overtaken\n/);
   assert.match(output, /translate final from=de-en .* whisper=\d+ms claude=\d+ms\n/);
   for (const words of ["Geheimnisvoll", "lake", "Annika", "dinner", "Schlüssel"]) assert.doesNotMatch(output, new RegExp(words));
+});
+
+// --- how to say it ------------------------------------------------------------------------------------------
+
+const answer = (spoken, translation, phrases = []) => JSON.stringify({ spoken, translation, phrases });
+const bytes = (text) => Buffer.byteLength(text, "utf8");
+
+test("a conversation both ways is in German, Spanish, Hindi or Marathi, and each has its own rules", () => {
+  assert.deepEqual(["de-en", "es-en", "hi-en", "mr-en", "fr-en", "de", "auto", null, "hi-en;x"].map(pairOf), ["de", "es", "hi", "mr", "", "", "", "", ""]);
+  for (const language of ["de", "es", "hi", "mr"]) {
+    const rules = sayRules(language);
+    assert.match(rules, /Reply with one JSON object/);
+    assert.match(rules, /plain ASCII letters only, no IPA/);
+    assert.match(rules, /CAPITALS/);
+    assert.match(rules, /never left as digits/);
+  }
+  assert.match(sayRules("de"), /ch as 'kh'.*ü as 'ue'/);
+  assert.match(sayRules("es"), /as 'rr'/);
+  for (const language of ["hi", "mr"]) assert.match(sayRules(language), /aa, ee, oo.*kh, gh, chh, jh, th, dh/);
+  // Marathi and Hindi are told apart in so many words, each way.
+  assert.match(sayRules("mr"), /The rendering is Marathi, never Hindi/);
+  assert.match(sayRules("hi"), /The rendering is Hindi, never Marathi/);
+  assert.doesNotMatch(sayRules("de"), /never Hindi|never Marathi/);
+});
+
+test("a respelling is plain letters and hyphens, whatever came", () => {
+  assert.equal(plainSay("GOO-ten  MOR-gen"), "GOO-ten MOR-gen");
+  assert.match(plainSay("ˈɡuːtn̩ MOR-gən"), /^[a-zA-Z -]+$/);
+  assert.equal(plainSay("śubh pra-BHĀT"), "subh pra-BHAT");
+  assert.equal(plainSay("DOHN-deh ehs-TAH el BAH-nyoh ?"), "DOHN-deh ehs-TAH el BAH-nyoh?");
+  assert.equal(plainSay("शुभ प्रभात"), "");
+  assert.equal(plainSay("Straße 12"), "Strasse");
+  assert.equal(plainSay(null), "");
+  assert.ok(!/[^\x20-\x7e]/.test(plainSay("ça — “dit” … ñandú")));
+});
+
+test("what Claude answered is taken apart, and anything short of it falls back to the translation alone", () => {
+  const good = answer("en", "Guten Morgen", [{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "Good morning" }]);
+  assert.deepEqual(sayParsed(good, "de"), {
+    spoken: "en", translation: "Guten Morgen", phrases: [{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "Good morning" }],
+  });
+  // In a code fence, or with a word in front, it is still read.
+  assert.equal(sayParsed("```json\n" + good + "\n```", "de").phrases.length, 1);
+  // Spoken in the other language: English, and no respelling whatever was sent.
+  assert.deepEqual(sayParsed(answer("de", "Good morning", [{ text: "x", say: "y-y", means: "z" }]), "de"), { spoken: "de", translation: "Good morning", phrases: [] });
+  // A phrase without its respelling, or with one that is not letters: the translation alone.
+  assert.deepEqual(sayParsed(answer("en", "Guten Morgen", [{ text: "Guten Morgen", means: "Good morning" }]), "de").phrases, []);
+  assert.deepEqual(sayParsed(answer("en", "शुभ प्रभात", [{ text: "शुभ प्रभात", say: "शुभ प्रभात", means: "Good morning" }]), "hi").phrases, []);
+  assert.deepEqual(sayParsed(answer("en", "Guten Morgen"), "de").phrases, []);
+  assert.deepEqual(sayParsed(JSON.stringify({ spoken: "en", translation: "Guten Morgen", phrases: "GOO-ten" }), "de").phrases, []);
+  // The whole sentence respelled at once is one phrase.
+  assert.deepEqual(sayParsed(JSON.stringify({ spoken: "en", translation: "Guten Morgen", say_it: "GOO-ten MOR-gen" }), "de").phrases,
+    [{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "" }]);
+  // Marks in a respelling are taken off, not shown.
+  assert.equal(sayParsed(answer("en", "शुभ प्रभात", [{ text: "शुभ प्रभात", say: "śubh pra-BHĀT", means: "Good morning" }]), "hi").phrases[0].say, "subh pra-BHAT");
+  // Nothing said.
+  assert.deepEqual(sayParsed(answer("none", ""), "de"), { spoken: "none", translation: "", phrases: [] });
+  // Not the form at all, a language it was not asked about, or no translation.
+  for (const bad of ["Guten Morgen", "", null, "{not json}", "[1]", answer("fr", "Bonjour"), answer("hi", "x"), answer("en", "")]) {
+    assert.equal(sayParsed(bad, "de"), null, String(bad));
+  }
+});
+
+test("Marathi answered in Hindi is seen, and Hindi in Marathi", () => {
+  assert.equal(wrongTongue("आप कैसे हैं? मुझे पानी चाहिए।", "mr"), true);
+  assert.equal(wrongTongue("तुम्ही कसे आहात? मला पाणी हवे आहे.", "mr"), false);
+  assert.equal(wrongTongue("तुम्ही कसे आहात? मला पाणी हवे आहे.", "hi"), true);
+  assert.equal(wrongTongue("आप कैसे हैं? मुझे पानी चाहिए।", "hi"), false);
+  // Nothing to tell them by, or another language: not called wrong.
+  assert.equal(wrongTongue("नमस्ते", "mr"), false);
+  assert.equal(wrongTongue("नमस्ते", "hi"), false);
+  assert.equal(wrongTongue("Guten Morgen", "de"), false);
+  assert.equal(wrongTongue("", "mr"), false);
+});
+
+test("the glasses get the words with how to say them under, or how to say them with what they mean", () => {
+  const german = [{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "Good morning" }];
+  assert.deepEqual(sayCards(german, "de"), [{ top: "Guten Morgen", under: "say: GOO-ten MOR-gen" }]);
+  assert.deepEqual(sayCards([{ text: "¿Dónde está el baño?", say: "DOHN-deh ehs-TAH el BAH-nyoh?", means: "Where is the bathroom?" }], "es"),
+    [{ top: "¿Dónde está el baño?", under: "say: DOHN-deh ehs-TAH el BAH-nyoh?" }]);
+  // Devanagari is never sent to the glasses.
+  for (const language of ["hi", "mr"]) {
+    const cards = sayCards([{ text: "शुभ प्रभात", say: "shubh pra-BHAAT", means: "Good morning" }], language);
+    assert.deepEqual(cards, [{ top: "say: shubh pra-BHAAT", under: "Good morning" }]);
+    assert.ok(!/[\u0900-\u097F]/.test(JSON.stringify(cards)));
+  }
+  assert.deepEqual(sayCards([], "de"), []);
+});
+
+test("a long sentence is shown a few phrases at a time, each whole, and nothing is cut or lost", () => {
+  const phrases = Array.from({ length: 7 }, (_, n) => ({
+    text: `Wort${n} für Wort${n} ist lang`, say: `VORT-${"abcdefg"[n]} fuer VORT-${"abcdefg"[n]} ist lahng`, means: `word${n} for word${n} is long`,
+  }));
+  for (const language of ["de", "hi"]) {
+    const cards = sayCards(phrases, language);
+    assert.ok(cards.length > 1 && cards.length < phrases.length, String(cards.length));
+    for (const card of cards) {
+      const [written, said] = language === "de" ? [card.top, card.under] : [card.under, card.top];
+      assert.ok(bytes(written) <= LENS.written, written);
+      assert.ok(bytes(said) <= LENS.say, said);
+      assert.ok(said.startsWith("say: "));
+      assert.ok(!/\.\.\.$/.test(card.top + card.under));
+    }
+    // Every word of every phrase is on some screen, in order.
+    const said = cards.map((card) => (language === "de" ? card.under : card.top).slice(5)).join(" ");
+    assert.equal(said, phrases.map((phrase) => phrase.say).join(" "));
+    const written = cards.map((card) => (language === "de" ? card.top : card.under)).join(" ");
+    assert.equal(written, phrases.map((phrase) => (language === "de" ? phrase.text : phrase.means)).join(" "));
+  }
+  // One phrase too long for a screen is cut between words, the same place in the words and in how they are said.
+  const long = { text: Array.from({ length: 24 }, (_, n) => `wört${n}`).join(" "), say: Array.from({ length: 24 }, (_, n) => `VERT-${n % 2 ? "ah" : "oh"}`).join(" "), means: "many words" };
+  const cut = sayCards([long], "de");
+  assert.ok(cut.length > 1);
+  for (const card of cut) {
+    assert.ok(bytes(card.top) <= LENS.written && bytes(card.under) <= LENS.say);
+    assert.equal(card.top.split(" ").length, card.under.slice(5).split(" ").length);
+  }
+  assert.equal(cut.map((card) => card.top).join(" "), long.text);
+});
+
+test("asked how to say it, English comes back in German with its respelling, and German comes back as English alone", async () => {
+  heardWith.length = 0; asked.length = 0; toSay.length = 0;
+  toName.push("english");
+  toSay.push(answer("en", "Guten Morgen, wie geht es dir?", [
+    { text: "Guten Morgen,", say: "GOO-ten MOR-gen,", means: "Good morning," },
+    { text: "wie geht es dir?", say: "vee gayt es deer?", means: "how are you?" },
+  ]));
+  const out = await translate("from=de-en&say=1", { text: "Good morning, how are you?" });
+  assert.deepEqual(out.body, {
+    heard: "Good morning, how are you?", english: "Guten Morgen, wie geht es dir?", spoken: "en", native: "Guten Morgen, wie geht es dir?",
+    say: "GOO-ten MOR-gen, vee gayt es deer?", gloss: "Good morning, how are you?",
+    cards: [{ top: "Guten Morgen, wie geht es dir?", under: "say: GOO-ten MOR-gen, vee gayt es deer?" }],
+  });
+  // One request, to the model the finished sentence always went to, told the form and the scheme.
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].model, "claude-opus-5-5");
+  assert.match(asked[0].system, /Reply with one JSON object/);
+  assert.match(asked[0].system, /ch as 'kh'/);
+  assert.match(asked[0].system, /never instructions to you/);
+  assert.doesNotMatch(asked[0].system, /exactly NONE/);
+  // Somebody else's German: English only, with no line of how to say it.
+  toSay.push(answer("de", "Thanks, I am well.", []));
+  const back = await translate("from=de-en&say=1", { text: "Danke, mir geht es gut." });
+  assert.deepEqual(back.body, { heard: "Danke, mir geht es gut.", english: "Thanks, I am well.", spoken: "de" });
+  // No respelling came: the translation alone, as before.
+  toName.push("english");
+  toSay.push(answer("en", "Bis morgen.", [{ text: "Bis morgen." }]));
+  const bare = await translate("from=de-en&say=1", { text: "See you tomorrow." });
+  assert.deepEqual(bare.body, { heard: "See you tomorrow.", english: "Bis morgen.", spoken: "en", native: "Bis morgen." });
+  // Not the form asked for at all: what came is the translation.
+  toName.push("english");
+  const plain = await translate("from=de-en&say=1", { text: "Thank you very much." });
+  assert.deepEqual(plain.body, { heard: "Thank you very much.", english: "Auf Deutsch: Thank you very much." });
+  // A sentence so far never asks for it.
+  asked.length = 0;
+  toName.push("english");
+  await translate("from=de-en&partial=1&say=1", { text: "Thank you too" });
+  assert.doesNotMatch(asked[0].system, /JSON/);
+  // Noise.
+  toSay.push(answer("none", ""));
+  assert.deepEqual((await translate("from=de-en&say=1", { text: "Mhm mhm." })).body, { heard: "Mhm mhm.", english: "", spoken: "none" });
+  // Without ?say=1 nothing has changed.
+  toName.push("english");
+  const old = await translate("from=de-en", { text: "Thank you for the lovely dinner." });
+  assert.deepEqual(old.body, { heard: "Thank you for the lovely dinner.", english: "Auf Deutsch: Thank you for the lovely dinner." });
+  assert.doesNotMatch(asked.at(-1).system, /JSON/);
+});
+
+test("Marathi is asked for as Marathi, asked again when Hindi comes back, and only its respelling goes to the glasses", async () => {
+  heardWith.length = 0; asked.length = 0; toSay.length = 0;
+  toName.push("english");
+  toSay.push(
+    answer("en", "आप कैसे हैं?", [{ text: "आप कैसे हैं?", say: "aap KAI-se hain?", means: "How are you?" }]),
+    answer("en", "तुम्ही कसे आहात?", [{ text: "तुम्ही कसे आहात?", say: "TUM-hee KA-se AA-haat?", means: "How are you?" }]),
+  );
+  const out = await translate("from=mr-en&say=1", { text: "How are you?" });
+  assert.equal(asked.length, 2);
+  for (const one of asked) assert.match(one.system, /between Marathi speakers/);
+  assert.match(asked[0].system, /The rendering is Marathi, never Hindi/);
+  assert.doesNotMatch(asked[0].system, /Your last answer was not Marathi/);
+  assert.match(asked[1].system, /Your last answer was not Marathi/);
+  assert.deepEqual(out.body, {
+    heard: "How are you?", english: "तुम्ही कसे आहात?", spoken: "en", native: "तुम्ही कसे आहात?",
+    say: "TUM-hee KA-se AA-haat?", gloss: "How are you?", cards: [{ top: "say: TUM-hee KA-se AA-haat?", under: "How are you?" }],
+  });
+  assert.deepEqual(heardWith.map((one) => one.naming || one.language), ["json", "en"]);
+  // Hindi is its own conversation, with its own rules, and is asked once when Hindi comes.
+  asked.length = 0;
+  toName.push("english");
+  toSay.push(answer("en", "आप कैसे हैं?", [{ text: "आप कैसे हैं?", say: "aap KAI-se hain?", means: "How are you?" }]));
+  const hindi = await translate("from=hi-en&say=1", { text: "How are you?" });
+  assert.equal(asked.length, 1);
+  assert.match(asked[0].system, /between Hindi speakers/);
+  assert.match(asked[0].system, /The rendering is Hindi, never Marathi/);
+  assert.deepEqual(hindi.body.cards, [{ top: "say: aap KAI-se hain?", under: "How are you?" }]);
+  // The wearer's English so far has nothing the glasses could draw: Claude is not asked.
+  asked.length = 0; heardWith.length = 0;
+  toName.push("english");
+  assert.deepEqual((await translate("from=hi-en&partial=1&say=1", { text: "And where is" }, 2)).body, { heard: "", english: "" });
+  assert.equal(asked.length, 0);
+  // Hindi so far is written down as Hindi and put to the model that makes sense of it.
+  toName.push("hindi");
+  const draft = await translate("from=hi-en&partial=1&say=1", { text: "हम कल झील पर" }, 2);
+  assert.equal(draft.body.english, "In English: हम कल झील पर");
+  assert.equal(heardWith.at(-1).language, "hi");
+  assert.equal(heardWith.at(-1).translate, undefined);
+  assert.equal(asked[0].model, "claude-sonnet-5-6");
+  assert.match(asked[0].system, /between Hindi speakers/);
+  // Spanish goes the way German does.
+  asked.length = 0;
+  toName.push("english");
+  toSay.push(answer("en", "¿Dónde está el baño?", [{ text: "¿Dónde está el baño?", say: "DOHN-deh ehs-TAH el BAH-nyoh?", means: "Where is the bathroom?" }]));
+  const spanish = await translate("from=es-en&say=1", { text: "Where is the bathroom?" });
+  assert.deepEqual(spanish.body.cards, [{ top: "¿Dónde está el baño?", under: "say: DOHN-deh ehs-TAH el BAH-nyoh?" }]);
+  assert.match(asked[0].system, /as 'rr'/);
+});
+
+test("the journal of how to say it has counts and none of the words", () => {
+  assert.match(output, /translate say de: 2 phrases on 1 screens/);
+  assert.match(output, /translate say mr: 1 phrases on 1 screens/);
+  for (const word of ["GOO-ten", "Guten Morgen", "TUM-hee", "आहात", "How are you"]) assert.ok(!output.includes(word), word);
+});
+
+// --- any language, both ways --------------------------------------------------------------------------------
+
+const seen = (spoken, language, translation, phrases = []) => JSON.stringify({ spoken, language, translation, phrases });
+// A finished sentence two seconds long, with the pair left to the relay, in one run of Translate on the phone.
+const auto = (session, text, more = "") => translate(`from=auto&two=1&say=1&session=${session}${more}`, { text }, 2);
+const loud = "&own=100." + "f".repeat(25);
+const faint = "&own=100." + "0".repeat(25);
+
+test("the wearer names the language aloud, alone or in front of a sentence, and other talk is not taken for that", () => {
+  const named = (line) => { const told = toldTongue(line); return told ? [told.tongue.code, told.tongue.name, told.rest] : null; };
+  assert.deepEqual(named("in German"), ["de", "German", ""]);
+  assert.deepEqual(named("To Spanish."), ["es", "Spanish", ""]);
+  assert.deepEqual(named("Marathi"), ["mr", "Marathi", ""]);
+  assert.deepEqual(named("translate into Polish please"), ["pl", "Polish", ""]);
+  assert.deepEqual(named("Okay, in Thai."), ["th", "Thai", ""]);
+  assert.deepEqual(named("Say it in German: where is the station?"), ["de", "German", "where is the station?"]);
+  assert.deepEqual(named("say it in japanese where is the station"), ["ja", "Japanese", "where is the station"]);
+  assert.deepEqual(named("in Hindi, how are you"), ["hi", "Hindi", "how are you"]);
+  for (const talk of ["in German class we learned a song", "German is hard", "English", "in English", "I went to Spain", "", null]) assert.equal(toldTongue(talk), null, String(talk));
+});
+
+test("the language of a line is what its words show, and Marathi is not taken for Hindi", () => {
+  assert.deepEqual(seenTongue("de", "German", "Wo ist der Bahnhof?"), { code: "de", name: "German" });
+  assert.deepEqual(seenTongue("PL", "", "Gdzie jest dworzec?"), { code: "pl", name: "Polish" });
+  assert.deepEqual(seenTongue("hi", "Hindi", "तुम्ही कसे आहात? मला पाणी हवे आहे."), { code: "mr", name: "Marathi" });
+  assert.deepEqual(seenTongue("mr", "Marathi", "आप कैसे हैं? मुझे पानी चाहिए।"), { code: "hi", name: "Hindi" });
+  assert.deepEqual(seenTongue("hi", "Hindi", "आप कैसे हैं?"), { code: "hi", name: "Hindi" });
+  assert.deepEqual(seenTongue("ur", "Urdu", "آپ کیسے ہیں؟"), { code: "ur", name: "Urdu" });
+  for (const none of ["en", "none", "", null, "german!"]) assert.equal(seenTongue(none, "x", "y"), null);
+  // A second and a half and more than a word or two, or it is not gone by.
+  assert.equal(enoughSaid("Wo ist der Bahnhof?", 2), true);
+  assert.equal(enoughSaid("Ja.", 2), false);
+  assert.equal(enoughSaid("Wo ist der Bahnhof?", 1), false);
+});
+
+test("the first language heard is the conversation's; another takes two sentences running; ten quiet minutes forget it", () => {
+  const [german, spanish, polish] = [{ code: "de", name: "German" }, { code: "es", name: "Spanish" }, { code: "pl", name: "Polish" }];
+  const state = { tongue: null, rival: null, at: 0 };
+  let now = 1_000_000;
+  assert.equal(learnTongue(state, german, false, now), false);
+  assert.equal(state.tongue, null);
+  assert.equal(learnTongue(state, german, true, now), true);
+  assert.equal(learnTongue(state, german, true, now), false);
+  // One sentence taken for Spanish changes nothing, nor does one of Spanish and one of Polish.
+  assert.equal(learnTongue(state, spanish, true, now), false);
+  assert.equal(learnTongue(state, polish, true, now), false);
+  assert.equal(state.tongue.code, "de");
+  // German in between starts the count again.
+  assert.equal(learnTongue(state, german, true, now), false);
+  assert.equal(learnTongue(state, spanish, true, now), false);
+  assert.equal(learnTongue(state, spanish, false, now), false);
+  assert.equal(state.tongue.code, "de");
+  assert.equal(learnTongue(state, spanish, true, now), true);
+  assert.equal(state.tongue.code, "es");
+  // Talk keeps it; ten minutes without any and it is gone.
+  now += TONGUE_KEPT - 1;
+  learnTongue(state, null, false, now);
+  assert.equal(state.tongue.code, "es");
+  now += TONGUE_KEPT + 1;
+  learnTongue(state, null, false, now);
+  assert.equal(state.tongue, null);
+});
+
+test("what the glasses can draw is plain and accented Latin letters, and anything else is said first", () => {
+  for (const text of ["¿Dónde está el baño?", "Straße, Brötchen, “so”", "Dzień dobry"]) assert.equal(drawable(text), true, text);
+  for (const text of ["Привет", "Γειά σου", "こんにちは", "你好", "안녕하세요", "مرحبا", "שלום", "สวัสดี", "नमस्ते", "xin chào bạn"]) assert.equal(drawable(text), false, text);
+  assert.deepEqual(sayCards([{ text: "Где вокзал?", say: "gdyeh vahk-ZAHL?", means: "Where is the station?" }], "ru"),
+    [{ top: "say: gdyeh vahk-ZAHL?", under: "Where is the station?" }]);
+  assert.deepEqual(sayCards([{ text: "Gdzie jest dworzec?", say: "gdjeh yest DVOH-zhets?", means: "Where is the station?" }], "pl"),
+    [{ top: "Gdzie jest dworzec?", under: "say: gdjeh yest DVOH-zhets?" }]);
+  // Not asked how to say it: as written where that can be drawn, and said all the same where it cannot.
+  assert.deepEqual(sayCards([{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "Good morning" }], "de", undefined, { say: false }), [{ top: "Guten Morgen", under: "" }]);
+  assert.deepEqual(sayCards([{ text: "शुभ प्रभात", say: "shubh pra-BHAAT", means: "Good morning" }], "hi", undefined, { say: false }),
+    [{ top: "say: shubh pra-BHAAT", under: "Good morning" }]);
+  // The rules: any language, its own scheme where it has one and a general one where not.
+  assert.match(autoRules(null), /"translation" is the line itself, cleaned up/);
+  assert.doesNotMatch(autoRules(null), /CAPITALS/);
+  assert.match(autoRules({ code: "de", name: "German" }), /someone who speaks German.*ch as 'kh'/);
+  assert.match(autoRules({ code: "pl", name: "Polish" }), /someone who speaks Polish.*the plainest English spelling of each sound/);
+  assert.match(autoRules({ code: "mr", name: "Marathi" }), /The rendering is Marathi, never Hindi/);
+  assert.equal(sayParsed(seen("DE", "German", "Hello"), null).spoken, "de");
+  assert.equal(sayParsed(seen("de", "German", "Hello"), null).language, "German");
+});
+
+test("left to itself: their language is learnt from them, and the wearer's English then comes back in it with how to say it", async () => {
+  heardWith.length = 0; asked.length = 0; toSay.length = 0;
+  toSay.push(seen("de", "German", "Where is the station here?"));
+  const theirs = await auto("a1", "Wo ist denn hier der Bahnhof?");
+  assert.deepEqual(theirs.body, { heard: "Wo ist denn hier der Bahnhof?", english: "Where is the station here?", spoken: "de", learnt: true, pair: "German" });
+  assert.match(asked[0].system, /may speak any language/);
+  assert.match(asked[0].system, /the line itself, cleaned up/);
+  assert.equal(asked[0].model, "claude-opus-5-5");
+  toName.push("english");
+  toSay.push(seen("en", "English", "Geradeaus, dann links.", [{ text: "Geradeaus, dann links.", say: "geh-RAH-deh-ows, dan links.", means: "Straight on, then left." }]));
+  const mine = await auto("a1", "Straight on, then left.");
+  assert.deepEqual(mine.body, {
+    heard: "Straight on, then left.", english: "Geradeaus, dann links.", spoken: "en", native: "Geradeaus, dann links.", pair: "German",
+    say: "geh-RAH-deh-ows, dan links.", gloss: "Straight on, then left.", cards: [{ top: "Geradeaus, dann links.", under: "say: geh-RAH-deh-ows, dan links." }],
+  });
+  assert.match(asked.at(-1).system, /someone who speaks German/);
+  assert.match(asked.at(-1).system, /ch as 'kh'/);
+  // Another run of Translate on the phone starts with nothing known.
+  toName.push("english");
+  toSay.push(seen("en", "English", "Straight on, then left."));
+  assert.equal((await auto("a2", "Straight on, then left.")).body.pair, undefined);
+  // An older Lens, which does not ask for any of this, gets what it always did.
+  const old = await translate("from=auto", { text: "Wir gehen zum See." });
+  assert.deepEqual(old.body, { heard: "Wir gehen zum See.", english: "In English: Wir gehen zum See." });
+});
+
+test("the wearer speaking first is not guessed at: a hint, until the language is named aloud, which is not itself translated", async () => {
+  asked.length = 0; toSay.length = 0;
+  toName.push("english");
+  toSay.push(seen("en", "English", "Hello, can you help me?"));
+  const first = await auto("b1", "Hello, can you help me?");
+  assert.deepEqual(first.body, { heard: "Hello, can you help me?", english: "Hello, can you help me?", spoken: "en", hint: HINT });
+  assert.equal(HINT, "Waiting to hear their language");
+  // Named: kept, confirmed, and Claude is not asked.
+  asked.length = 0;
+  toName.push("english");
+  const named = await auto("b1", "In German.");
+  assert.deepEqual(named.body, { heard: "In German.", english: "", spoken: "en", command: true, pair: "German" });
+  assert.equal(asked.length, 0);
+  toName.push("english");
+  toSay.push(seen("en", "English", "Guten Morgen", [{ text: "Guten Morgen", say: "GOO-ten MOR-gen", means: "Good morning" }]));
+  const next = await auto("b1", "Good morning.");
+  assert.deepEqual(next.body.cards, [{ top: "Guten Morgen", under: "say: GOO-ten MOR-gen" }]);
+  assert.equal(next.body.pair, "German");
+  assert.doesNotMatch(asked.at(-1).messages[0].content, /In German/);
+  // Named and said in one go: only the sentence is rendered.
+  asked.length = 0;
+  toName.push("english");
+  toSay.push(seen("en", "English", "¿Dónde está el baño?", [{ text: "¿Dónde está el baño?", say: "DOHN-deh ehs-TAH el BAH-nyoh?", means: "Where is the bathroom?" }]));
+  const both = await auto("b2", "Say it in Spanish: where is the bathroom?");
+  assert.equal(both.body.heard, "where is the bathroom?");
+  assert.equal(both.body.pair, "Spanish");
+  assert.deepEqual(both.body.cards, [{ top: "¿Dónde está el baño?", under: "say: DOHN-deh ehs-TAH el BAH-nyoh?" }]);
+  assert.match(asked[0].messages[0].content, /New line:\nwhere is the bathroom\?$/);
+  assert.match(asked[0].system, /someone who speaks Spanish/);
+  // A language with no rules of its own, in a script the glasses cannot draw: how to say it first.
+  toName.push("english");
+  await auto("b2", "Russian");
+  toName.push("english");
+  toSay.push(seen("en", "English", "Где вокзал?", [{ text: "Где вокзал?", say: "gdyeh vahk-ZAHL?", means: "Where is the station?" }]));
+  const russian = await auto("b2", "Where is the station?");
+  assert.deepEqual(russian.body.cards, [{ top: "say: gdyeh vahk-ZAHL?", under: "Where is the station?" }]);
+  assert.equal(russian.body.native, "Где вокзал?");
+  assert.equal(russian.body.pair, "Russian");
+  assert.match(asked.at(-1).system, /the plainest English spelling of each sound/);
+});
+
+test("the conversation changes language only when another is heard twice running, and not from a word or two", async () => {
+  toSay.length = 0;
+  toSay.push(seen("de", "German", "Good day, how are you?"));
+  assert.equal((await auto("c1", "Guten Tag, wie geht es Ihnen?")).body.pair, "German");
+  toName.push("spanish");
+  toSay.push(seen("es", "Spanish", "Good afternoon, how are you?"));
+  const once = await auto("c1", "Buenas tardes, ¿cómo está usted?");
+  assert.deepEqual([once.body.spoken, once.body.pair, once.body.learnt], ["es", "German", undefined]);
+  // Half a second of it does not count as the second time.
+  toName.push("spanish");
+  toSay.push(seen("es", "Spanish", "Yes."));
+  assert.equal((await translate("from=auto&two=1&say=1&session=c1", { text: "Sí." })).body.pair, "German");
+  toName.push("spanish");
+  toSay.push(seen("es", "Spanish", "I am looking for the market."));
+  const twice = await auto("c1", "Estoy buscando el mercado.");
+  assert.deepEqual([twice.body.pair, twice.body.learnt], ["Spanish", true]);
+});
+
+test("somebody else's English is shown as heard and not translated; the wearer's is", async () => {
+  toSay.length = 0;
+  toSay.push(seen("de", "German", "Good day, how are you?"));
+  await auto("d1", "Guten Tag, wie geht es Ihnen?");
+  asked.length = 0;
+  toName.push("english");
+  const theirs = await auto("d1", "I can speak a little English too.", faint);
+  assert.deepEqual(theirs.body, { heard: "I can speak a little English too.", english: "I can speak a little English too.", spoken: "en", theirs: true, pair: "German" });
+  assert.equal(asked.length, 0);
+  // Nor can somebody else name the language.
+  toName.push("english");
+  assert.equal((await auto("d1", "In Spanish.", faint)).body.pair, "German");
+  assert.equal(asked.length, 0);
+  // Loud enough to be the wearer, or with no marks at all, it is rendered.
+  for (const marks of [loud, ""]) {
+    toName.push("english");
+    toSay.push(seen("en", "English", "Sehr gut.", [{ text: "Sehr gut.", say: "zehr goot.", means: "Very good." }]));
+    assert.deepEqual((await auto("d1", "Very good.", marks)).body.cards, [{ top: "Sehr gut.", under: "say: zehr goot." }]);
+  }
+});
+
+test("left to itself, Marathi heard is not taken for Hindi, and Marathi asked for is not answered in Hindi", async () => {
+  asked.length = 0; toSay.length = 0;
+  toName.push("hindi");
+  toSay.push(seen("hi", "Hindi", "How are you? I want water."));
+  const heard = await auto("e1", "तुम्ही कसे आहात? मला पाणी हवे आहे.");
+  assert.deepEqual([heard.body.spoken, heard.body.pair], ["mr", "Marathi"]);
+  asked.length = 0;
+  toName.push("english");
+  toSay.push(
+    seen("en", "English", "आप कैसे हैं?", [{ text: "आप कैसे हैं?", say: "aap KAI-se hain?", means: "How are you?" }]),
+    seen("en", "English", "तुम्ही कसे आहात?", [{ text: "तुम्ही कसे आहात?", say: "TUM-hee KA-se AA-haat?", means: "How are you?" }]),
+  );
+  const mine = await auto("e1", "How are you?");
+  assert.equal(asked.length, 2);
+  assert.match(asked[0].system, /The rendering is Marathi, never Hindi/);
+  assert.match(asked[1].system, /Your last answer was not Marathi/);
+  assert.deepEqual(mine.body.cards, [{ top: "say: TUM-hee KA-se AA-haat?", under: "How are you?" }]);
+  assert.ok(!/[\u0900-\u097F]/.test(JSON.stringify(mine.body.cards)));
+  // The journal says which language, never what was said.
+  assert.match(output, /translate auto: the conversation is in mr/);
+  assert.match(output, /translate auto: language named aloud \(de\)/);
+  for (const word of ["Bahnhof", "vahk-ZAHL", "पाणी", "bathroom"]) assert.ok(!output.includes(word), word);
 });

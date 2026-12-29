@@ -1,7 +1,7 @@
 import Foundation
 
 /// What the driving screen on the glasses is given. `text` empty means no route is running.
-/// The other half of this is `FIELD_NAV*` in `orange-bt/src/dashboard_wire.rs`.
+/// The other half of this is `FIELD_NAV*` in `io-local-bt/src/dashboard_wire.rs`.
 struct NavFrame: Sendable, Equatable {
     var text = ""
     var pose = ""
@@ -115,18 +115,58 @@ enum NavMap {
         return "straight"
     }
 
-    /// The words beside the map. `then` is the instruction after this one, if any.
+    /// The words beside the map. `then` is the instruction after this one, if any. `walking`:
+    /// only on foot, the bearing of the way to go, degrees from true north; the glasses set it
+    /// against the way the head faces and turn their arrow to it. It is a seventh part, which
+    /// glasses that do not know it leave unread; the instruction gives up four bytes for it so
+    /// that the whole still fits the 240 the glasses keep.
     static func text(
         toTurn: Double, instruction: String, remaining: Double, seconds: Double, arrival: String,
-        then: String, destination: String, imperial: Bool
+        then: String, destination: String, imperial: Bool, walking: Double? = nil
     ) -> String {
         let minutes = max(1, Int((seconds / 60).rounded()))
         let totals = "\(length(remaining, imperial: imperial)) - \(minutes) min - ETA \(arrival)"
         var next = then
         if next.lowercased().hasPrefix("turn ") { next = String(next.dropFirst(5)) }
-        return [
-            (length(toTurn, imperial: imperial), 12), (instruction, 96), (totals, 40), (next, 48),
+        var parts = [
+            (length(toTurn, imperial: imperial), 12), (instruction, walking == nil ? 96 : 92), (totals, 40), (next, 48),
             (destination.isEmpty ? "" : "to " + destination, 28), (turn(instruction), 10),
-        ].map { GlassesWire.text($0.0, bytes: $0.1) }.joined(separator: GlassesWire.separator)
+        ]
+        if let walking, walking.isFinite {
+            parts.append(("\((Int(walking.rounded()) % 360 + 360) % 360)", 3))
+        }
+        return parts.map { GlassesWire.text($0.0, bytes: $0.1) }.joined(separator: GlassesWire.separator)
+    }
+
+    /// Telling walking from riding, from the phone's speed alone. On foot until a speed no
+    /// walker reaches is seen; after that, in a vehicle until three minutes have passed without
+    /// one (a car stands at lights, a walker does not do 20 km/h).
+    struct OnFoot: Equatable, Sendable {
+        static let vehicle = 6.0
+        static let walker = 2.7
+        static let calm = 180.0
+        private var rodeAt: Double?
+
+        /// `speed` in m/s (below zero: not known), `time` in seconds on any clock.
+        mutating func walking(speed: Double, time: Double) -> Bool {
+            if speed >= Self.vehicle { rodeAt = time }
+            if let rodeAt, time - rodeAt < Self.calm, time >= rodeAt { return false }
+            return speed < Self.walker
+        }
+    }
+
+    /// The bearing to walk: towards the route `ahead` metres on from the nearest place on it,
+    /// so that a walker beside the route is led back to it and a corner is shown a little
+    /// early. `path` and `along` as the navigator keeps them (the route, and the distance
+    /// along it to each point). Close to that point the route's own direction there is used.
+    static func walkBearing(from here: Place, path: [Place], along: [Double], at: Double, routeBearing: Double, ahead: Double = 20) -> Double {
+        guard path.count >= 2, path.count == along.count else { return routeBearing }
+        let wanted = min(at + ahead, along[along.count - 1])
+        guard let next = along.firstIndex(where: { $0 >= wanted }), next > 0 else { return routeBearing }
+        let a = path[next - 1], b = path[next]
+        let span = along[next] - along[next - 1]
+        let t = span > 0 ? (wanted - along[next - 1]) / span : 0
+        let target = Place(lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t)
+        return distance(here, target) < 8 ? routeBearing : bearing(here, target)
     }
 }

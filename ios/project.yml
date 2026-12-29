@@ -53,9 +53,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
-        UIBackgroundModes: [audio, bluetooth-central, location]
+        UIBackgroundModes: [bluetooth-central, location]
         NSBluetoothAlwaysUsageDescription: Lens connects to your glasses over Bluetooth to show your dashboard on them and to hear what you pick there.
-        NSMicrophoneUsageDescription: Lens records when you start a meeting or all-day listening, and sends the audio only to your own desktop to be transcribed.
         NSCalendarsFullAccessUsageDescription: Lens shows your next calendar entries on your glasses. They are sent only to your own desktop.
         NSLocationWhenInUseUsageDescription: Lens uses your location to get the local weather, drive times and driving directions from Apple, and while you navigate it asks your own desktop for the streets around you, for your glasses. Your location is not sent anywhere else.
         NSRemindersFullAccessUsageDescription: Lens adds reminders for things you say you will do, and shows your next reminder on your glasses.
@@ -68,6 +67,19 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: $(BUNDLE_ID_PREFIX).glasses
             CFBundleURLSchemes: [lens]
+        # An app for the glasses, opened from Files or the share sheet. Lens is given a copy.
+        LSSupportsOpeningDocumentsInPlace: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Glasses app
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [$(BUNDLE_ID_PREFIX).glasses.rpk]
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: $(BUNDLE_ID_PREFIX).glasses.rpk
+            UTTypeDescription: Glasses app
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [rpk]
     dependencies:
       - target: LensShare
   # "Drive with Lens" in the share sheet of Apple Maps and other maps apps.

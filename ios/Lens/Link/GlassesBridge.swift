@@ -116,7 +116,7 @@ protocol GlassesBackend: Sendable {
     func ask(_ question: String) async throws -> String
 }
 
-/// The phone's microphone, as the glasses need it. They have none of their own.
+/// What is heard, as the glasses' apps need it: a prompt, a translation, a pause.
 protocol GlassesVoice: Sendable {
     /// Listen until the speaker pauses or `stop()` is called, and return what was said.
     func listen() async throws -> String
@@ -488,8 +488,9 @@ actor GlassesBridge {
         guard !liveRefused else { return }
         let time = Calendar.current.dateComponents([.hour, .minute, .second], from: now())
         let seconds = (time.hour ?? 0) * 3600 + (time.minute ?? 0) * 60 + (time.second ?? 0)
-        for words in GlassesWire.liveLines(text, kind: kind) {
+        for (index, words) in GlassesWire.liveLines(text, kind: kind).enumerated() {
             do {
+                let kind = GlassesWire.liveKind(kind, line: index)
                 try await session.put(.live, GlassesWire.live(seq: liveSeq, kind: kind, seconds: seconds, words: words))
             } catch let failure as RNLink.Failure where failure.message.hasPrefix("The glasses refused") {
                 liveRefused = true

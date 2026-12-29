@@ -3,28 +3,12 @@ import SwiftUI
 /// The things done rarely and with care: installing firmware, and reading the glasses' own log
 /// when something did not work.
 struct MaintenanceView: View {
-    /// What the glasses said of the extra memory trial (`GlassesAudio.Status.memory`).
-    static func memoryTrialSays(_ memory: Int) -> String {
-        switch memory & 0xFF {
-        case 0: return "Not taken up yet."
-        case 1: return "Switched on; the glasses have not finished."
-        case 2: return "The glasses looked and went no further: it needs something they are not allowed to change yet. Their log says what."
-        case 3: return "It works: \(memory >> 8) MB answer and read back whole."
-        case 4: return "It was brought up, but a word did not read back. The glasses' log says where."
-        case 5: return "An earlier try was cut short by a restart. The glasses do not try again until they have been without power."
-        case 6: return "It was already brought up when the glasses started, and is in use."
-        default: return "The glasses answered something this Lens does not know (\(memory))."
-        }
-    }
-
     @Environment(GlassesLink.self) private var link
-    @AppStorage(GlassesEars.smallerKey) private var smallerSound = false
     @AppStorage(GlassesEars.slowClockKey) private var slowClock = false
     @AppStorage(GlassesEars.radioSleepKey) private var radioSleep = false
     @AppStorage(GlassesEars.deeperRestKey) private var deeperRest = false
     @AppStorage(GlassesEars.deepSleepKey) private var deepSleep = false
     @AppStorage(GlassesEars.deepClockKey) private var deepClock = false
-    @AppStorage(GlassesEars.extraMemoryKey) private var extraMemory = false
     @State private var firmware: FirmwareStatus?
     @State private var dashboard: AppUpdateInfo?
     @State private var problem: String?
@@ -35,19 +19,48 @@ struct MaintenanceView: View {
     @State private var confirmDashboard = false
     @State private var readingLog = false
     @State private var log: GlassesLog?
-    @State private var offer: Relay.OrangeUpdate?
+    @State private var offer: Relay.IoLocalUpdate?
     @State private var update = Update.unknown
     @State private var backup = BackupRun.shared
     @State private var storageBusy = false
     @State private var storageNote: String?
     @State private var confirmForget = false
     @State private var keepsSound = false
-    @State private var confirmKeep = false
     @State private var confirmStopKeeping = false
-    @State private var confirmBluetoothFlash = false
-    @State private var micTest = MicTest.shared
     @State private var ears = GlassesEars.shared
-    @State private var linkSpeed = LinkSpeedTest.shared
+    @State private var boneMic = BoneMic.idle
+    @State private var boneCompare = BoneCompare.idle
+    @State private var radio: RadioCheck.State?
+    @State private var radioNote: String?
+    @State private var radioBusy = false
+    @State private var valuesNote: String?
+    @State private var confirmRadioRestart = false
+    @State private var memory: ExtraMemory.State?
+    @State private var memoryNote: String?
+    @State private var memoryBusy = false
+    @State private var compass = CompassKeeper.shared
+    @State private var confirmCompass = false
+    @State private var settingUpCompass = false
+
+    /// Where the bone-conduction microphone's test has got to.
+    enum BoneCompare: Equatable {
+        case idle
+        case running(BoneMicCompare.State?)
+        case done(BoneMicCompare.State)
+        case failed(String)
+
+        var busy: Bool {
+            if case .running = self { return true }
+            return false
+        }
+    }
+
+    enum BoneMic: Equatable {
+        case idle
+        case running(BoneMicTest.State?)
+        case done(BoneMicTest.State)
+        case failed(String)
+    }
 
     /// Where an update from this phone has got to.
     enum Update: Equatable {
@@ -181,86 +194,122 @@ struct MaintenanceView: View {
             }
 
             Section {
-                Toggle("Listen only through the glasses", isOn: Binding(get: { ears.allowed }, set: { ears.allowed = $0 }))
                 LabeledContent("Listening through") {
                     Text(ears.line).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
                 }
-                Button {
-                    micTest.start(link: link)
-                } label: {
-                    switch micTest.state {
-                    case .asking:
-                        HStack { ProgressView(); Text("Asking the glasses to record") }
-                    case .recording:
-                        HStack { ProgressView(); Text("Recording: talk now").font(.headline) }
-                    case .fetching(let clip, let of, let part):
-                        ProgressView(value: part) { Text((of > 1 ? "Fetching clip \(clip + 1) of \(of)" : "Fetching the clip") + ", \(Int(part * 100))%") }
-                    case .sending(let clip, let of):
-                        HStack { ProgressView(); Text(of > 1 ? "Your desktop is listening to clip \(clip + 1) of \(of)" : "Your desktop is listening to it") }
-                    case .idle, .done, .failed, .pairs:
-                        Label("Send a microphone test", systemImage: "waveform.badge.mic")
-                    }
-                }
-                .disabled(micTest.running || !link.connected)
-                Button {
-                    micTest.startPairs(link: link)
-                } label: {
-                    if case .pairs(let say, let pass, let of, let fetched) = micTest.state {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(say).font(.headline)
-                            if let fetched {
-                                ProgressView(value: fetched) { Text("Pass \(pass + 1) of \(of): fetching, \(Int(fetched * 100))%") }
-                            } else {
-                                HStack { ProgressView(); Text("Pass \(pass + 1) of \(of)") }
-                            }
+            } footer: {
+                Text("Lens listens only through the glasses' own microphone, never the phone's. The glasses send speech in a simple form that costs them little.")
+            }
+
+            Section {
+                Text(compass.statusWords)
+                if compass.setUp {
+                    Text(compass.walkWords).font(.footnote).foregroundStyle(Theme.dim)
+                    if !compass.walk.done {
+                        Button {
+                            compass.checkingUntil == nil ? compass.checkWhileWalking() : compass.stopChecking()
+                        } label: {
+                            Label(compass.checkingUntil == nil ? "Check while I walk, for 15 minutes" : "Stop checking",
+                                  systemImage: "figure.walk")
                         }
-                    } else {
-                        Label("Test the other microphones", systemImage: "mic.badge.plus")
+                        .disabled(!link.connected)
                     }
                 }
-                .disabled(micTest.running || !link.connected)
-                if case .done(let outcomes) = micTest.state {
-                    ForEach(outcomes) { outcome in
-                        if outcome.ok {
-                            Label(outcome.text, systemImage: "checkmark.circle.fill").foregroundStyle(Theme.signal)
-                        } else {
-                            ProblemBanner(text: outcome.text)
+                if let problem = compass.problem {
+                    Text(problem).font(.footnote).foregroundStyle(.orange)
+                }
+                Button(role: .destructive) {
+                    confirmCompass = true
+                } label: {
+                    Label(compass.setUp ? "Set up again" : "Set up", systemImage: "location.north.line")
+                }
+                .disabled(!link.connected)
+                .confirmationDialog(
+                    compass.setUp ? "Set up the compass again?" : "Set up the compass?", isPresented: $confirmCompass, titleVisibility: .visible
+                ) {
+                    Button(compass.setUp ? "Forget it and set up again" : "Set up", role: compass.setUp ? .destructive : nil) {
+                        Task {
+                            if compass.setUp { try? await compass.forget() }
+                            settingUpCompass = true
                         }
                     }
+                } message: {
+                    Text(compass.setUp
+                        ? "The glasses and Lens forget which way your head faces, the walks checked so far and the correction. The set-up takes about two minutes, with the phone's Compass app beside you."
+                        : "About two minutes, with the phone's Compass app beside you.")
                 }
-                if case .failed(let why) = micTest.state {
-                    ProblemBanner(text: why)
+            } header: {
+                Text("Compass")
+            } footer: {
+                Text("The glasses save their compass set-up and keep it through a restart; Lens holds a copy and gives it back if they lose it. Lens tells them how far magnetic north is from true north here, and while you walk a route it checks their heading against the way you are going: sums of angles only, never where you are.")
+            }
+            .task(id: link.connected) { await compass.sync() }
+
+            Section {
+                switch boneMic {
+                case .running(let state):
+                    let measured = state?.phase == .listening ? Double(state?.measuredMillis ?? 0) / 10_000 : (state?.phase == .restoring ? 1 : 0)
+                    ProgressView(value: measured) {
+                        Text(state.map(BoneMicTest.instruction) ?? "Asking the glasses")
+                            .font(.headline)
+                    }
+                default:
+                    Button {
+                        testBoneMic()
+                    } label: {
+                        Label("Test the bone-conduction microphone (10 s)", systemImage: "waveform.and.person.filled")
+                    }
+                    .disabled(!link.connected || boneCompare.busy)
                 }
-                Button {
-                    ears.sendMinute()
-                } label: {
-                    switch ears.minute {
-                    case .collecting(let seconds):
-                        HStack { ProgressView(); Text("Keeping what the glasses hear, \(seconds) s so far") }
-                    case .sending:
-                        HStack { ProgressView(); Text("Your desktop is listening to it") }
-                    case .idle, .done, .failed:
-                        Label("Send a minute of what the glasses hear", systemImage: "waveform")
+                if case .done(let state) = boneMic {
+                    ForEach(BoneMicTest.summary(state.rows), id: \.self) { line in
+                        Text(line).font(.footnote)
+                    }
+                    ForEach(Array(state.rows.enumerated()), id: \.offset) { at, row in
+                        Text(String(format: "%@  level %.1f dB, peak %.1f dB, %d crossings, %d of %d own%@",
+                                    at == 0 ? "Usual" : "Second \(at)", row.level, row.peak, row.crossings, row.own, row.frames,
+                                    row.overruns > 0 || row.lost > 0 ? ", \(row.lost) lost" : ""))
+                            .font(.caption.monospaced()).foregroundStyle(Theme.dim)
                     }
                 }
-                .disabled(!link.connected || !ears.allowed || ears.minute == .sending || { if case .collecting = ears.minute { true } else { false } }())
-                if case .done(let what) = ears.minute {
-                    Label(what, systemImage: "checkmark.circle.fill").foregroundStyle(Theme.signal)
-                }
-                if case .failed(let why) = ears.minute {
+                if case .failed(let why) = boneMic {
                     ProblemBanner(text: why)
                 }
-                Toggle("Smaller sound from the glasses (uses more battery)", isOn: $smallerSound)
-                if smallerSound {
-                    Toggle("Finer sound (32 kbit/s)", isOn: Binding(
-                        get: { UserDefaults.standard.integer(forKey: GlassesEars.kbpsKey) == 32 },
-                        set: { UserDefaults.standard.set($0 ? 32 : 24, forKey: GlassesEars.kbpsKey) }
-                    ))
+                switch boneCompare {
+                case .running(let state):
+                    let measured = state?.phase == .listening ? Double(state?.measuredMillis ?? 0) / 10_000 : (state?.phase == .restoring ? 1 : 0)
+                    ProgressView(value: measured) {
+                        Text(BoneMicCompare.instruction(state))
+                            .font(.headline)
+                    }
+                default:
+                    Button {
+                        compareBoneMic()
+                    } label: {
+                        Label("Compare the bone-conduction and left microphones (10 s)", systemImage: "waveform.badge.magnifyingglass")
+                    }
+                    .disabled(!link.connected || { if case .running = boneMic { return true } else { return false } }())
                 }
+                if case .done(let state) = boneCompare {
+                    ForEach(BoneMicCompare.summary(state), id: \.self) { line in
+                        Text(line).font(.footnote)
+                    }
+                    Text("Each second: L the left microphone and B the bone-conduction one in dB, B-L how far apart, band how much of B is voice-like, alike how closely the two rise and fall together, then frames of 50 each rule marked as your own voice.")
+                        .font(.caption).foregroundStyle(Theme.dim)
+                    ForEach(Array(state.seconds.enumerated()), id: \.offset) { at, second in
+                        Text(BoneMicCompare.line(at, second))
+                            .font(.caption2.monospaced()).foregroundStyle(Theme.dim)
+                    }
+                }
+                if case .failed(let why) = boneCompare {
+                    ProblemBanner(text: why)
+                }
+            } header: {
+                Text("Bone-conduction microphone")
             } footer: {
                 Text(link.connected
-                    ? "The glasses record a few seconds from their own microphone and say when to talk. The clip goes to your desktop, which keeps it in glasses-relay/mic-tests and says whether it could make out speech. A minute of what they hear while listening goes to the same place, and is sent by itself when listening through the glasses is switched on. The sound goes nowhere else. The glasses send speech in a simple form that costs them little. Smaller sound (Opus) is a third as much to send and to keep on the glasses, and many times the work for them while someone speaks; it is taken up within ten seconds."
-                    : "Connect the glasses to send a microphone test.")
+                    ? "For ten seconds the glasses listen through the microphone in the frame that hears your own voice through your head, and say how loud it was each second. Wear the glasses. Speak normally for the first five seconds, then stay silent while someone else or a TV talks for the last five. Normal listening stops for those seconds and starts again by itself; nothing heard in them is kept or sent. The numbers also go into the glasses' log. The second button listens through that microphone and the left one together, to set them side by side: keep the glasses on and do not touch them, and follow the words on the screen. From the second second on, that test also turns both microphones up by 12 dB, and turns them back when it ends."
+                    : "Connect the glasses to test their bone-conduction microphone.")
             }
 
             Section {
@@ -268,7 +317,7 @@ struct MaintenanceView: View {
                 Text("What can go wrong: listening may stutter or lose a little sound. The glasses notice and go back to full speed by themselves.")
                     .font(.footnote).foregroundStyle(Theme.dim)
                 Toggle("Radio asleep between its events", isOn: $radioSleep)
-                Text("What can go wrong: the link to the phone may drop and not come back until the glasses are restarted. What they hear meanwhile is kept on the glasses.")
+                Text("Leave this off. It has dropped the link in every test so far, and once the glasses did not come back until they were fully restarted by holding the crown for ten seconds. With it on, the radio may sleep between its events while the glasses are folded. After one failure they keep the radio awake until they restart, and they now try to bring the link back by themselves; that has not been tested on the glasses yet.")
                     .font(.footnote).foregroundStyle(Theme.dim)
                 Toggle("Deeper rest while folded", isOn: $deeperRest)
                 Text("Folded for twenty seconds, the radio sleeps between its events, the processor goes at half pace and the phone is asked to wait up to a second and a half for the glasses. What can go wrong: the link may drop while they are folded; opening them puts everything back.")
@@ -278,7 +327,7 @@ struct MaintenanceView: View {
                     .font(.footnote).foregroundStyle(Theme.dim)
                 if deepSleep {
                     Toggle("Stop the processor's clock as well", isOn: $deepClock)
-                    Text("Untried on these glasses. What can go wrong: they may restart by themselves while folded (the log then says so and these trials go off), opening them may take up to eight seconds to be noticed, and a fault would start the maker's firmware until Orange is installed again.")
+                    Text("Untried on these glasses. What can go wrong: they may restart by themselves while folded (the log then says so and these trials go off), opening them may take up to eight seconds to be noticed, and a fault would start the maker's firmware until io-local is installed again.")
                         .font(.footnote).foregroundStyle(Theme.dim)
                 }
                 if let power = ears.status?.power {
@@ -288,8 +337,8 @@ struct MaintenanceView: View {
                             .font(.footnote).foregroundStyle(Theme.dim)
                     }
                     if radioSleep {
-                        Text(power & 16 != 0 ? "The glasses keep the radio awake again: the link went wrong with it asleep."
-                            : power & 8 != 0 ? "The radio may sleep." : "Not taken up yet.")
+                        Text(power & 16 != 0 ? "The link went wrong with the radio asleep. The glasses keep it awake until they restart; switching this off and on does not change that."
+                            : power & 8 != 0 ? "The radio may sleep while the glasses are folded." : "Not taken up yet.")
                             .font(.footnote).foregroundStyle(Theme.dim)
                     }
                     if deeperRest || deepSleep {
@@ -308,26 +357,82 @@ struct MaintenanceView: View {
             } header: {
                 Text("Battery trials")
             } footer: {
-                Text("All are off whenever the glasses start, and are taken up within ten seconds while listening through the glasses is on. They change nothing you can see; the glasses' log says once a minute what the batteries give, and after each folded rest what they gave on average. If the glasses restart, Lens switches all of them off here.")
+                Text("All are off whenever the glasses start, and are taken up within ten seconds while Lens is listening. They change nothing you can see; the glasses' log says once a minute what the batteries give, and after each folded rest what they gave on average. If the glasses restart, Lens switches all of them off here.")
             }
 
             Section {
-                Toggle("Try the extra memory", isOn: $extraMemory)
-                Text("What can go wrong: the glasses may restart, once, and may then start their original software instead of Orange. They do not try again after that.")
-                    .font(.footnote).foregroundStyle(Theme.dim)
-                if extraMemory {
-                    if let memory = ears.status?.memory {
-                        Text(Self.memoryTrialSays(memory))
-                            .font(.footnote).foregroundStyle(Theme.dim)
-                    } else if link.connected {
-                        Text("These glasses' firmware does not have this trial, or has not answered yet.")
-                            .font(.footnote).foregroundStyle(Theme.dim)
+                Button {
+                    readValues()
+                } label: {
+                    if radioBusy {
+                        HStack { ProgressView(); Text("Asking the glasses") }
+                    } else {
+                        Label("Read radio and battery values", systemImage: "list.bullet.rectangle")
                     }
+                }
+                .disabled(radioBusy || !link.connected)
+                if let valuesNote {
+                    Text(valuesNote).font(.footnote).foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("The glasses read what their radio and battery chips hold and write it into their log, as lines that begin with [PROBE]. A copy of the log goes to your desktop. It only reads: nothing on the glasses is changed.")
+            }
+
+            Section {
+                Toggle("Maker's radio timing, next restart only", isOn: radioTrial(.lead))
+                Text("How long before each radio event the glasses get ready: 1 ms as the maker's firmware has it, rather than 51. What can go wrong: the link may be slower, drop, or not come back until the glasses are restarted again.")
+                    .font(.footnote).foregroundStyle(Theme.dim)
+                Toggle("Maker's receive gain, next restart only", isOn: radioTrial(.gain))
+                Text("How much the glasses turn their receiver up near the phone, and how they recover when your head is in the way. What can go wrong: the glasses may hear the phone badly, or not at all, until they are restarted again.")
+                    .font(.footnote).foregroundStyle(Theme.dim)
+                if let radio, let words = RadioCheck.words(radio) {
+                    Text(words).font(.footnote).foregroundStyle(Theme.dim)
+                }
+                if let radio, !radio.next.isEmpty {
+                    Button {
+                        confirmRadioRestart = true
+                    } label: {
+                        Label("Restart the glasses now", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(radioBusy || !link.connected)
+                    .confirmationDialog("Restart the glasses? Lens finds them again by itself. Leave them running for more than a minute before restarting them again, or they start their original software.", isPresented: $confirmRadioRestart, titleVisibility: .visible) {
+                        Button("Restart") { restartForRadio() }
+                    }
+                }
+                if let radioNote {
+                    Text(radioNote).font(.footnote).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Radio trials")
+            } footer: {
+                Text("Off as they come. The radio takes these only as it starts, so each is used by the next restart, whatever causes it, and by that one only: the restart after it is back to normal. Try one at a time. The glasses' log says when one is used.")
+            }
+            .task(id: link.connected) {
+                radio = link.connected ? try? await link.radioState() : nil
+            }
+
+            Section {
+                ForEach(ExtraMemory.Step.allCases, id: \.self) { step in
+                    Button(step.title) { memoryStep(step) }
+                        .disabled(memoryBusy || !link.connected)
+                    Text(step.explained).font(.footnote).foregroundStyle(Theme.dim)
+                    if let memory, let words = ExtraMemory.words(memory, step) {
+                        Text(words).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                Button("Let the clock go again") { releaseMemory() }
+                    .disabled(memoryBusy || !link.connected)
+                Text("Ends step 2, as a restart of the glasses does.").font(.footnote).foregroundStyle(Theme.dim)
+                if let memoryNote {
+                    Text(memoryNote).font(.footnote).foregroundStyle(.orange)
                 }
             } header: {
                 Text("Extra memory")
             } footer: {
-                Text("The glasses have 64 MB of memory that their own software does not use yet. Switched on, they try once to bring it up, a minute or more after they start, and test all of it; nothing is kept in it. It is taken up within ten seconds while listening through the glasses is on. The glasses' log says what was found. Off whenever the glasses start.")
+                Text("A test of memory the glasses have and do not use yet. Do the steps in order, by hand; each needs the one before it to have passed since the glasses last started. After each step a copy of the glasses' log goes to your desktop.")
+            }
+            .task(id: link.connected) {
+                if !memoryBusy { memory = link.connected ? try? await link.memoryState() : nil }
             }
 
             Section {
@@ -346,52 +451,18 @@ struct MaintenanceView: View {
             } header: {
                 Text("Ship mode")
             } footer: {
-                Text("Ship mode is each battery cutting itself off, for when the glasses are empty, so that it is not drained further; only a charger brings them back, and they then start as from cold. It is not switched on for an empty battery yet. This tries it once with the charger connected, where it cannot leave the glasses dead, and is taken up within ten seconds while listening through the glasses is on.")
+                Text("Ship mode is each battery cutting itself off, for when the glasses are empty, so that it is not drained further; only a charger brings them back, and they then start as from cold. It is not switched on for an empty battery yet. This tries it once with the charger connected, where it cannot leave the glasses dead, and is taken up within ten seconds while Lens is listening.")
             }
 
             Section {
-                Button {
-                    linkSpeed.start(link: link)
-                } label: {
-                    if case .running(let stage) = linkSpeed.state {
-                        HStack { ProgressView(); Text("Measuring: \(stage.lowercased())") }
-                    } else {
-                        Label("Test the link speed", systemImage: "speedometer")
-                    }
+                if storageBusy {
+                    HStack { ProgressView(); Text("Working on the glasses' storage") }
                 }
-                .disabled(linkSpeed.running || !link.connected)
-                if case .done(let result) = linkSpeed.state {
-                    LabeledContent("Glasses to phone", value: GlassesLinkSpeed.Result.rate(result.down))
-                    LabeledContent("Phone to glasses", value: GlassesLinkSpeed.Result.rate(result.up))
-                    Text(result.facts.short + (result.wrong > 0 ? ". \(result.wrong) bytes arrived wrong." : ""))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                if case .failed(let why) = linkSpeed.state {
-                    ProblemBanner(text: why)
-                }
-            } footer: {
-                Text(link.connected
-                    ? "Sends made-up bytes each way over Bluetooth for a few seconds and says how fast they went. The figures, and what the link was running at, go to your desktop's log."
-                    : "Connect the glasses to test the link.")
-            }
-
-            Section {
-                Button {
-                    testStorage(again: storageNote?.contains("restarted") == true)
-                } label: {
-                    if storageBusy {
-                        HStack { ProgressView(); Text("Working on the glasses' storage") }
-                    } else {
-                        Label("Test the glasses' storage", systemImage: "memorychip")
-                    }
-                }
-                .disabled(storageBusy || !link.connected)
                 Toggle(isOn: Binding(
                     get: { keepsSound },
-                    set: { on in if on { confirmKeep = true } else { confirmStopKeeping = true } }
+                    set: { on in if on { keepSound(true) } else { confirmStopKeeping = true } }
                 )) {
-                    Label("Keep hours of audio on the glasses", systemImage: "waveform.badge.plus")
+                    Label("Keep sound on the glasses while the phone is away", systemImage: "waveform.badge.plus")
                 }
                 .disabled(storageBusy || !link.connected)
                 Button(role: .destructive) {
@@ -400,29 +471,17 @@ struct MaintenanceView: View {
                     Label("Forget what the glasses are holding", systemImage: "trash")
                 }
                 .disabled(storageBusy || !link.connected)
-                Button(role: .destructive) {
-                    confirmBluetoothFlash = true
-                } label: {
-                    Label("Look at the Bluetooth chip's storage", systemImage: "exclamationmark.triangle")
-                }
-                .disabled(storageBusy || !link.connected)
                 if let storageNote {
                     Text(storageNote).font(.footnote).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Sound heard while the phone is away is kept on the glasses' own storage, in the space the stock firmware used for its recordings. The test erases, writes and reads back one unused block, and has to pass once before anything is kept. Back up the glasses first.")
+                Text("On as it comes: Lens switches it on by itself the first time the glasses connect, and the glasses remember it. Sound heard while the phone is away is kept on the glasses' own storage, for hours, and fetched when the phone is back; their settings and compass are saved there too. Off means sound heard away from the phone is lost after a few minutes. The storage was the stock firmware's: its saved data is erased the first time this is on, after the glasses have tested one unused block.")
             }
             .confirmationDialog("Erase the sound the glasses are holding? What the phone has not fetched is lost.", isPresented: $confirmForget, titleVisibility: .visible) {
                 Button("Forget it", role: .destructive) { forgetStored() }
             }
-            .confirmationDialog("Keep hours of audio on the glasses? This cannot be undone. The stock firmware's saved data on the glasses (its own pairing, settings and recordings) will be erased, and the stock firmware will set itself up fresh if it ever runs again. The storage test runs first if it has not passed.", isPresented: $confirmKeep, titleVisibility: .visible) {
-                Button("Erase stock's data and keep audio", role: .destructive) { keepSound(true) }
-            }
-            .confirmationDialog("Stop keeping audio on the glasses? What they hold and the phone has not fetched is erased. Away from the phone they will then hold only a few minutes. The stock firmware's data does not come back.", isPresented: $confirmStopKeeping, titleVisibility: .visible) {
+            .confirmationDialog("Stop keeping sound on the glasses? Sound heard while the phone is away will then be lost after a few minutes, and what the glasses hold now and the phone has not fetched is erased. Lens will not switch this back on by itself.", isPresented: $confirmStopKeeping, titleVisibility: .visible) {
                 Button("Stop and erase", role: .destructive) { keepSound(false) }
-            }
-            .confirmationDialog("Look at the Bluetooth chip's own storage? Orange has never read it. If it does not answer, the glasses restart into the stock firmware and Orange has to be installed again. A backup does not need this.", isPresented: $confirmBluetoothFlash, titleVisibility: .visible) {
-                Button("Look anyway", role: .destructive) { lookAtBluetoothFlash() }
             }
             .task(id: link.connected) {
                 guard link.connected else { return }
@@ -502,6 +561,7 @@ struct MaintenanceView: View {
         }
         .onBackdrop()
         .navigationTitle("Maintenance")
+        .navigationDestination(isPresented: $settingUpCompass) { CompassSetupView() }
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .task { await check() }
@@ -542,7 +602,7 @@ struct MaintenanceView: View {
         update = .checking
         do {
             guard let relay = Relay.current else { throw RelayError.badURL }
-            offer = try await relay.orangeUpdate()
+            offer = try await relay.ioLocalUpdate()
             settle()
         } catch {
             offer = nil
@@ -587,27 +647,6 @@ struct MaintenanceView: View {
         }
     }
 
-    private func testStorage(again: Bool) {
-        storageBusy = true
-        storageNote = nil
-        Task {
-            defer { storageBusy = false }
-            do {
-                let result = try await link.testStorage(again: again)
-                if result.passed {
-                    let times = [result.eraseMicros.map { "erase \($0 / 1000) ms" }, result.programMicros.map { "page write \($0 / 1000) ms" }].compactMap { $0 }
-                    storageNote = "Passed on block \(result.block)" + (times.isEmpty ? "." : " (" + times.joined(separator: ", ") + ").")
-                } else if result.why?.contains("restarted") == true {
-                    storageNote = "The glasses restarted during the last test (block \(result.block)). Read their log before trying again; tapping the test again runs it regardless."
-                } else {
-                    storageNote = "Not passed: \(result.why ?? "no reason given"). Nothing will be kept on the glasses."
-                }
-            } catch {
-                storageNote = error.localizedDescription
-            }
-        }
-    }
-
     private func keepSound(_ on: Bool) {
         storageBusy = true
         storageNote = nil
@@ -618,30 +657,10 @@ struct MaintenanceView: View {
                 keepsSound = on
                 storageNote = on
                     ? "The glasses now keep what they hear on their own storage while the phone is away."
-                    : "The glasses keep nothing on their storage now."
+                    : "The glasses keep no sound on their storage now. Sound heard while the phone is away is lost after a few minutes."
             } catch {
                 storageNote = error.localizedDescription
                 if let keeps = try? await link.keepsSound() { keepsSound = keeps }
-            }
-        }
-    }
-
-    private func lookAtBluetoothFlash() {
-        storageBusy = true
-        storageNote = nil
-        Task {
-            defer { storageBusy = false }
-            do {
-                if let words = try await link.lookAtBluetoothFlash() {
-                    let read = words.compactMap { $0 }
-                    storageNote = "The Bluetooth chip's storage answered \(read.count) of \(words.count) reads"
-                        + (read.isEmpty ? "." : ": " + read.map { String(format: "%08x", $0) }.joined(separator: " ") + ".")
-                    LinkJournal.note(storageNote ?? "")
-                } else {
-                    storageNote = "An earlier look was cut short by a restart, so the glasses will not look again until they have been switched off and on."
-                }
-            } catch {
-                storageNote = error.localizedDescription
             }
         }
     }
@@ -656,6 +675,112 @@ struct MaintenanceView: View {
                 storageNote = "The glasses hold no sound now."
             } catch {
                 storageNote = error.localizedDescription
+            }
+        }
+    }
+
+    private func compareBoneMic() {
+        boneCompare = .running(nil)
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {
+            defer { UIApplication.shared.isIdleTimerDisabled = false }
+            do {
+                let result = try await link.compareBoneMic { state in
+                    Task { @MainActor in
+                        if case .running = boneCompare { boneCompare = .running(state) }
+                    }
+                }
+                boneCompare = result.phase == .done ? .done(result) : .failed(BoneMicCompare.failure(result.why))
+            } catch {
+                boneCompare = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func testBoneMic() {
+        boneMic = .running(nil)
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {
+            defer { UIApplication.shared.isIdleTimerDisabled = false }
+            do {
+                let result = try await link.testBoneMic { state in
+                    Task { @MainActor in
+                        if case .running = boneMic { boneMic = .running(state) }
+                    }
+                }
+                boneMic = result.phase == .done ? .done(result) : .failed(BoneMicTest.failure(result.why))
+            } catch {
+                boneMic = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    /// A radio trial's switch: what the glasses say of it, never kept on the phone.
+    private func radioTrial(_ trial: RadioCheck.Trials) -> Binding<Bool> {
+        Binding(
+            get: { radio?.next.contains(trial) ?? false },
+            set: { on in
+                guard link.connected, !radioBusy else {
+                    radioNote = "Connect the glasses first."
+                    return
+                }
+                radioNote = nil
+                Task {
+                    do { radio = try await link.chooseRadio(trial, on) } catch { radioNote = error.localizedDescription }
+                }
+            })
+    }
+
+    private func restartForRadio() {
+        radioNote = nil
+        Task {
+            do { try await link.restartForRadio() } catch { radioNote = error.localizedDescription }
+        }
+    }
+
+    private func memoryStep(_ step: ExtraMemory.Step) {
+        memoryBusy = true
+        memoryNote = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task {
+            defer {
+                memoryBusy = false
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+            do {
+                memory = try await link.memoryStep(step) { state in
+                    Task { @MainActor in
+                        if memoryBusy { memory = state }
+                    }
+                }
+                _ = try? await link.sendLog()
+            } catch {
+                memoryNote = error.localizedDescription
+            }
+        }
+    }
+
+    private func releaseMemory() {
+        memoryBusy = true
+        memoryNote = nil
+        Task {
+            defer { memoryBusy = false }
+            do { memory = try await link.releaseMemory() } catch { memoryNote = error.localizedDescription }
+        }
+    }
+
+    private func readValues() {
+        radioBusy = true
+        valuesNote = nil
+        Task {
+            defer { radioBusy = false }
+            do {
+                let read = try await link.readRadioAndBattery()
+                let copy = try await link.sendLog()
+                valuesNote = "Read: \(read.lines) lines in the glasses' log. "
+                    + (copy.sent ? "A copy is on your desktop." : "Your desktop could not be reached; use Read the glasses' log when it can.")
+            } catch {
+                valuesNote = error.localizedDescription
             }
         }
     }

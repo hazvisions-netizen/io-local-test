@@ -43,6 +43,8 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
     @ObservationIgnored private var strays = 0
     @ObservationIgnored private var rerouting = false
     @ObservationIgnored private var lastSent = Date.distantPast
+    /// Whether the wearer is on foot, from the phone's speed.
+    @ObservationIgnored private var onFoot = NavMap.OnFoot()
     @ObservationIgnored private(set) var frame = NavFrame.off
 
     override private init() {
@@ -141,6 +143,7 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         roads = []
         roadsFor = nil
         strays = 0
+        onFoot = NavMap.OnFoot()
         state = .idle
         instruction = ""
         toTurn = ""
@@ -233,9 +236,16 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         guard let anchor else { return }
         let heading = location.course >= 0 && location.speed > 1.5 ? location.course : spot.bearing
         if roadsFor != anchor { fetchRoads(for: anchor, heading: heading) }
+        // On foot the glasses turn their arrow to the way to go, against the way the head faces:
+        // they are told the bearing to walk. In a car they are not, and draw the turn as ever.
+        let walking = onFoot.walking(speed: location.speed, time: location.timestamp.timeIntervalSinceReferenceDate) && state == .driving
+        let toWalk = walking
+            ? NavMap.walkBearing(from: here, path: path, along: along, at: spot.along, routeBearing: spot.bearing) : nil
+        // The same fixes check the compass against the way walked (`CompassKeeper`).
+        CompassKeeper.shared.moved(location)
         let now = NavFrame(
             text: NavMap.text(toTurn: turnIn, instruction: words, remaining: remaining, seconds: seconds, arrival: arrival,
-                              then: after, destination: destination, imperial: imperial),
+                              then: after, destination: destination, imperial: imperial, walking: toWalk),
             pose: NavMap.pose(here, heading: heading, anchor: anchor),
             route: NavMap.route(path, from: spot.index, anchor: anchor),
             roads: roadsFor == anchor ? roads : []

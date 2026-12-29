@@ -1,7 +1,9 @@
 # Lens
 
 Lens is the iPhone app for the glasses. It holds the Bluetooth link to the glasses, records
-meetings, and sends the dashboard. It sends what it hears to your own relay and to no other server.
+meetings, and sends the dashboard. It also updates the firmware of the glasses and runs small apps
+for them. It sends what it hears to your own relay and to no other server. A hosted app can reach a
+host on the internet only if you allow that host.
 
 ## Build
 
@@ -35,10 +37,9 @@ from it.
 | Item | Why |
 |---|---|
 | Background mode `bluetooth-central` | Lens keeps the link to the glasses while the phone is locked. |
-| Background mode `audio` | Lens records a meeting, or listens all day, in the background. |
 | Background mode `location` | Lens gives directions while the phone is locked. |
 | Bluetooth | The link to the glasses. |
-| Microphone | Meetings, all-day listening, Ask and Translate. The audio goes to your relay. |
+| File type `.rpk` | You can open a hosted app from Files or the share sheet. |
 | Calendar | The next entries on the glasses. This is off until you turn it on in Settings. |
 | Location when in use | The weather, drive times and directions from Apple, and the streets near you from your relay. |
 | Reminders | Lens adds reminders for things you say you will do, and shows the next one on the glasses. |
@@ -55,9 +56,14 @@ work.
 Connect the phone, select it in Xcode, and run the `Lens` scheme. Xcode signs the app with your
 team. The first time, the phone asks you to trust the developer.
 
-In Lens, open Settings and check the relay address. Then open Glasses and turn on "Connect from
-this phone". The phone asks for Bluetooth permission at that point. The glasses must run the Orange
-firmware for the dashboard.
+In Lens, open Settings and check the relay address. Then open Glasses and turn on "Connect from this
+phone". The phone asks for Bluetooth permission at that point. The glasses must run the io-local
+firmware for the dashboard. To install it, read all of [io-local/README.md](../io-local/README.md)
+first. The install writes to the flash of the glasses.
+
+When Lens connects, it switches on sound-keeping. The glasses then take over the area where the
+stock firmware keeps its data. You cannot undo that. The switch for it is in Maintenance, and it
+works only while the glasses are connected. So you cannot turn it off before the first connection.
 
 ## TestFlight
 
@@ -108,47 +114,55 @@ Lens is a SwiftUI app for iPhone. The Xcode project is generated from `ios/proje
 | `ios/Lens/App/Crumbs.swift` | A trail of what Lens did as it opened, written to a file. If the last opening ended early, the next one shows that trail (`OpeningTroubleView`) instead of starting everything again. |
 | `ios/Lens/Link/` | The glasses link, with no UIKit or CoreBluetooth in it, so it also builds on a Mac. |
 | `ios/Lens/Link/RNLink.swift` | The byte-level protocol: frames, CRC, the sign-in fields, envelopes. |
-| `ios/Lens/Link/GlassesSession.swift` | One signed-in conversation with the glasses: sign-in, requests and answers, settings, clock, log, audio, storage, link speed, firmware update. Defines `LinkTransport`, the protocol a transport must meet. |
+| `ios/Lens/Link/GlassesSession.swift` | One signed-in conversation with the glasses: sign-in, requests and answers, settings, clock, log, audio, storage, firmware update. Defines `LinkTransport`, the protocol a transport must meet. |
 | `ios/Lens/Link/GlassesWire.swift` | Names and size limits of the dashboard fields and lists Lens sends, and the actions the glasses send back. |
 | `ios/Lens/Link/GlassesBridge.swift` | Keeps the dashboard on the glasses up to date and does what the wearer asks from it (refresh, tick a to-do, open or answer an agent, listen, translate, pause). |
-| `ios/Lens/Link/GlassesAudio.swift` | The glasses' microphone stream: blocks, acknowledgement, ADPCM and Opus decoding, the on-phone store of blocks. |
+| `ios/Lens/Link/GlassesAudio.swift` | The glasses' microphone stream: blocks, acknowledgement, decoding (ADPCM, and Opus from glasses with an older build), the on-phone store of blocks. |
 | `ios/Lens/Link/GlassesStorage.swift` | Sound kept on the glasses' own storage: the storage test, the keep switch, forgetting, fetching kept blocks. |
+| `ios/Lens/Link/LensDefaults.swift` | The switches kept on the phone and what each is before anyone has touched it: listening and "Only with the glasses" on, every trial off. |
+| `ios/Lens/Link/BoneMicCompare.swift` | The ten-second test that sets the bone-conduction microphone beside the left one: starting it, following it, the instructions with their countdown, and the table of seconds. |
+| `ios/Lens/Link/BoneMicTest.swift` | The ten-second test of the glasses' bone-conduction microphone: starting it, following it, and saying the result in plain words. |
+| `ios/Lens/Link/CompassSetup.swift` | The set-up of the glasses' compass: asking for each step, reading how it went, and saying the result in plain words. |
+| `ios/Lens/Link/CompassKeep.swift` | What Lens keeps for the glasses' compass and the sums around it: the copy of the calibration (`CompassKept`, and the `lens://compass-restore` link that puts one in), what to send when the glasses and Lens differ (`CompassSync.plan`), and the check against the way the wearer walks (`WalkCheck`). No Apple frameworks, so the link harness tests it. |
+| `ios/Lens/Model/CompassKeeper.swift` | The compass once it is set up: keeps Lens's copy in this phone's settings and gives it back to glasses that lost theirs, sends the declination (the phone's own true heading minus magnetic heading, asked at most once a day) and the trim, and feeds `WalkCheck` from the phone's course while walking. |
+| `ios/Lens/Link/RadioCheck.swift`, `ExtraMemory.swift` | The reading of radio and battery values with the two radio trials, and the four steps of the extra memory trial. |
 | `ios/Lens/Link/GlassesBackup.swift` | Carries the read-only backup of the glasses' storage chips to the relay. |
-| `ios/Lens/Link/GlassesMicTest.swift` | Fetches a microphone test clip from the glasses and hands it to the relay. |
-| `ios/Lens/Link/GlassesLinkSpeed.swift` | The link speed test. |
 | `ios/Lens/Link/FirmwareInstall.swift` | The phone's side of an install onto glasses that run the stock firmware. |
+| `ios/Lens/Link/Hosted*.swift` | Apps whose script runs in Lens while the glasses draw: the messages and drawing (`HostedWire`), reading an `.rpk` (`HostedPackage`), the hosts one may reach (`HostedNet`), the script engine and its limits (`HostedSandbox`, `HostedPrelude`), and the running of one (`HostedRunner`). How to write one: `examples/hosted/README.md`. |
 | `ios/Lens/Link/NavMap.swift`, `SharedPlace.swift`, `NotifyApps.swift`, `LinkJournal.swift` | The driving map frame; a place shared from a maps app; the list of apps whose notifications the glasses show; the phone's own journal of the link. |
 | `ios/Lens/Model/` | App state and services. |
 | `ios/Lens/Model/BluetoothLink.swift` | The CoreBluetooth transport (`BluetoothCentral`, `BluetoothLink`). |
 | `ios/Lens/Model/GlassesLink.swift` | Keeps Lens connected to the glasses, reconnects, restores saved settings, and offers the actions the screens call. |
-| `ios/Lens/Model/GlassesEars.swift` | Listening through the glasses' microphone, and the Maintenance trial switches. |
+| `ios/Lens/Model/GlassesEars.swift` | Listening through the glasses' microphone, which is the only one listened to, and the Maintenance trial switches. |
+| `ios/Lens/Model/TranslateSaid.swift`, `WakePhrase.swift` | What Translate last gave to say aloud; the wake phrase, kept on the phone and on the relay. |
+| `ios/Lens/Model/HostedApps.swift` | The hosted apps kept on the phone and what each is allowed. |
 | `ios/Lens/Model/Relay.swift` | The HTTPS client for the relay. |
-| `ios/Lens/Model/MeetingRecorder.swift`, `PhoneMicrophone.swift`, `LiveMicrophone.swift`, `ProactiveCards.swift`, `ListeningPause.swift` | Meeting recording, the phone's microphone, sentence cutting, cards, and the pause. |
+| `ios/Lens/Model/MeetingRecorder.swift`, `PhoneMicrophone.swift`, `LiveMicrophone.swift`, `ProactiveCards.swift`, `ListeningPause.swift` | Meeting recording, what is done with what the glasses hear (Ask, Translate, voice samples, cards), sentence cutting, cards, and the pause. All of it is from the glasses' microphone. Lens never uses the phone's. |
 | `ios/Lens/Model/DashboardFeed.swift`, `Ahead.swift`, `Reminders.swift`, `Timers.swift` | The calendar, weather and battery feed; the morning briefing, nudges and pre-meeting card; Apple Reminders; timers. |
 | `ios/Lens/Model/Navigator.swift`, `PlaceSearch.swift` | Driving directions (Apple Maps) and place search. |
-| `ios/Lens/Model/FirmwareUpdater.swift`, `BackupRun.swift`, `MicTest.swift`, `LinkSpeedTest.swift`, `VoiceBook.swift` | State behind the Maintenance and Voices screens. |
+| `ios/Lens/Model/FirmwareUpdater.swift`, `BackupRun.swift`, `VoiceBook.swift` | State behind the Maintenance and Voices screens. |
 | `ios/Lens/Model/Intents.swift` | Shortcuts and Siri actions. |
-| `ios/Lens/Views/` | The screens: `Views.swift` (Record, Ask, Meetings, Settings), `NavigateView.swift` (Drive), `MemoryView.swift`, `GlassesView.swift`, `NotificationsView.swift`, `MaintenanceView.swift`, `FirmwareUpdateView.swift`, `VoicesView.swift`. `Fold.swift` shows two panes on a wide screen and one on a narrow one. `Theme.swift` holds colours and shared controls. |
+| `ios/Lens/Views/` | The screens: `Views.swift` (Record, Ask, Meetings, Settings), `NavigateView.swift` (Drive), `MemoryView.swift`, `GlassesView.swift`, `NotificationsView.swift`, `MaintenanceView.swift`, `FirmwareUpdateView.swift`, `VoicesView.swift`, `HostedAppsView.swift`, `CompassSetupView.swift`, `TranslateSaidView.swift`, `WakePhraseSection.swift`. `Fold.swift` shows two panes on a wide screen and one on a narrow one. `Theme.swift` holds colours and shared controls. |
 | `ios/Lens/Resources/Assets.xcassets` | The app icon and accent colour. |
 | `ios/Lens/Lens-Bridging-Header.h` | Exposes the C Opus decoder to Swift. |
 | `ios/Vendor/opus-celt/` | The CELT layer of libopus, in C, with its licence and authors files. Used to decode sound from the glasses. |
 | `ios/LensShare/ShareViewController.swift` | The "Drive with Lens" share extension. It reads a shared place, opens Lens with a `lens://drive` link and closes. It keeps and sends nothing itself. |
-| `ios/LinkHarness/main.swift` and `ios/Package.swift` | A Mac command-line tool built from `Lens/Link` plus the harness. It runs the app's link code against the firmware's own responder over stdin and stdout, so the protocol can be tested without a phone or glasses. |
+| `ios/LinkHarness/main.swift`, `Hosted.swift` and `ios/Package.swift` | A Mac command-line tool built from `Lens/Link` plus the harness. It runs the app's link code against the firmware's own responder over stdin and stdout, so the protocol can be tested without a phone or glasses. |
 | `ios/upload.sh` | Builds on a Mac from a Linux machine and uploads to TestFlight. See "TestFlight" above. |
 
 `Lens/Info.plist` and `Lens/Lens.entitlements` are not in the repository. `project.yml` names them and XcodeGen writes them.
 
 ### How the app talks to the glasses
 
-Lens talks to the glasses over Bluetooth LE. It needs the Orange firmware on the glasses for the dashboard; the stock firmware answers only the sign-in, status and install messages.
+Lens talks to the glasses over Bluetooth LE. It needs the io-local firmware on the glasses for the dashboard; the stock firmware answers only the sign-in, status and install messages.
 
-`Model/BluetoothLink.swift` connects to GATT service `0xB81D`. It writes to one characteristic, takes notifications from a second, and reads a 20-byte pairing descriptor from a third. The firmware side is `orange-bt/src/gatt.rs` (the attribute table) and `orange-bt/src/ble.rs`. The central is created with a restore identifier, so iOS can start Lens again in the background when the glasses answer.
+`Model/BluetoothLink.swift` connects to GATT service `0xB81D`. It writes to one characteristic, takes notifications from a second, and reads a 20-byte pairing descriptor from a third. The firmware side is `io-local-bt/src/gatt.rs` (the attribute table) and `io-local-bt/src/ble.rs`. The central is created with a restore identifier, so iOS can start Lens again in the background when the glasses answer.
 
-`Link/RNLink.swift` and `orange-bt/src/rnlink.rs` agree on the frame: magic `AA 55`, a big-endian length, a body (sequence number, a flags byte, a business id, the payload) and a CRC-16/XMODEM over the body. Frames that start `55 AA` are acknowledgements; the app drops them. Most payloads are an "envelope": a kind number, a little JSON and optional bytes.
+`Link/RNLink.swift` and `io-local-bt/src/rnlink.rs` agree on the frame: magic `AA 55`, a big-endian length, a body (sequence number, a flags byte, a business id, the payload) and a CRC-16/XMODEM over the body. Frames that start `55 AA` are acknowledgements; the app drops them. Most payloads are an "envelope": a kind number, a little JSON and optional bytes.
 
-`GlassesSession.signIn()` reads the pairing descriptor (its first six bytes are the glasses' address), then sends two messages on business `0x10`. The first is a hello with a six-byte phone id that Lens makes up once. The second is a challenge: each side proves itself with a SHA-256 over the other's random bytes, both addresses and a fixed salt. The salt is public, so the handshake identifies the glasses and keeps nothing secret. Lens signs in as a guest and refuses glasses that say they are tied to an account. The firmware side is the guest authentication in `orange-bt/src/link_service.rs`.
+`GlassesSession.signIn()` reads the pairing descriptor (its first six bytes are the glasses' address), then sends two messages on business `0x10`. The first is a hello with a six-byte phone id that Lens makes up once. The second is a challenge: each side proves itself with a SHA-256 over the other's random bytes, both addresses and a fixed salt. The salt is public, so the handshake identifies the glasses and keeps nothing secret. Lens signs in as a guest and refuses glasses that say they are tied to an account. The firmware side is the guest authentication in `io-local-bt/src/link_service.rs`.
 
-Phone notifications need a bonded, encrypted link. That is ordinary Bluetooth pairing, done by iOS and by `orange-bt/src/smp.rs`. The glasses then read notifications from the phone themselves (`orange-bt/src/ancs.rs`). Lens only tells the glasses which apps to let through.
+Phone notifications need a bonded, encrypted link. That is ordinary Bluetooth pairing, done by iOS and by `io-local-bt/src/smp.rs`. The glasses then read notifications from the phone themselves (`io-local-bt/src/ancs.rs`). Lens only tells the glasses which apps to let through.
 
 The channels. The firmware calls them business ids.
 
@@ -156,9 +170,10 @@ The channels. The firmware calls them business ids.
 |---|---|---|---|
 | `0x10` pairing | The sign-in handshake. | `RNLink.swift`, `GlassesSession.swift` | `link_service.rs` |
 | `0x0F` system | Clock, phone battery and presence, and the settings record (12 or 13 bytes: picture distance, brightness, look-up angle, captions, translation, screen height). | `GlassesSession.swift`, `Model/GlassesLink.swift` | `rnlink.rs` names the business. I did not trace the handler. |
-| `0x09` update service | Firmware name and battery level. Also the stock firmware's own install: the glasses ask for the file list and file ranges, and the phone answers. | `GlassesSession.swift`, `FirmwareInstall.swift` | `link_service.rs` (read-only answers on Orange) |
+| `0x09` update service | Firmware name and battery level. Also the stock firmware's own install: the glasses ask for the file list and file ranges, and the phone answers. | `GlassesSession.swift`, `FirmwareInstall.swift` | `link_service.rs` (read-only answers on io-local) |
 | `0xF2` dashboard | Kind 5: one ready-made text field, or one row of a list (calendar, weather, reminders, to-dos, meetings, agents, navigation, notification apps, live lines, pause, timers). Kind 7: one thing the wearer did on the glasses. | `GlassesWire.swift`, `GlassesBridge.swift`, `NavMap.swift` | `dashboard_wire.rs` |
 | `0xF3` diagnostics | Everything else, by kind. See below. | `GlassesSession.swift` and the files named below | `link_service.rs` |
+| `0xF1` apps | Hosted apps: the list, the screens they send, and the turns and presses that come back. | `HostedWire.swift`, `GlassesSession.swift` | `io-local-protocol/src/hosted.rs` |
 | `0xF4` bulk | Pieces of recorded sound the glasses send without being asked. | `GlassesAudio.swift` | `bulk.rs` |
 
 The kinds on the diagnostics channel, `0xF3`.
@@ -167,16 +182,19 @@ The kinds on the diagnostics channel, `0xF3`.
 |---|---|---|---|
 | 1 | Link report. | `GlassesSession.storageWindow()` | `link_service.rs` |
 | 4 | A piece of the glasses' log. | `GlassesSession.log()` | `link_service.rs` |
-| 10, 11, 12 | Update of Orange from the phone: begin (size, CRC-32, SHA-256), data pieces, commit. | `GlassesSession.install()` | `link_service.rs` |
-| 20 to 23 | Read-only backup of the storage chips. | `GlassesBackup.swift` | `orange-storage/src/backup.rs`, re-exported by `orange-bt` as `store_backup` |
-| 24 to 27 | Storage for kept sound: test, status, forget, keep switch. | `GlassesStorage.swift` | Dispatched in `link_service.rs` (kinds 20 to 28 go to the storage provider) |
-| 30, 31 | Microphone test: fetch a clip, start a test. | `GlassesMicTest.swift` | `link_service.rs` |
-| 32, 33, 34 | Microphone stream: control and status, read a block, "blocks are waiting". Kind 32 also carries the codec choice and the Maintenance trial switches. | `GlassesAudio.swift`, `Model/GlassesEars.swift` | `link_service.rs` |
-| 40 | Link speed test. | `GlassesLinkSpeed.swift` | `link_speed.rs` |
+| 10, 11, 12 | Update of io-local from the phone: begin (size, CRC-32, SHA-256), data pieces, commit. | `GlassesSession.install()` | `link_service.rs` |
+| 20 to 23 | Read-only backup of the storage chips. | `GlassesBackup.swift` | `io-local-storage/src/backup.rs`, re-exported by `io-local-bt` as `store_backup` |
+| 24 to 28 | Storage for kept sound: test, status, forget, keep switch, reading the kept sound. | `GlassesStorage.swift` | Dispatched in `link_service.rs` (kinds 20 to 28 go to the storage provider) |
+| 32, 33, 34 | Microphone stream: control and status, read a block, "blocks are waiting". Kind 32 also carries the Maintenance trial switches. | `GlassesAudio.swift`, `Model/GlassesEars.swift` | `link_service.rs` |
+| 36 | The ten-second test of the bone-conduction and left microphones together: `{"go":1}` starts it, `{}` asks how it stands. The answer carries the trial rule's numbers (`thr`, `fl`), the seconds measured so far (eighteen bytes each), then the fifths of a second (five bytes each), then with `"g":1` the nine gain words (before, during, after). | `BoneMicCompare.swift` | `link_service.rs`, `io-local-hal/src/mic_vpu2.rs`, `io-local-firmware/src/vpu2_test.rs` |
+| 35 | The bone-conduction microphone's ten-second test: `{"go":1}` starts it, `{}` asks how it stands. The answer carries the rows measured so far, twelve bytes each. | `BoneMicTest.swift` | `link_service.rs`, `io-local-hal/src/mic_vpu.rs`, `io-local-firmware/src/vpu_test.rs` |
+| 37 | The reading of radio and battery values, and the two radio trials: `{"probe":1}`, `{"fc":0 or 1}`, `{"rx":0 or 1}`, `{"restart":1}`, or `{}` to ask how they stand. | `RadioCheck.swift` | `link_service.rs`, `radio_try.rs` |
+| 38 | The trial of the extra memory, a step at a time: `{"step":1}` to `{"step":4}`, `{"release":1}` to let its clock go, or `{}` to ask how it stands. The answer has how each step stands (`st`: 0 not made, 1 going, 2 passed, 3 failed, 4 stopped), whether the clock is held (`hold`), and `no` with the reason when a step is refused. | `ExtraMemory.swift` | `link_service.rs`, `io-local-hal/src/psram_trial.rs`, `extra_memory.rs` |
+| 50 | The compass. `{"mark":N}` asks for a step of the set-up (1 to 6 a pose: north, east, south, west, looking down, leaning right; 7 and 8 start and end turning the glasses in the hand; 9 forgets the poses and the saved direction); `{"cx":..,"cy":..,"cz":..,"cr":..,"fx":..,"fy":..,"fz":..}` hands the glasses a calibration to take up and save (tenths of a microtesla, thousandths; out of range is refused); `{"decl":D}` the declination and `{"trim":T}` the walking correction, tenths of a degree (at most 40 and 15 either way), both saved; `{"live":1}` asks for the heading and keeps the compass read for five seconds more with the display asleep; `{}` only asks how it stands. Keys may go together. The answer is two pieces of JSON: the first with the state, the heading (`hd`, -1 for none), whether it counts from true north (`tn`), the declination (`dc`, 9999 for none) and the trim (`tr`); the second, in the bytes, with the last pose's readings, the fit, the mount angles, the mapping found, and what is kept and from where (`cal`: 1 the saved settings, 2 the phone, 3 a set-up). | `CompassSetup.swift`, `CompassKeep.swift` | `link_service.rs`, `io-local-imu/src/mag_setup.rs`, `io-local-firmware/src/compass.rs` |
 
-The glasses record into blocks and keep each one until the phone says it has it. The phone writes a block to its own disk before it acknowledges it. Sound is ADPCM by default, or Opus when asked.
+The glasses record into blocks and keep each one until the phone says it has it. The phone writes a block to its own disk before it acknowledges it. Sound is ADPCM. Glasses with an older build could be asked for Opus, so Lens can still decode it.
 
-Orange starts with its own defaults each time. Lens saves the last settings record it wrote and writes it back on the next connection (`GlassesLink.ready`).
+io-local starts with its own defaults for the settings record: brightness, picture distance and the like. Lens saves the last record it wrote and writes it back on the next connection (`GlassesLink.ready`). The settings made on the glasses, such as Look Around, Motion and Crown, and the compass calibration are saved on the glasses' own storage chip.
 
 ### How the app talks to the relay
 
@@ -194,13 +212,15 @@ The app calls these kinds of endpoint:
 - Memory: `/api/memory/...`, `/api/briefing/...`, `/api/nudges`, `/api/prep`.
 - Voices: list, enrol, rename, merge and delete (`/api/voices...`).
 - Names and terms: `/api/vocabulary`.
+- Wake phrase: `/api/wake-phrase`.
 - Dashboard feed: the phone's calendar, weather, battery and reminders go up (`/api/dashboard`, `/api/reminders`). The glance feed, agents, recent meetings and to-dos come down (`/api/glance`, `/api/agents...`, `/api/recent`, `/api/todos/done`).
 - Navigation: street lines around a position (`/api/roads`).
-- Glasses maintenance: the Orange update and its payload, the stock install package and its files, firmware and dashboard-app status when the desktop holds the link, glasses settings through the desktop, and "release the glasses" (`/api/glasses/...`).
-- Backup and tests: `/api/glasses-backup/next` (from `GlassesBackup.swift`) and `/api/mic-test` (from `GlassesMicTest.swift`).
+- Glasses maintenance: the io-local update and its payload, the stock install package and its files, firmware and dashboard-app status when the desktop holds the link, glasses settings through the desktop, and "release the glasses" (`/api/glasses/...`).
+- Hosted apps: `/api/hosted-apps` and `/api/hosted-apps/<name>.rpk`.
+- Backup: `/api/glasses-backup/next` (from `GlassesBackup.swift`).
 - Logs: `/api/glasses-log` and `/api/phone-log`.
 
-The phone calls the Apple services itself: WeatherKit, MapKit and EventKit (calendar and reminders). These calls do not go through the relay.
+The phone calls the Apple services itself: WeatherKit, MapKit and EventKit (calendar and reminders). These calls do not go through the relay. A hosted app that you allowed to reach a host also calls it from the phone.
 
 ## What can be controlled from the app
 
@@ -212,10 +232,10 @@ The risk notes repeat the text that the app shows and the comments in the source
 
 | Screen | Control | What it does | Default / notes |
 |---|---|---|---|
-| Record | Round button: Start meeting / Stop and write up | Phone and relay. `MeetingRecorder.start()` opens a meeting on the relay and uploads audio pieces. `stop()` asks the relay to finish and write it up. | Not recording. |
-| Record | Listen all day | Phone and relay. `ProactiveCards.on`. Each finished sentence goes to the relay. A card may come back and is shown on the glasses. The day's transcript is kept on the relay. Off also stops the all-day session. | Off. |
+| Record | Round button: Start meeting / Stop and write up | Phone and relay. `MeetingRecorder.start()` opens a meeting on the relay and uploads pieces of what the glasses' microphone hears, as WAV files. `stop()` asks the relay to finish and write it up. | Not recording. The glasses must be connected. If they are not, Lens says so and records nothing. If they go away during a meeting, it waits for them. |
+| Record | Listen all day | Phone and relay. `ProactiveCards.on`. Each finished sentence goes to the relay. A card may come back and is shown on the glasses. The day's transcript is kept on the relay. Off also stops the all-day session. | On, for a new install too (`LensDefaults.listenAllDay`). A value switched by hand is kept. |
 | Record | Only people I've named | Relay. `ProactiveCards.namedOnly`. Uploads carry `known=1`, and the relay leaves out voices that have no name. | Off. Disabled until the relay knows your voice. |
-| Record | Only with the glasses | Phone. `ProactiveCards.withGlassesOnly`. Nothing heard leaves the phone while the glasses are not connected (a drop of under two minutes does not count). | Off. |
+| Record | Only with the glasses | Phone. `ProactiveCards.withGlassesOnly`. Nothing heard leaves the phone while the glasses are not connected (a drop of under two minutes does not count). | On, for a new install too (`LensDefaults.onlyWithGlasses`). A value switched by hand is kept. |
 | Record | Pause for 30 minutes / Resume now | Phone and glasses. `ListeningPause`. Nothing heard is kept or sent until the pause ends. The glasses are told the end time. A meeting you record yourself carries on. | Not paused. |
 | Record | Timers: Cancel | Phone and glasses. `Timers.cancel`. Removes the timer and tells the glasses. | Shown only while a timer runs. |
 | Record | Write-up link | Opens the meeting that just ended. | Shown after a meeting. |
@@ -256,18 +276,22 @@ The risk notes repeat the text that the app shows and the comments in the source
 |---|---|---|---|
 | Glasses | Connect from this phone | Phone. `GlassesLink.enabled`. On: Lens asks the relay to let go of the glasses and holds the Bluetooth link itself. Off: the desktop keeps the link and Lens changes settings through the relay. | Off. Turning it on is what asks for Bluetooth permission. |
 | Glasses | Press to send what I say | Phone. `confirmBeforeSending`. On: a dictated draft waits for a press on the glasses. Off: it is sent after three seconds. | Off. |
-| Glasses | Translate from | Phone. `PhoneMicrophone.spokenLanguage`. The language sent to the relay with Translate. "English" shows captions. Applies the next time Translate starts. | Any language. |
-| Glasses | Keep the microphone ready | Phone. `PhoneMicrophone.keepReady`. Lens holds the phone's microphone so Ask and Translate can start from the glasses with the phone locked. | On. Costs phone battery; iOS shows the microphone dot. Switched off by Lens if it closed unexpectedly while taking the microphone. |
+| Glasses | Always translate | Phone. `PhoneMicrophone.spokenLanguage`. The language sent to the relay with Translate. "Any language, both ways" learns the other person's language from what they say, or from you when you say "in German". Then your English comes back in it. "English" shows captions. Applies the next time Translate starts. | Any language, both ways. |
+| Glasses | Show how to say it | Phone and relay. `TranslateSaid.wanted`. What you say in English comes back with a say-it line to read aloud, such as "GOO-ten MOR-gen". A language that the glasses cannot draw always comes that way. Lens shows it as written. | On. |
 | Glasses | Brightness | Glasses. Written to the settings record. | Read from the glasses. Setting it turns off automatic brightness (app text). |
 | Glasses | Screen height | Glasses. Where the picture sits on the panel. | Shown only if the firmware has the setting. |
 | Glasses | Picture distance: Near / Middle / Far | Glasses. | Read from the glasses. |
 | Glasses | Look up to wake | Glasses. The head-up angle, 0 to 60 degrees. | 20 in the app's model until read from the glasses. |
 | Glasses | Save | Relay. Sends the settings to the desktop, which passes them on. | Only when Connect from this phone is off. |
-| Glasses | Phone notifications, Maintenance, Controls | Open those pages. | |
+| Glasses | Phone notifications, Apps, Maintenance, Controls | Open those pages. | |
 | Glasses | Pull to refresh; Retry on an error | Reads settings again. | |
 | Notifications | Show phone notifications | Glasses. Lens sends the list of allowed apps. iOS asks to pair on first use. The notifications go from the phone to the glasses directly. | Off. |
 | Notifications | One switch per app | Glasses. Adds or removes that app. | Messages, Phone, Teams and Outlook on; the rest off. |
 | Notifications | All other apps | Glasses. Lets through every app not in the list. | Off. |
+| Apps | Choose a file on this phone, Look on my desktop, Add | Phone and relay. Adds a hosted app from an `.rpk` file. | At most 8 apps. |
+| Apps | See my next calendar entries | Phone. Lets the app read the next timed entries. | Off. Shown only if the app asks. It also needs the calendar switch in Settings. |
+| Apps | Reach (a host) | Phone. Lets the app reach that host over https. | Off. One switch for each host that the app names. Hosts on the refused list have no switch. |
+| Apps | Remove | Phone. Deletes the app and what you allowed it. | |
 
 ### Maintenance (`Views/MaintenanceView.swift`)
 
@@ -275,37 +299,39 @@ The screen calls these "the things done rarely and with care".
 
 | Screen | Control | What it does | Default / notes |
 |---|---|---|---|
-| Maintenance | Update the glasses | **Firmware write.** Fetches the Orange build from the relay, checks its size and SHA-256, and sends it over the link (`GlassesSession.install`). The glasses check it whole, write it and restart. | Shown when the relay's build differs from the one on the glasses. Glasses connected. App text: the stock firmware beside it is not touched; if the update was not written whole the glasses fall back to the stock firmware. The glasses refuse below 20% battery. |
+| Maintenance | Update the glasses | **Firmware write.** Fetches the io-local build from the relay, checks its size and SHA-256, and sends it over the link (`GlassesSession.install`). The glasses check it whole, write it and restart. | Shown when the relay's build differs from the one on the glasses. Glasses connected. App text: the stock firmware beside it is not touched; if the update was not written whole the glasses fall back to the stock firmware. The glasses refuse below 20% battery. |
 | Maintenance | Install from the stock firmware | Opens Install firmware (below). | For a first install or after a roll back. |
 | Maintenance | Read the glasses' log | Reads the last part of the glasses' log, shows the Bluetooth lines and sends a copy to the relay. Share and Done in the sheet. | Read-only. |
 | Maintenance | Back up the glasses / Stop | Copies the glasses' storage chips to the relay. The relay decides what to ask; the phone only carries. Stop keeps what was copied and a later run carries on. | **Read-only**: nothing on the glasses is changed. Takes half an hour to an hour. The copy holds the glasses' pairing keys, so keep it private. |
-| Maintenance | Listen only through the glasses | **Experimental.** `GlassesEars.allowed`. The glasses' microphone becomes the only one listened to. The phone's is let go and not taken up again. The first minute heard is sent to the relay for inspection. | Off. Source comment: "new and unproven on the device". |
-| Maintenance | Send a microphone test | The glasses record a few seconds. The clip goes to the relay, which keeps it and says whether it found speech. | Test only. |
-| Maintenance | Test the other microphones | A guided test of pairs of the glasses' pickups. Clips go to the relay. | Test only. |
-| Maintenance | Send a minute of what the glasses hear | Keeps the next minute of the glasses' stream and sends it to the relay. | Needs Listen only through the glasses. |
-| Maintenance | Smaller sound from the glasses | Asks the glasses for Opus in place of ADPCM. | Off. Uses more glasses battery (app text). |
-| Maintenance | Finer sound (32 kbit/s) | Opus at 32 kbit/s in place of 24. | Off. Shown only with Smaller sound on. |
+| Maintenance | Listening through | A line that says how the glasses' microphone stream is going. Lens listens only through the glasses' microphone, never the phone's. | Read-only. Not a switch. |
+| Maintenance | Compare the bone-conduction and left microphones (10 s) | **Trial.** `BoneMicCompare.run`. The glasses close the usual microphone, open it again with two channels (the left microphone and the bone-conduction pickup, as stock opens them together), measure ten seconds of both over the same moments, and close again. Lens says what to do, counting down from the moment the glasses say both are open: keep the glasses on and do not touch them, speak normally for five seconds, then stay silent while a TV, music or another person makes sound for five. The first second is measured as the microphones come; for the other nine the glasses put stock's 12 dB digital gain on both (only in this test), and put the codec's words back as they found them when it ends. It then shows the gain words before, during and after, and a row for each second: both levels, how far apart they are, how much of the pickup's sound is voice-like (100 to 1000 Hz), how closely the two rise and fall together, and how many frames the loudness rule used today and a trial rule marked as your own voice. The same, and a series for every fifth of a second, goes into the glasses' log as `[VPU2]` lines. | A button, not a switch, under the first test; neither runs while the other does. Normal listening stops for about twelve seconds and starts again by itself; nothing heard is kept or sent. Refused, with the reason, if the glasses are not listening, folded, lying still or being updated. Glasses whose firmware has no such test do not answer, and Lens says so after four seconds. Nothing is remembered: after any restart the glasses use the left microphone alone. |
+| Maintenance | Test the bone-conduction microphone (10 s) | **Trial.** `BoneMicTest.run`. The glasses measure one more second of the usual microphone, close it, open the bone-conduction pickup in the frame for ten seconds, and close that again. Lens shows what to do (speak for five seconds, then stay silent while others talk), then a level for each second and a short verdict. The numbers also go into the glasses' log as `[VPU]` lines. | A button, not a switch. Normal listening stops for about twelve seconds and starts again by itself; nothing heard in the ten seconds is kept or sent. Refused, with the reason, if the glasses are not listening, folded, lying still or being updated. Glasses whose firmware has no such test do not answer, and Lens says so after four seconds. Nothing is remembered: after any restart the glasses use the usual microphone. |
+| Maintenance | Compass | A status line: "Compass: set up · error about N° · facing D° true" (`CompassKeeper.statusWords`), and under it "Checked while walking: off by about N° (M walks)". Each time the glasses connect and each time this screen opens Lens asks how the compass stands (`CompassKeeper.sync`): a calibration of the glasses' that Lens does not hold is copied into this phone's settings; glasses that report none are sent Lens's copy; the declination goes when it differs by more than a degree, and the trim when it differs. "Check while I walk, for 15 minutes" turns the phone's location on for that long so walks can be taken without a route; walks are taken during any route on foot as well. Twenty walks of eight steady seconds are taken after a set-up, then it stops; if they agree (scatter of 6° or less) one correction of at most 15° is sent and saved on the glasses. "Set up again" asks first, then forgets the direction on the glasses and in Lens and opens the guided screen (`Views/CompassSetupView.swift`). A link `lens://compass-restore?c=X,Y,Z&r=R&f=X,Y,Z[&e=E]` (tenths of a microtesla, thousandths, tenths of a degree, as the glasses' log gives them) puts a known calibration into Lens, which sends it to the glasses in place of what they hold. | Glasses connected. The glasses write only their compass chip's four usual registers. The glasses save the calibration, the declination and the trim in their saved settings and keep them through a restart. The phone's location is used only on the phone: the declination and the bearing to walk go to the glasses, sums of angles go to the journal, never a place. |
 | Maintenance | Slower processor while the display is off | **Battery trial.** Allows half clock speed while the display is off. | Off, and off at every start of the glasses. Risk (app text): listening may stutter or lose a little sound; the glasses go back to full speed by themselves. |
-| Maintenance | Radio asleep between its events | **Battery trial.** Lets the radio's controller sleep. | Off, and off at every start. Risk: the link may drop and not come back until the glasses are restarted. |
+| Maintenance | Radio asleep between its events | **Battery trial.** Lets the radio's controller sleep while the glasses rest folded. | Off, and off at every start. Leave it off: it has dropped the link in every test so far, and once needed a ten-second hold of the crown. One failure ends it until the glasses restart. |
 | Maintenance | Deeper rest while folded | **Battery trial.** After twenty seconds folded: radio sleep, half clock speed, and a slower connection. | Off, and off at every start. Risk: the link may drop while folded; opening the glasses puts everything back. |
 | Maintenance | Deep sleep after 10 minutes folded | **Battery trial.** The glasses end the link and stop advertising until opened or put on a charger. Nothing reaches them meanwhile. | Off, and off at every start. |
-| Maintenance | Stop the processor's clock as well | **Battery trial, risky.** Deep sleep at the deeper level. | Off. Shown only with Deep sleep on. App text: "Untried on these glasses." They may restart by themselves while folded; opening may take up to eight seconds to be noticed; a fault would start the stock firmware until Orange is installed again. |
-| Maintenance | Try the extra memory | **Trial, risky.** Asks the glasses to bring up and test memory their software does not use. Nothing is kept in it. | Off, and off at every start. Risk (app text): the glasses may restart once and may then start the stock firmware. They do not try again after that. |
+| Maintenance | Stop the processor's clock as well | **Battery trial, risky.** Deep sleep at the deeper level. | Off. Shown only with Deep sleep on. App text: "Untried on these glasses." They may restart by themselves while folded; opening may take up to eight seconds to be noticed; a fault would start the stock firmware until io-local is installed again. |
+| Maintenance | Read radio and battery values | `RadioCheck.read`. The glasses read the crystal trims (only whether they agree), the receive-gain tables, the scheduler's lead and both battery chips' stored words, and write them into their log as `[PROBE]` lines; Lens then sends the log to the relay. | **Read-only**: nothing on the glasses is changed. |
+| Maintenance | Maker's radio timing, next restart only | **Radio trial.** Stock's bytes 6-7 (`03 02`) in controller command FC71, at the next start of the glasses only. | Off; not kept by Lens or in the glasses' storage. The glasses hold the choice in memory and wipe it before using it. Risk: a slower or lost link until the restart after. |
+| Maintenance | Maker's receive gain, next restart only | **Radio trial.** Stock's three receive-gain tables and its gain-recovery block, at the next start only. | As above. Risk: the glasses may hear the phone badly until the restart after. |
+| Maintenance | Restart the glasses now | Restarts the glasses to use the radio trial chosen. | Shown only when one is chosen. Asks to confirm. The glasses refuse in their first minute, when a restart would start the stock firmware. |
+| Maintenance | Extra memory: 1 Read the clock and memory values | Trial. `ExtraMemory.make`. Reads the values of the clock and the memory while the display draws and while it is still. | Read-only. A button. The glasses refuse in their first 75 seconds, when folded, during an update, with a battery under 20%, or when the batteries are warm. The same rules hold for all four steps. |
+| Maintenance | Extra memory: 2 Keep the memory's clock on, Let the clock go again | Trial. Keeps the clock of the memory on until you let it go or the glasses restart. | Needs step 1. Costs battery. |
+| Maintenance | Extra memory: 3 Try six words | Trial, risky. Writes six words, reads them and puts the old words back. This is the first touch of the memory. | Needs step 2. Not proven on the glasses. An earlier trial of this memory hung them. If they stop, hold the crown for 10 seconds. |
+| Maintenance | Extra memory: 4 Test all 64 MB | Trial, risky. Writes and reads all of the memory. Takes a few minutes. | Needs step 3. Not proven on the glasses. |
 | Maintenance | Test ship mode (on the charger) | **Trial.** Asks each battery to cut itself off, once. | A button, not a switch. The glasses refuse it without a charger. If they keep running a minute after leaving the charger they take the setting back out. |
-| Maintenance | Test the link speed | Sends made-up bytes each way for a few seconds and shows the rates. The figures go to the phone's journal, which is sent to the relay. | Test only. |
-| Maintenance | Test the glasses' storage | **Writes to the glasses.** Erases, writes and reads back one unused block. Must pass before any sound is kept. | App text: back up the glasses first. |
-| Maintenance | Keep hours of audio on the glasses | **Destructive, cannot be undone.** On: runs the storage test if needed, then takes the stock firmware's data area for kept sound. Off: erases what is held. | Read from the glasses. Asks to confirm both ways. On erases the stock firmware's saved data (its pairing, settings and recordings). |
+| Maintenance | Keep sound on the glasses while the phone is away | **On as it comes.** `GlassesStorage.keepByDefault`, each time the glasses connect: unless it was switched off here, Lens switches it on by itself (the storage test if needed, where the glasses erase, write and read back one unused block, then the takeover of the stock firmware's data area, which cannot be undone). The glasses remember it as a mark on their storage chip, so after a restart they keep sound before the phone is back. Sound heard away from the phone is then kept for hours and fetched later, and the glasses' saved settings and compass are written to the last four blocks of the same area. | On. Off asks to confirm: sound heard while the phone is away is then lost after a few minutes, and what the glasses hold is erased. An off made here is noted (`glassesKeepSound` = "off") and Lens does not switch it back on. The glasses refuse in their first 75 seconds and during an update; Lens tries again. Settings already saved on the glasses go on being saved while this is off. |
 | Maintenance | Forget what the glasses are holding | **Destructive.** Erases the sound held on the glasses. | Asks to confirm. What the phone has not fetched is lost. |
-| Maintenance | Look at the Bluetooth chip's storage | **Risky.** A read the firmware has not done before. | Asks to confirm. App text: if the chip does not answer, the glasses restart into the stock firmware and Orange has to be installed again. A backup does not need this. |
 | Maintenance | Check glasses firmware / Install firmware | Relay. The desktop checks, or installs, over its own Bluetooth link. | Shown only when Connect from this phone is off. Install asks to confirm and is enabled only when the relay says its checks pass. |
 | Maintenance | Check dashboard app / Update dashboard app | Relay. The desktop checks, or installs, the dashboard app package. | Shown only when Connect from this phone is off. Update asks to confirm. |
 
-How the trials behave, from `Model/GlassesEars.swift` and `orange-bt/src/link_service.rs`:
+How the trials behave, from `Model/GlassesEars.swift` and `io-local-bt/src/link_service.rs`:
 
 - The trial switches ride on the audio control message (diagnostics kind 32).
 - The firmware starts with every trial off.
 - If the glasses restart while a trial is on, Lens switches all the trial switches off and says so.
-- The app's text says a switch is taken up within ten seconds while listening through the glasses is on.
+- The app's text says a switch is taken up within ten seconds while Lens is listening.
 
 ### Install firmware (`Views/FirmwareUpdateView.swift`)
 
@@ -321,6 +347,7 @@ How the trials behave, from `Model/GlassesEars.swift` and `orange-bt/src/link_se
 | Settings | Relay address | Phone. The HTTPS address of your relay. | `RELAY_HOST` from `Local.xcconfig`, or empty. |
 | Settings | Check connection | Relay. Calls the health endpoint and says whether speech-to-text is running. | |
 | Settings | Live notes during meetings | Relay. Audio uploads ask for notes as the meeting goes. | On. |
+| Settings | Wake phrase, Save wake phrase, Use Hey Claude | Phone and relay. What you say to ask something while Lens listens all day. 2 to 4 words, letters only, at least 3 syllables, at most 32 characters, and not only everyday words. The relay refuses a phrase that breaks these rules and says why. | Hey Claude. Not measured with real speech for other phrases. |
 | Settings | Send notes as notifications | Phone. Each note is posted as a phone notification, which the glasses can mirror. | On. |
 | Settings | Show my calendar on the glasses | Phone and relay. Adds coming calendar entries to the dashboard feed. | Off. Asks for calendar access. |
 | Settings | Show the weather on the glasses | Phone and relay. Adds Apple Weather to the feed. | Off. Uses location. |
@@ -346,7 +373,7 @@ How the trials behave, from `Model/GlassesEars.swift` and `orange-bt/src/link_se
 | Voice | Add a sample | Opens the sample sheet for this voice. | |
 | Voice | Merge into another person | Relay. Merges two entries for one person. | Asks to confirm. |
 | Voice | Delete voiceprint / Forget this voice | Relay. Deletes the voiceprint. Old transcripts keep the name. | Asks to confirm. |
-| Sample sheet | Name, Start recording, Stop, Record another, Try again, Done, Cancel | Phone and relay. Records 10 to 30 seconds from the phone's microphone and sends it to the relay to learn. | Stop is enabled after 10 seconds. Recording stops by itself at 30. |
+| Sample sheet | Name, Start recording, Stop, Record another, Try again, Done, Cancel | Phone and relay. Records 10 to 30 seconds from the glasses' microphone and sends it to the relay to learn. | Stop is enabled after 10 seconds. Recording stops by itself at 30. |
 
 ### Opening trouble (`App/Crumbs.swift`)
 

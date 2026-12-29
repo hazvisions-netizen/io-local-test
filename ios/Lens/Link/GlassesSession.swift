@@ -32,8 +32,6 @@ actor GlassesSession {
     private var nudged = false
     /// Pieces of blocks the glasses sent unasked (business 0xF4), in the order they came.
     private var pushed: [Data] = []
-    /// A link speed test's pieces being counted as they arrive (see `linkSpeedDown`).
-    private var speed: SpeedCount?
     /// How many storage questions these glasses take at once, once asked (see `storageWindow`).
     private var storageWindowKnown: Int?
     private var busy = false
@@ -48,6 +46,11 @@ actor GlassesSession {
     /// What the wearer does on the glasses, in order. Ends when the link drops.
     nonisolated let actions: AsyncStream<GlassesWire.Action>
 
+    private let hostedSink: AsyncStream<HostedWire.Reply>.Continuation
+
+    /// What the glasses say about hosted apps, and what is on their display. Ends when the link drops.
+    nonisolated let hosted: AsyncStream<HostedWire.Reply>
+
     /// `phone` is six bytes that name this phone to the glasses.
     init(
         transport: any LinkTransport,
@@ -60,6 +63,7 @@ actor GlassesSession {
         self.timeout = timeout
         self.random = random
         (actions, actionSink) = AsyncStream.makeStream(of: GlassesWire.Action.self)
+        (hosted, hostedSink) = AsyncStream.makeStream(of: HostedWire.Reply.self, bufferingPolicy: .bufferingNewest(64))
         (updateMessages, updateSink) = AsyncStream.makeStream(of: RNLink.Envelope.self)
     }
 
@@ -88,9 +92,6 @@ actor GlassesSession {
             if frame.business == GlassesAudio.pushBusiness {
                 // A piece of what the glasses heard, sent without being asked for.
                 pushed.append(frame.payload)
-            } else if speed != nil, frame.business == RNLink.Business.diagnostics.rawValue,
-               let piece = GlassesLinkSpeed.piece(in: frame.payload) {
-                count(piece)
             } else if var gathering, frame.business == RNLink.Business.diagnostics.rawValue,
                let answer = GlassesBackup.answer(in: frame.payload) {
                 gathering.got.append(answer)
@@ -114,6 +115,8 @@ actor GlassesSession {
             } else if frame.business == RNLink.Business.ota.rawValue,
                       let envelope = try? RNLink.parseEnvelope(frame.payload) {
                 updateSink.yield(envelope)
+            } else if let reply = HostedWire.reply(in: frame) {
+                hostedSink.yield(reply)
             }
             // Anything else (status pushes, echoes nobody asked for) is not needed and is dropped.
         }
@@ -130,12 +133,9 @@ actor GlassesSession {
             self.gathering = nil
             gathering.done.resume(throwing: error)
         }
-        if let done = speed?.done {
-            speed?.done = nil
-            done.resume()
-        }
         actionSink.finish()
         updateSink.finish()
+        hostedSink.finish()
     }
 
     private func timedOut(_ id: Int) {
@@ -275,6 +275,11 @@ actor GlassesSession {
         try await put(json: "{\"field\":\"\(name)\",\"index\":\(index),\"count\":\(count),\"rev\":\(rev)}", value: value, what: name)
     }
 
+    /// A message about hosted apps (`HostedWire`). The glasses answer when they have shown it.
+    func postHosted(_ messages: [Data]) async throws {
+        for message in messages { try await post(.nativeApp, message) }
+    }
+
     // MARK: Clock, phone and settings
 
     func setClock(_ date: Date, calendar: Calendar = .current) async throws {
@@ -369,28 +374,26 @@ actor GlassesSession {
     }
 
     /// How listening through the glasses' microphone is going (`GlassesAudio.Status`). With
-    /// `on` the glasses are also told to capture, or to stop; with `codec`, what to encode with
-    /// (1 ADPCM, 2 Opus; a firmware that has only ADPCM takes no notice), and with `kbps`,
-    /// Opus's rate (12 to 32).
+    /// `on` the glasses are also told to capture, or to stop.
     /// `push` asks for blocks to be sent as they are made, with no asking for each; `have` says
     /// which blocks of which start of the glasses the phone has safely (all below the number).
     func audioStatus(
-        on: Bool? = nil, codec: UInt8? = nil, kbps: Int? = nil, push: Bool? = nil, have: (boot: UInt32, below: UInt32)? = nil,
+        on: Bool? = nil, push: Bool? = nil, have: (boot: UInt32, below: UInt32)? = nil,
         power: (slowClock: Bool, radioSleep: Bool)? = nil,
-        folded: (deeper: Bool, deepMinutes: Int, depth: Int, shipTest: Bool)? = nil,
-        memoryTrial: Bool? = nil
+        folded: (deeper: Bool, deepMinutes: Int, depth: Int, shipTest: Bool)? = nil
     ) async throws -> RNLink.Envelope {
         let business = RNLink.Business.diagnostics.rawValue
         let fields = [
-            on.map { "\"on\":\($0 ? 1 : 0)" }, codec.map { "\"codec\":\($0)" }, kbps.map { "\"kbps\":\($0)" },
+            on.map { "\"on\":\($0 ? 1 : 0)" },
+            // Glasses with an older build could be told to encode as Opus, and stay so until
+            // they restart. Whoever sets the stream up says ADPCM (1); a newer build reads past it.
+            on != nil || push != nil ? "\"codec\":\(GlassesAudio.adpcm)" : nil,
             push.map { "\"push\":\($0 ? 1 : 0)" }, have.map { "\"boot\":\($0.boot),\"ack\":\($0.below)" },
             // The two battery trials in Maintenance. A firmware without them reads past the words.
             power.map { "\"slow\":\($0.slowClock ? 1 : 0),\"rsl\":\($0.radioSleep ? 1 : 0)" },
             // The trials for folded glasses: a deeper rest, deep sleep after so many minutes
             // (0 is off) at a depth, and, once, a test of ship mode.
             folded.map { "\"dfr\":\($0.deeper ? 1 : 0),\"dsl\":\($0.deepMinutes),\"dsd\":\($0.depth)" + ($0.shipTest ? ",\"ship\":1" : "") },
-            // The trial of the glasses' extra memory in Maintenance.
-            memoryTrial.map { "\"xmem\":\($0 ? 1 : 0)" },
         ].compactMap { $0 }
         let json = "{" + fields.joined(separator: ",") + "}"
         let frame = try await request(.diagnostics, RNLink.envelope(kind: 32, json: json)) { frame in
@@ -420,29 +423,6 @@ actor GlassesSession {
     func audioNudged() -> Bool {
         defer { nudged = false }
         return nudged
-    }
-
-    /// Ask the glasses to record a microphone test now (see `GlassesMicTest`). Firmware from
-    /// before it could be asked does not answer.
-    func micTestStart(pair: Int? = nil) async throws -> RNLink.Envelope {
-        let business = RNLink.Business.diagnostics.rawValue
-        // With a pair the glasses record two of their pickups at once; without, the one as before.
-        let json = pair.map { "{\"go\":1,\"pair\":\($0)}" } ?? "{\"go\":1}"
-        let frame = try await request(.diagnostics, RNLink.envelope(kind: 31, json: json)) { frame in
-            frame.business == business && (try? RNLink.parseEnvelope(frame.payload))?.kind == 31
-        }
-        return try RNLink.parseEnvelope(frame.payload)
-    }
-
-    /// One piece of a microphone test's clip `clip` (0 or 1), from byte `from`. An answer to an
-    /// earlier, given-up request for another piece or the other clip is not taken for this one.
-    func micClip(from: Int, clip: Int = 0) async throws -> RNLink.Envelope {
-        let business = RNLink.Business.diagnostics.rawValue
-        let frame = try await request(.diagnostics, RNLink.envelope(kind: 30, json: "{\"from\":\(from),\"clip\":\(clip)}")) { frame in
-            guard frame.business == business, let answer = try? RNLink.parseEnvelope(frame.payload), answer.kind == 30 else { return false }
-            return answer.json["ok"]?.int != 1 || (answer.json["from"]?.int == from && (answer.json["clip"]?.int ?? 0) == clip)
-        }
-        return try RNLink.parseEnvelope(frame.payload)
     }
 
     /// Ask the glasses' storage a few questions at once (a backup: `GlassesBackup`) and collect
@@ -475,8 +455,8 @@ actor GlassesSession {
         }
     }
 
-    /// How many storage questions to have in the air at once. Orange that sends its answers
-    /// in long packets says so in its link report and takes more; older Orange gets the eight
+    /// How many storage questions to have in the air at once. io-local that sends its answers
+    /// in long packets says so in its link report and takes more; older io-local gets the eight
     /// it always did. Asked once a connection.
     func storageWindow() async -> Int {
         if let storageWindowKnown { return storageWindowKnown }
@@ -490,124 +470,7 @@ actor GlassesSession {
         return window
     }
 
-    // MARK: Link speed (see `GlassesLinkSpeed`)
-
-    private struct SpeedCount {
-        var bytes = 0
-        var wrong = 0
-        var first: ContinuousClock.Instant?
-        var last: ContinuousClock.Instant?
-        var end: RNLink.Envelope?
-        var done: CheckedContinuation<Void, Never>?
-    }
-
-    struct SpeedDown: Sendable {
-        let bytes: Int
-        let wrong: Int
-        let seconds: Double
-        let glassesMs: Int
-        let facts: GlassesLinkSpeed.Facts?
-    }
-
-    struct SpeedUp: Sendable {
-        let sent: Int
-        let got: Int
-        let seconds: Double
-        let glassesMs: Int
-        let facts: GlassesLinkSpeed.Facts?
-    }
-
-    private func count(_ piece: GlassesLinkSpeed.Piece) {
-        guard var speed else { return }
-        let now = ContinuousClock.now
-        switch piece {
-        case .data(let offset, let bytes):
-            // A piece out of place is counted whole as wrong: the link keeps order, so it never is.
-            speed.wrong += offset == speed.bytes ? GlassesLinkSpeed.wrong(bytes, at: offset) : bytes.count
-            speed.bytes += bytes.count
-            if speed.first == nil { speed.first = now }
-            speed.last = now
-            self.speed = speed
-        case .done(let envelope):
-            speed.end = envelope
-            let done = speed.done
-            speed.done = nil
-            self.speed = speed
-            done?.resume()
-        }
-    }
-
-    private func speedWaitOver() {
-        guard let done = speed?.done else { return }
-        speed?.done = nil
-        done.resume()
-    }
-
-    private func speedAsk(_ json: String) async throws -> RNLink.Envelope {
-        let business = RNLink.Business.diagnostics.rawValue
-        let frame = try await request(.diagnostics, RNLink.envelope(kind: GlassesLinkSpeed.kind, json: json)) { frame in
-            guard frame.business == business, let answer = try? RNLink.parseEnvelope(frame.payload) else { return false }
-            return answer.kind == GlassesLinkSpeed.kind && answer.json["ok"] != nil
-        }
-        return try RNLink.parseEnvelope(frame.payload)
-    }
-
-    /// Have the glasses send up to `bytes` as fast as they can, for at most `seconds`, and
-    /// count what arrives. The time is from the first piece to the last.
-    func linkSpeedDown(bytes: Int, seconds: Double) async throws -> SpeedDown {
-        guard speed == nil else { throw RNLink.Failure("A link speed test is already running.") }
-        speed = SpeedCount()
-        defer { speed = nil }
-        let begun = try await speedAsk("{\"down\":\(bytes)}")
-        guard begun.json["ok"]?.int == 1 else { throw RNLink.Failure("The glasses would not start the test.") }
-        var facts = GlassesLinkSpeed.Facts(begun.json)
-        if speed?.end == nil, failure == nil {
-            let timer = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(seconds))
-                if !Task.isCancelled { await self?.speedWaitOver() }
-            }
-            defer { timer.cancel() }
-            await withCheckedContinuation { done in speed?.done = done }
-        }
-        if let failure { throw failure }
-        if speed?.end == nil {
-            // Time is up: tell the glasses to stop. Their answer comes behind every piece sent.
-            let stopped = try await speedAsk("{\"down\":0}")
-            facts = GlassesLinkSpeed.Facts(stopped.json) ?? facts
-        }
-        let counted = speed ?? SpeedCount()
-        if let end = counted.end { facts = GlassesLinkSpeed.Facts(end.json) ?? facts }
-        let took = counted.first.flatMap { first in counted.last.map { $0 - first } } ?? .zero
-        return SpeedDown(
-            bytes: counted.bytes, wrong: counted.wrong,
-            seconds: Double(took.components.seconds) + Double(took.components.attoseconds) / 1e18,
-            glassesMs: counted.end?.json["ms"]?.int ?? 0, facts: facts
-        )
-    }
-
-    /// Send the glasses up to `bytes` for at most `seconds` and have them say how many arrived.
-    /// The time is from the first piece sent to their answer, which comes after the last.
-    func linkSpeedUp(bytes: Int, seconds: Double) async throws -> SpeedUp {
-        let begun = try await speedAsk("{\"up\":1}")
-        guard begun.json["ok"]?.int == 1 else { throw RNLink.Failure("The glasses would not start the test.") }
-        let clock = ContinuousClock()
-        let start = clock.now
-        var sent = 0
-        while sent < bytes, clock.now - start < .seconds(seconds) {
-            let piece = GlassesLinkSpeed.run(from: sent, count: min(GlassesLinkSpeed.upPiece, bytes - sent))
-            try await post(.diagnostics, RNLink.envelope(kind: GlassesLinkSpeed.kind, json: "{\"o\":\(sent)}", data: piece))
-            sent += piece.count
-        }
-        let end = try await speedAsk("{\"end\":1}")
-        let took = clock.now - start
-        return SpeedUp(
-            sent: sent, got: end.json["got"]?.int ?? 0,
-            seconds: Double(took.components.seconds) + Double(took.components.attoseconds) / 1e18,
-            glassesMs: end.json["ms"]?.int ?? 0, facts: GlassesLinkSpeed.Facts(end.json)
-        )
-    }
-
-    /// Send a new Orange build to glasses that are running Orange, which check it whole, write
+    /// Send a new io-local build to glasses that are running io-local, which check it whole, write
     /// it over their own and restart. Nothing is written unless every byte arrived and its
     /// hashes match; the stock firmware beside it is never touched.
     ///
@@ -667,7 +530,7 @@ actor GlassesSession {
             } else {
                 "The update is not a size the glasses accept."
             }
-        case "not_mux": "These glasses were not set up to run Orange beside the stock firmware."
+        case "not_mux": "These glasses were not set up to run io-local beside the stock firmware."
         case "unsupported": "The firmware on the glasses cannot take updates from Lens."
         case "sha256_mismatch", "crc32_mismatch", "begin_crc32_mismatch", "incomplete":
             "The update did not arrive whole, so the glasses did not write it. Try again."

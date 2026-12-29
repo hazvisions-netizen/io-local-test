@@ -300,7 +300,7 @@ struct VoiceDetailView: View {
                         teaching = .init(id: id, name: voice.name, me: voice.me)
                     } label: {
                         RowLabel(symbol: "mic", title: "Add a sample",
-                                 detail: "Half a minute of this voice, from the phone's microphone.")
+                                 detail: "Half a minute of this voice, from the glasses' microphone.")
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.plain)
@@ -382,9 +382,9 @@ struct VoiceDetailView: View {
 
 // MARK: - A sample
 
-/// Records about half a minute of a voice through the phone's microphone and sends it to the
-/// desktop to learn. The microphone is the one Lens already holds: cards stop for the length of
-/// the sample and start again after it, however the sheet is closed.
+/// Records about half a minute of a voice through the glasses' microphone and sends it to the
+/// desktop to learn. Cards stop for the length of the sample and start again after it, however
+/// the sheet is closed.
 struct VoiceSampleSheet: View {
     struct Target: Identifiable, Hashable {
         /// The voice to add to, or nil for a new one.
@@ -596,7 +596,7 @@ struct VoiceSampleSheet: View {
             let audio = microphone.endSample()
             guard !Task.isCancelled, let audio else { return }
             guard seconds >= Self.least else {
-                phase = .failed(lost ? "Something else took the microphone. Try again when it is free."
+                phase = .failed(lost ? "The glasses are not connected any more. Try again when they are back."
                                      : "That was too short to learn a voice from.")
                 return
             }

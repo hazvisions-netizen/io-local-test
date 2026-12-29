@@ -216,7 +216,7 @@ struct Relay: Sendable {
         return URLSession(configuration: config)
     }()
 
-    private func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET") throws -> URLRequest {
+    func request(_ path: String, query: [URLQueryItem] = [], method: String = "GET") throws -> URLRequest {
         guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw RelayError.badURL }
         components.path = path
         if !query.isEmpty { components.queryItems = query }
@@ -227,7 +227,7 @@ struct Relay: Sendable {
         return request
     }
 
-    private func send<T: Decodable & Sendable>(_ request: URLRequest, body: Data? = nil, timeout: TimeInterval = 60) async throws -> T {
+    func send<T: Decodable & Sendable>(_ request: URLRequest, body: Data? = nil, timeout: TimeInterval = 60) async throws -> T {
         var request = request
         request.timeoutInterval = timeout
         let data: Data
@@ -412,12 +412,11 @@ struct Relay: Sendable {
         return try await send(request, body: body, timeout: 20)
     }
 
-    /// `known` keeps only what named voices said; for all-day listening, never a recorded meeting.
-    func upload(_ audio: Data, to id: String, seq: Int, notes: Bool, known: Bool = false) async throws -> ChunkResult {
-        var query = [URLQueryItem(name: "seq", value: String(seq)), URLQueryItem(name: "notes", value: notes ? "1" : "0")]
-        if known { query.append(URLQueryItem(name: "known", value: "1")) }
+    /// One piece of a meeting, as a WAV file of what the glasses heard.
+    func upload(_ audio: Data, to id: String, seq: Int, notes: Bool) async throws -> ChunkResult {
+        let query = [URLQueryItem(name: "seq", value: String(seq)), URLQueryItem(name: "notes", value: notes ? "1" : "0")]
         var request = try request("/api/meetings/\(id)/audio", query: query, method: "POST")
-        request.setValue("audio/mp4", forHTTPHeaderField: "Content-Type")
+        request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         return try await send(request, body: audio, timeout: 300)
     }
 
@@ -575,14 +574,45 @@ struct Relay: Sendable {
     }
 
     struct Translation: Decodable, Sendable {
+        /// One screen of the glasses' Translate page: `top` bright, `under` dim beneath it.
+        struct Card: Decodable, Sendable {
+            let top: String
+            let under: String
+        }
+
         let heard: String
         let english: String
+        /// Asked how to say it: which language the sentence was in ("en" is the wearer's own),
+        /// and for the wearer's own its rendering as written, how to say it, what it means, and
+        /// the screens the glasses show of it. All absent from a desktop that does not know how.
+        var spoken: String?
+        var native: String?
+        var say: String?
+        var gloss: String?
+        var cards: [Card]?
+        /// With the pair left to the desktop: the conversation's other language by name, once it
+        /// is known; `hint` when the wearer spoke first and it is not; `command` when the wearer
+        /// named it aloud; `theirs` for somebody else's English, shown as heard.
+        var pair: String?
+        var hint: String?
+        var command: Bool?
+        var theirs: Bool?
     }
 
-    /// `from` is the language spoken ("de", or "auto"); `partial` is a sentence still being said.
-    func translate(_ audio: Data, from: String, partial: Bool) async throws -> Translation {
+    /// `from` is the language spoken ("de", "auto", or "de-en" for a conversation both ways);
+    /// `partial` is a sentence still being said; `say` asks how to say the wearer's own aloud.
+    /// With `from` "auto", `session` names this run of Translate, for which the desktop works out
+    /// and keeps the pair, and `own` says where in the sentence the wearer was speaking.
+    func translate(_ audio: Data, from: String, partial: Bool, say: Bool = false, session: String? = nil,
+                   own: String? = nil) async throws -> Translation {
         var query = [URLQueryItem(name: "from", value: from)]
         if partial { query.append(URLQueryItem(name: "partial", value: "1")) }
+        if say { query.append(URLQueryItem(name: "say", value: "1")) }
+        if from == "auto", let session {
+            query.append(URLQueryItem(name: "two", value: "1"))
+            query.append(URLQueryItem(name: "session", value: session))
+        }
+        if let own { query.append(URLQueryItem(name: "own", value: own)) }
         var request = try request("/api/translate", query: query, method: "POST")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         // A draft is replaced within the second, so one that has not come by then is not waited for.
@@ -684,24 +714,38 @@ struct Relay: Sendable {
     }
 
     /// One file of the firmware package, as bytes.
-    /// The Orange build on the desktop that glasses already running Orange can be given.
-    struct OrangeUpdate: Decodable, Sendable, Equatable {
+    /// The io-local build on the desktop that glasses already running io-local can be given.
+    struct IoLocalUpdate: Decodable, Sendable, Equatable {
         let version: String
         let size: Int
         let sha256: String
         let crc32: UInt32
     }
 
-    func orangeUpdate() async throws -> OrangeUpdate {
+    func ioLocalUpdate() async throws -> IoLocalUpdate {
         try await send(try request("/api/glasses/firmware/update"))
     }
 
-    func orangePayload() async throws -> Data {
+    func ioLocalPayload() async throws -> Data {
         var request = try request("/api/glasses/firmware/update/payload")
         request.timeoutInterval = 120
         guard let (data, response) = try? await Self.session.data(for: request) else { throw RelayError.unreachable }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "The desktop did not hand over the update.")
+        }
+        return data
+    }
+
+    /// The hosted apps the owner has built on the desktop.
+    func hostedApps() async throws -> [HostedApps.OnDesktop] {
+        let answer: [String: [HostedApps.OnDesktop]] = try await send(try request("/api/hosted-apps"), timeout: 20)
+        return answer["apps"] ?? []
+    }
+
+    func hostedApp(_ name: String) async throws -> Data {
+        guard let (data, response) = try? await Self.session.data(for: try request("/api/hosted-apps/\(name)")) else { throw RelayError.unreachable }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "The desktop did not hand over \(name).")
         }
         return data
     }

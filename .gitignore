@@ -11,3 +11,5 @@ target/
 /local/
 /relay/local.json
 /ios/Local.xcconfig
+# The folder's old name, kept as a link until the relay is started again.
+/orange

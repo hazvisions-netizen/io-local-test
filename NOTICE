@@ -1,17 +1,17 @@
 The code in this tree is under the MIT licence in LICENSE, except the parts below. Each part keeps
 its own licence and its own copyright.
 
-orange/
-    The Orange firmware starts from RayNeoOrange by std-microblock
-    (https://github.com/std-microblock/RayNeoOrange). It is under the MIT licence in orange/LICENSE,
+io-local/
+    The io-local firmware starts from RayNeoOrange by std-microblock
+    (https://github.com/std-microblock/RayNeoOrange). It is under the MIT licence in io-local/LICENSE,
     copyright (c) 2026 std-microblock. My changes to it are under the same licence. The firmware
-    workspace file, orange/firmware/Cargo.toml, says "MIT OR Apache-2.0" for its crates. That line
+    workspace file, io-local/firmware/Cargo.toml, says "MIT OR Apache-2.0" for its crates. That line
     is from upstream.
 
-orange/firmware/vendor/libopus-1.5.2/
+io-local/firmware/vendor/libopus-1.5.2/
 ios/Vendor/opus-celt/
     The CELT part of libopus 1.5.2, from Xiph.Org and the other authors in the AUTHORS files. It is
-    under the BSD licence in orange/firmware/vendor/libopus-1.5.2/COPYING and
+    under the BSD licence in io-local/firmware/vendor/libopus-1.5.2/COPYING and
     ios/Vendor/opus-celt/LICENSE-opus.txt.
 
 res/app_icon.svg, res/avatar.svg, res/logo.png, res/message.txt

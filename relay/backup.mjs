@@ -1,6 +1,6 @@
 // A read-only backup of the glasses' two flash chips, kept on this desktop.
 //
-// The glasses answer four small questions (orange-storage/src/backup.rs): what they are, the
+// The glasses answer four small questions (io-local-storage/src/backup.rs): what they are, the
 // bytes at a place, whether a stretch is blank, and the checksum of a stretch. Everything else
 // is decided here. The phone only carries: it posts the glasses' answers to `next` and is told
 // what to ask. What has arrived is on disk, so a dropped link, a closed app or a restarted relay
@@ -33,7 +33,7 @@ export const NOR_REGIONS = [
   { name: "ota", start: 0x0e0000, end: 0x180000, what: "the updater that starts the system" },
   { name: "ota_info", start: 0x180000, end: 0x188000, what: "which image to start", unit: true },
   { name: "ota_flag", start: 0x188000, end: 0x190000, what: "update in progress flags", unit: true },
-  { name: "ap", start: 0x190000, end: 0xd50000, what: "stock system, Orange and its apps" },
+  { name: "ap", start: 0x190000, end: 0xd50000, what: "stock system, io-local and its apps" },
   { name: "rn_log", start: 0xd50000, end: 0xd80000, what: "stock's log" },
   { name: "data", start: 0xd80000, end: 0xde0000, what: "stock's settings and Bluetooth bonds", unit: true },
   { name: "apc1", start: 0xde0000, end: 0xfe0000, what: "second processor's program" },
@@ -341,7 +341,7 @@ export class Backup {
         this.confirmed.add(key);
         return true;
       }
-      // The chip no longer holds what was copied: Orange or an update wrote here meanwhile.
+      // The chip no longer holds what was copied: io-local or an update wrote here meanwhile.
       const count = (this.tries.get(`c${key}`) || 0) + 1;
       this.tries.set(`c${key}`, count);
       if (count >= TRIES) {
@@ -955,7 +955,7 @@ export function backupDesk({ dataDir, packageDir, now = () => Date.now() }) {
       // the address of the glasses that gave them, in this run.
       if (!report && answers.some(({ kind, meta }) => kind === KIND.report && meta?.ok !== 1)) {
         // Firmware from before this was added, or glasses whose storage chip did not answer at boot.
-        return { id: null, requests: [], phase: "report", line: "These glasses cannot be backed up yet. Update Orange, then try again.", progress: 0, eta: null, done: false, failed: true, refused: 0 };
+        return { id: null, requests: [], phase: "report", line: "These glasses cannot be backed up yet. Update io-local, then try again.", progress: 0, eta: null, done: false, failed: true, refused: 0 };
       }
       if (!open || !open.fresh || (id && open.id !== id)) {
         const ask = { k: KIND.report, j: JSON.stringify({ s: 0 }) };

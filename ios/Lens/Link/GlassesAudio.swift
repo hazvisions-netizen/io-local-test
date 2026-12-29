@@ -1,7 +1,7 @@
 import Foundation
-#if canImport(OrangeCelt)
+#if canImport(IoLocalCelt)
 // In the app the C comes in through the bridging header; in the Mac test tool it is a module.
-import OrangeCelt
+import IoLocalCelt
 #endif
 
 /// The glasses' own microphone, as Lens hears through it.
@@ -42,21 +42,15 @@ enum GlassesAudio {
         /// Thousandths of the glasses' processor spent reading the microphone, and encoding.
         let reader: Int
         let encoder: Int
-        /// The codec the glasses encode with now (1 ADPCM, 2 Opus) and Opus's kbit/s; nil from
-        /// a firmware that only has ADPCM.
+        /// The codec the glasses encode with now (1 ADPCM; 2 Opus, from an older build that
+        /// was asked for it); nil from a firmware that only has ADPCM.
         let codec: Int?
-        let kbps: Int?
         /// Whether the glasses send blocks as they are made, without being asked for each.
         let push: Bool
         /// How the battery trials stand on the glasses, from a firmware that has them: 1 the
         /// half-pace clock is allowed, 2 the clock is at half pace now, 4 the glasses gave that
         /// up as too slow; 8 the radio may sleep between its events, 16 the glasses gave that up.
         let power: Int?
-        /// How the trial of the extra memory stands, from a firmware that has it. The low
-        /// byte: 0 off, 1 not finished, 2 looked and went no further, 3 it works, 4 a word
-        /// did not read back, 5 cut short by a restart and not made again, 6 already in use.
-        /// Above it, the megabytes found.
-        let memory: Int?
 
         init?(_ answer: RNLink.Envelope) {
             func word(_ name: String) -> UInt32? { answer.json[name]?.int.flatMap { UInt32(exactly: $0) } }
@@ -74,10 +68,8 @@ enum GlassesAudio {
             reader = answer.json["rd"]?.int ?? 0
             encoder = answer.json["enc"]?.int ?? 0
             codec = answer.json["codec"]?.int
-            kbps = answer.json["kbps"]?.int
             push = answer.json["push"]?.int == 1
             power = answer.json["pw"]?.int
-            memory = answer.json["xm"]?.int
         }
 
         /// Finished blocks the phone has not said it has.
@@ -265,10 +257,10 @@ enum GlassesAudio {
         private let state: UnsafeMutableRawPointer
 
         init?() {
-            let size = Int(orange_celt_decoder_size())
+            let size = Int(io_local_celt_decoder_size())
             guard size > 0 else { return nil }
             state = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
-            guard orange_celt_decoder_init(state) == 0 else {
+            guard io_local_celt_decoder_init(state) == 0 else {
                 state.deallocate()
                 return nil
             }
@@ -277,7 +269,7 @@ enum GlassesAudio {
         deinit { state.deallocate() }
 
         /// Forget what came before: the next packet is the first of a stream.
-        func reset() { _ = orange_celt_decoder_reset(state) }
+        func reset() { _ = io_local_celt_decoder_reset(state) }
 
         /// The 320 samples of one packet, or nil if it is not one the glasses make.
         func decode(_ packet: Data) -> [Int16]? {
@@ -285,7 +277,7 @@ enum GlassesAudio {
             var out = [Int16](repeating: 0, count: GlassesAudio.frameSamples)
             let got = packet.withUnsafeBytes { raw in
                 out.withUnsafeMutableBufferPointer { pcm in
-                    orange_celt_decode(state, raw.bindMemory(to: UInt8.self).baseAddress, Int32(raw.count), pcm.baseAddress)
+                    io_local_celt_decode(state, raw.bindMemory(to: UInt8.self).baseAddress, Int32(raw.count), pcm.baseAddress)
                 }
             }
             return Int(got) == GlassesAudio.frameSamples ? out : nil
@@ -495,20 +487,12 @@ enum GlassesAudio {
     struct Listener: Sendable {
         /// Whether the glasses should be capturing now: listening is on and not paused.
         var wanted: @Sendable () async -> Bool = { true }
-        /// The rate Opus is asked for, in kbit/s; nil leaves it as the glasses have it (24).
-        var kbps: @Sendable () async -> Int? = { nil }
-        /// The codec the glasses are asked for (1 ADPCM, 2 Opus); nil is whatever `listen` was given.
-        var codec: @Sendable () async -> UInt8? = { nil }
         /// The battery trials the glasses are asked to run; nil says nothing about them.
         var power: @Sendable () async -> (slowClock: Bool, radioSleep: Bool)? = { nil }
         /// The trials for folded glasses; nil says nothing about them.
         var folded: @Sendable () async -> (deeper: Bool, deepMinutes: Int, depth: Int, shipTest: Bool)? = { nil }
-        /// Whether the trial of the extra memory is asked for; nil says nothing about it.
-        var memoryTrial: @Sendable () async -> Bool? = { nil }
         /// Each answer about the stream.
         var status: @Sendable (Status) async -> Void = { _ in }
-        /// Each answer to a read says whether the glasses are capturing.
-        var capturing: @Sendable (Bool) async -> Void = { _ in }
         /// A whole block, already on the phone's disk. `live` blocks were finished after this
         /// connection began; the others were recorded before it and come when there is nothing live.
         /// `offset` is the phone's time, in milliseconds since 1970, when the glasses' clock read 0.
@@ -523,11 +507,10 @@ enum GlassesAudio {
     /// One request is made at a time and the session takes requests in turn, so the dashboard's
     /// own traffic goes between them. `rest` is how long to wait when there is nothing new;
     /// `often` is how often to ask how the stream is doing; `wall` is the phone's clock.
-    /// `codec` is what the glasses are asked to encode with: ADPCM unless Opus is asked for.
     /// With `push` the glasses are asked to send blocks as they are made; a firmware that
     /// cannot is asked for each block as before.
     static func listen(
-        _ session: GlassesSession, store: Store, to listener: Listener, codec: UInt8 = GlassesAudio.adpcm, push: Bool = true,
+        _ session: GlassesSession, store: Store, to listener: Listener, push: Bool = true,
         rest: Duration = .milliseconds(300), often: Duration = .seconds(10),
         wall: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     ) async throws {
@@ -554,11 +537,9 @@ enum GlassesAudio {
             let answer: RNLink.Envelope
             do {
                 let have = boot.map { (boot: $0, below: min(memory.have.firstMissing(from: tail), live)) }
-                let chosen = await listener.codec() ?? codec
                 answer = try await session.audioStatus(
-                    on: told == want ? nil : want, codec: chosen, kbps: await listener.kbps(), push: push, have: have,
-                    power: await listener.power(), folded: await listener.folded(),
-                    memoryTrial: await listener.memoryTrial())
+                    on: told == want ? nil : want, push: push, have: have,
+                    power: await listener.power(), folded: await listener.folded())
                 untold = 0
             } catch let failure as RNLink.Failure where failure.message == "The glasses did not answer." && boot == nil {
                 // Never an answer about the stream: a firmware from before there was one.
@@ -613,7 +594,6 @@ enum GlassesAudio {
                 if let t = answer.json["tail"]?.int.flatMap({ UInt32(exactly: $0) }) { tail = t }
                 if let h = answer.json["head"]?.int.flatMap({ UInt32(exactly: $0) }) { head = h }
                 capturing = answer.json["cap"]?.int == 1
-                await listener.capturing(capturing)
                 guard from == Int(boot) else {
                     // The glasses restarted: ask what they are now.
                     asked = clock.now - often

@@ -8,6 +8,8 @@ enum RNLink {
         case ota = 0x09
         case system = 0x0F
         case pairing = 0x10
+        /// Apps' own messages; here only those about hosted apps (`HostedWire`).
+        case nativeApp = 0xF1
         case appUpdate = 0xF2
         /// Read-only diagnostics: the glasses' boot record, log and sensors.
         case diagnostics = 0xF3

@@ -56,8 +56,9 @@ enum GlassesBackup {
         var waiting = false
     }
 
-    /// The answer in a diagnostics frame, if it is one of the storage kinds. The JSON is kept as
-    /// sent, so the desktop reads exactly what the glasses wrote.
+    /// The answer in a diagnostics frame, if it is one of the storage kinds, or the
+    /// bone-conduction microphone's test, which is asked the same way (`BoneMicTest`). The JSON
+    /// is kept as sent, so the desktop reads exactly what the glasses wrote.
     static func answer(in payload: Data) -> Answer? {
         let bytes = [UInt8](payload)
         var at = 0
@@ -85,7 +86,7 @@ enum GlassesBackup {
             default: return nil
             }
         }
-        guard let kind, (20...29).contains(kind) else { return nil }
+        guard let kind, (20...29).contains(kind) || kind == BoneMicTest.kind || kind == BoneMicCompare.kind || kind == CompassSetup.kind || kind == RadioCheck.kind || kind == ExtraMemory.kind else { return nil }
         return Answer(kind: kind, json: json, data: data)
     }
 
@@ -93,7 +94,7 @@ enum GlassesBackup {
 
     /// How many questions are in the air at once. The glasses answer each in a few milliseconds
     /// and hold their answers until the radio has room, so this only has to be small enough that
-    /// questions never pile up on their side: the same as an update's pieces. Orange that
+    /// questions never pile up on their side: the same as an update's pieces. io-local that
     /// sends long packets asks for more (`GlassesSession.storageWindow`).
     static let window = 8
 
@@ -173,7 +174,7 @@ enum GlassesBackup {
                 shown.waiting = false
                 report(shown)
             } catch is GlassesBackup.Silent {
-                throw RNLink.Failure("The glasses did not answer. Update Orange, then try again.")
+                throw RNLink.Failure("The glasses did not answer. Update io-local, then try again.")
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

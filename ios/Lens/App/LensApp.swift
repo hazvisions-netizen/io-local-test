@@ -9,7 +9,6 @@ struct LensApp: App {
         Crumbs.begin()
         _trouble = State(initialValue: Crumbs.endedWhileOpening)
         Theme.install()
-        PhoneMicrophone.checkLastRun()
         LinkJournal.keep(at: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("link-journal.txt"))
         LinkJournal.deliver = { text in try? await Relay.current?.savePhoneLog(Data(text.utf8)) }
         LinkJournal.note("Lens started")
@@ -43,6 +42,8 @@ struct LensApp: App {
         _ = ListeningPause.shared
         // So do timers: the ones still running are counted on, the rest forgotten.
         _ = Timers.shared
+        // What wakes it, told to the desktop.
+        WakePhrase.shared.start()
         // The morning briefing, the nudge and the card before a meeting.
         Ahead.shared.start()
         Crumbs.mark("microphone")
@@ -114,6 +115,19 @@ struct RootView: View {
             if navigator.running, tab != .drive { drivingBar }
         }
         .onOpenURL { link in
+            // An app file from Files or the share sheet: taken in, and its page shown.
+            if link.isFileURL {
+                HostedApps.shared.open(link)
+                HostedApps.shared.showPage = true
+                tab = .glasses
+                return
+            }
+            // A compass calibration to put back (`CompassKept.init(link:)`): kept, and sent to
+            // the glasses now, or when they are next connected.
+            if let calibration = CompassKept(link: link) {
+                CompassKeeper.shared.restore(calibration, error: CompassKept.error(link: link))
+                return
+            }
             // A place shared to "Drive with Lens": show the Drive tab, where what happens next is said.
             guard let place = SharedPlace(link: link) else { return }
             tab = .drive

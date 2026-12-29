@@ -55,7 +55,7 @@ test("a whole backup: everything that matters is copied, the rest is checked or 
   assert.equal(manifest.complete, true);
   assert.equal(manifest.glasses.address, "020000000001");
   assert.equal(manifest.chips.nand.protection, 56);
-  assert.deepEqual(manifest.glasses.firmware, ["orange-test"]);
+  assert.deepEqual(manifest.glasses.firmware, ["io-local-test"]);
   assert.equal(manifest.chips.nand.id, "c881c8");
   const region = Object.fromEntries(manifest.nor.regions.map((item) => [item.name, item]));
   assert.equal(region.factory.sha256, sha256(glasses.nor.subarray(0xff8000, 0x1000000)));
@@ -63,7 +63,7 @@ test("a whole backup: everything that matters is copied, the rest is checked or 
   assert.equal(region.factory.bytesFromPackage, 0);
   // The stock programs were not carried: the glasses summed them and the package supplied them.
   assert.ok(region.ap.bytesFromPackage >= 149000 && region.ota.bytesFromPackage >= 39000, JSON.stringify([region.ap, region.ota]));
-  assert.ok(region.ap.bytesRead >= 70000, "Orange, which is in no package, was read");
+  assert.ok(region.ap.bytesRead >= 70000, "io-local, which is in no package, was read");
 
   // The block map, with the replaced block and its mark.
   assert.deepEqual(manifest.nand.blockMap.replaced, [{ partition: "font", logical: 5, from: 6, to: 1004 }]);
@@ -190,7 +190,7 @@ test("a piece damaged on the way is refused, left out of the image and asked for
 test("what changes on the glasses while they are read is read again; a second backup starts afresh", () => {
   const { glasses, make, folder } = setup();
   const desk = make();
-  // Orange writes its settings in the middle of the copy.
+  // io-local writes its settings in the middle of the copy.
   let wrote = false;
   const seen = carry(desk, glasses, {
     stopAt: (reply) => {
@@ -206,14 +206,14 @@ test("what changes on the glasses while they are read is read again; a second ba
   assert.ok(fs.readFileSync(path.join(folder, "nor.bin")).equals(glasses.nor));
 
   // Tapped again later: the finished one is kept under its date and a new one is made.
-  glasses.firmware = "orange-next";
+  glasses.firmware = "io-local-next";
   const next = carry(desk, glasses);
   desk.close();
   assert.equal(next.reply.complete, true);
   const kept = fs.readdirSync(path.dirname(folder)).sort();
   assert.equal(kept.length, 2);
   assert.match(kept[1], /^020000000001\.\d{8}T\d{6}$/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder, "manifest.json"), "utf8")).glasses.firmware, ["orange-next"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder, "manifest.json"), "utf8")).glasses.firmware, ["io-local-next"]);
 });
 
 test("with the options file, stock's own data is copied too", () => {

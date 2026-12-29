@@ -1,11 +1,17 @@
-import AVFoundation
 import Foundation
 import Observation
 import UIKit
 import UserNotifications
 
 /// Records a meeting in short pieces and sends each piece to the relay as it finishes, so the transcript
-/// builds while the meeting is still going. Keeps recording with the phone locked (background audio).
+/// builds while the meeting is still going.
+///
+/// The sound is what the glasses' microphone hears (`GlassesEars` gives it here as it comes). The
+/// phone's microphone is never used. The glasses leave out the time in which nobody speaks, so a
+/// piece holds speech with short gaps, and a stretch with no speech makes no piece.
+///
+/// All-day listening is a session of the same kind with no pieces of its own: what is heard
+/// reaches it a sentence at a time by way of the cards (`ProactiveCards`).
 @MainActor
 @Observable
 final class MeetingRecorder {
@@ -27,8 +33,8 @@ final class MeetingRecorder {
     private(set) var problem: String?
     /// The meeting that just ended, for the screen to show its summary.
     private(set) var finished: Meeting?
-    /// All-day listening: no write-up at the end, quiet pieces are not sent, and the desktop replies with
-    /// an occasional short line instead of meeting notes.
+    /// All-day listening: no write-up at the end, and the desktop replies with an occasional
+    /// short line instead of meeting notes.
     private(set) var ambient = false
 
     /// Seconds of audio per piece. Shorter means the transcript appears sooner; longer transcribes better.
@@ -40,22 +46,20 @@ final class MeetingRecorder {
         var tries = 0
     }
 
-    private var recorder: AVAudioRecorder?
-    private var currentURL: URL?
+    /// The piece being gathered: what the glasses heard since the last one ended, at
+    /// `GlassesAudio.rate`, and whether any of it is sound and not only the quiet between.
+    private var gathered: [Int16] = []
+    private var spoken = false
     private var seq = 0
     private var queue: [Piece] = []
     private var rotation: Task<Void, Never>?
     private var pump: Task<Void, Never>?
-    private var observers: [NSObjectProtocol] = []
     private var meter: Task<Void, Never>?
-    private var loudest: Float = -160
-    /// When the piece being recorded began.
-    private var began = Date()
-    /// True while another app or a call has the microphone and Lens is waiting to get it back.
+    /// True while the glasses are not connected and a meeting is waiting for them.
     private var paused = false
     private static let pausedNotice = "lens.paused"
-    /// A piece quieter than this (decibels, 0 is the loudest possible) is thrown away in all-day listening.
-    private static let quiet: Float = -42
+    /// What is said when there are no glasses to record through.
+    private static let noGlasses = "Connect the glasses to record a meeting. Lens records only through the glasses' microphone."
 
     private var folder: URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("pieces", isDirectory: true)
@@ -63,26 +67,8 @@ final class MeetingRecorder {
         return url
     }
 
-    /// The glasses' microphone is the one listening (`GlassesEars`), so all-day listening leaves
-    /// the phone's alone: the session goes on, and what is heard reaches it by way of the cards.
-    private(set) var handedOver = false
-
-    /// The glasses' microphone took over, or gave the listening back to the phone's.
-    func handOver(_ on: Bool) {
-        guard handedOver != on else { return }
-        handedOver = on
-        guard ambient, phase == .recording else { return }
-        if on {
-            endPiece()
-            startPump()
-            clearPause()
-        } else {
-            resume()
-        }
-    }
-
-    /// Whether the phone's own microphone is being recorded from now.
-    var recordingPhone: Bool { phase != .idle && !(ambient && handedOver) }
+    /// A meeting is being recorded now: the glasses are asked to capture for it, pause or not.
+    var recordingMeeting: Bool { !ambient && (phase == .starting || phase == .recording) }
 
     /// The all-day listening session under way, if there is one.
     var listeningID: String? { ambient && phase == .recording ? meetingID : nil }
@@ -114,6 +100,12 @@ final class MeetingRecorder {
     }
 
     func start(title: String = "", ambient: Bool = false) async {
+        // A meeting is recorded through the glasses or not at all. Said before anything is
+        // changed, so that all-day listening carries on.
+        if !ambient, !GlassesLink.shared.connected {
+            problem = Self.noGlasses
+            return
+        }
         // A meeting takes over from all-day listening, which comes back when the meeting ends.
         if !ambient, self.ambient, phase == .recording { await stop() }
         guard phase == .idle else { return }
@@ -127,22 +119,17 @@ final class MeetingRecorder {
         seq = 0
         queue = []
         waitingUploads = 0
+        gathered = []
+        spoken = false
 
-        guard await AVAudioApplication.requestRecordPermission() else {
-            fail("Lens needs the microphone. Allow it in Settings > Lens.")
-            return
-        }
         guard let relay = Relay.current else {
             fail(RelayError.badURL.localizedDescription)
             return
         }
         do {
-            let glasses = ambient && handedOver
-            if !glasses { try activate() }
             let meeting = try await relay.startMeeting(title: title, ambient: ambient)
             meetingID = meeting.id
             startedAt = Date()
-            if !glasses { try beginPiece() }
         } catch {
             fail((error as? RelayError)?.localizedDescription ?? "Could not start recording: \(error.localizedDescription)")
             return
@@ -150,21 +137,17 @@ final class MeetingRecorder {
         if notifyNotes || ambient {
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
         }
-        meter = Task { [weak self] in
-            var ticks = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard let self else { return }
-                ticks += 1
-                // Every five seconds, check the microphone is still ours and take it back if it is not.
-                if ticks % 10 == 0 { self.resume() }
-                guard let recorder = self.recorder else { continue }
-                recorder.updateMeters()
-                self.loudest = max(self.loudest, recorder.averagePower(forChannel: 0))
+        phase = .recording
+        if !ambient {
+            // A meeting waits for glasses that have gone, and says so.
+            meter = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, let self, self.phase == .recording else { return }
+                    if GlassesLink.shared.connected { self.clearPause() } else { self.pause() }
+                }
             }
         }
-        watchInterruptions()
-        phase = .recording
         if ambient {
             // Asks for Reminders access the first time, then tells the desktop what is coming up.
             Task { if await RemindersBridge.shared.allowed() { await RemindersBridge.shared.sync() } }
@@ -186,12 +169,7 @@ final class MeetingRecorder {
         meter?.cancel()
         meter = nil
         endPiece()
-        unwatch()
         clearPause()
-        // The glasses' microphone may be held ready on the same audio session: leave it going.
-        if !PhoneMicrophone.shared.holding {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
         // Let the remaining pieces go up before asking for the summary.
         startPump()
         await pump?.value
@@ -213,8 +191,7 @@ final class MeetingRecorder {
 
     private func fail(_ message: String) {
         problem = message
-        recorder?.stop()
-        recorder = nil
+        gathered = []
         meetingID = nil
         startedAt = nil
         phase = .idle
@@ -227,37 +204,13 @@ final class MeetingRecorder {
 
     // MARK: pieces
 
-    /// Mixes with other apps instead of taking the microphone from them, so music keeps playing and another
-    /// app starting audio does not stop Lens. A mixing session can also be switched back on while Lens is
-    /// in the background, which is what makes recovery possible with the phone locked.
-    private func activate() throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
-        try session.setActive(true)
-    }
-
-    /// Starts recording again if it has stopped for any reason. Safe to call at any time.
-    private func resume() {
-        guard phase == .recording, recorder?.isRecording != true, !(ambient && handedOver) else { return }
-        endPiece()
-        startPump()
-        do {
-            try activate()
-            try beginPiece()
-            clearPause()
-        } catch {
-            if !paused { LinkJournal.note("the microphone would not start again: \(Self.reason(error))") }
-            pause()
-        }
-    }
-
     private func pause() {
         guard !paused else { return }
         paused = true
-        problem = "Paused: another app or a call has the microphone. Lens picks up again on its own."
-        // If Lens has still not recovered in a minute, say so; iOS delivers this even while Lens is frozen.
+        problem = "Paused: the glasses are not connected. The meeting carries on when they are back."
+        // If they are still away in a minute, say so; iOS delivers this even while Lens is frozen.
         let content = UNMutableNotificationContent()
-        content.body = "Lens stopped listening because something else is using the microphone. Open Lens if it does not pick up again."
+        content.body = "The meeting is not being recorded: the glasses are not connected."
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 60, repeats: false)
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: Self.pausedNotice, content: content, trigger: trigger))
     }
@@ -271,81 +224,45 @@ final class MeetingRecorder {
         center.removeDeliveredNotifications(withIdentifiers: [Self.pausedNotice])
     }
 
-    private func beginPiece() throws {
-        let url = folder.appendingPathComponent("\(UUID().uuidString).m4a")
-        let settings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 32_000,
-        ]
-        let next = try AVAudioRecorder(url: url, settings: settings)
-        next.isMeteringEnabled = true
-        guard next.record() else {
-            try? FileManager.default.removeItem(at: url)
-            throw RelayError.server(0, "The microphone is busy.")
-        }
-        loudest = -160
-        began = Date()
-        recorder = next
-        currentURL = url
+    /// Sound the glasses heard, as `GlassesEars` gives it to the sentence finder. Kept only
+    /// while a meeting is being recorded.
+    func sound(_ chunk: [Int16]) {
+        guard phase == .recording, !ambient else { return }
+        gathered.append(contentsOf: chunk)
+        spoken = true
     }
 
+    /// Time in which the glasses recorded nothing because nobody spoke: it stands between
+    /// what was said before it and after it, never at the front of a piece.
+    func quiet(_ count: Int) {
+        guard phase == .recording, !ambient, spoken, count > 0 else { return }
+        gathered.append(contentsOf: [Int16](repeating: 0, count: count))
+    }
+
+    /// Ends the piece being gathered: it is written down as a WAV file and waits its turn to
+    /// go to the desktop. Nothing said, no piece.
     private func endPiece() {
-        recorder?.stop()
-        recorder = nil
-        if let url = currentURL {
-            if ambient, loudest < Self.quiet || !ProactiveCards.shared.mayKeep || ListeningPause.shared.touched(since: began)
-                || ProactiveCards.shared.fed(since: began) {
-                // Nobody spoke: don't send it, so the desktop isn't transcribing silence all day.
-                // Or the wearer paused listening for some part of it: a piece is kept whole or not
-                // at all. Or cards are on, and every sentence in it has already gone to the
-                // desktop and into the day's transcript that way. A meeting recorded by hand is
-                // none of these: it was asked for, and a pause does not touch it.
-                try? FileManager.default.removeItem(at: url)
-            } else {
-                queue.append(Piece(url: url, seq: seq))
-                seq += 1
-                waitingUploads = queue.count
-            }
+        defer {
+            gathered = []
+            spoken = false
         }
-        currentURL = nil
-    }
-
-    /// Ends this piece and starts the next. The next one starts first: with the phone locked,
-    /// iOS lets an app keep a microphone it is using but not take it up again once it has let go,
-    /// and for the moment between two pieces nothing would be using it.
-    private func rotate() {
-        guard !(ambient && handedOver) else { return }
-        let old = recorder
-        let oldURL = currentURL
-        let oldLoudest = loudest
-        let oldBegan = began
+        guard !ambient, spoken else { return }
+        let url = folder.appendingPathComponent("\(UUID().uuidString).wav")
         do {
-            try beginPiece()
+            try GlassesAudio.wav(gathered).write(to: url)
         } catch {
-            LinkJournal.note("the next piece of audio would not start: \(Self.reason(error))")
-            recorder = old
-            currentURL = oldURL
-            loudest = oldLoudest
-            began = oldBegan
-            endPiece()
-            resume()
-            startPump()
+            LinkJournal.note("a piece of the meeting could not be written down: \(Self.reason(error))")
             return
         }
-        let next = recorder
-        let nextURL = currentURL
-        let nextBegan = began
-        recorder = old
-        currentURL = oldURL
-        loudest = oldLoudest
-        began = oldBegan
+        queue.append(Piece(url: url, seq: seq))
+        seq += 1
+        waitingUploads = queue.count
+    }
+
+    /// Ends this piece and starts the next.
+    private func rotate() {
+        guard !ambient else { return }
         endPiece()
-        recorder = next
-        currentURL = nextURL
-        loudest = -160
-        began = nextBegan
         startPump()
     }
 
@@ -372,8 +289,7 @@ final class MeetingRecorder {
                 continue
             }
             do {
-                let result = try await relay.upload(audio, to: id, seq: piece.seq, notes: liveNotes || ambient,
-                                                    known: ambient && ProactiveCards.shared.namedOnly)
+                let result = try await relay.upload(audio, to: id, seq: piece.seq, notes: liveNotes)
                 try? FileManager.default.removeItem(at: piece.url)
                 queue.removeFirst()
                 if !result.text.isEmpty { heard = Array((heard + [result.text]).suffix(40)) }
@@ -425,46 +341,17 @@ final class MeetingRecorder {
 
     /// A line for the lens by way of a phone notification, which the glasses mirror.
     func post(_ text: String) {
+        // With the glasses connected the line goes straight to them as a card. They put every card up
+        // as a banner, over whatever is showing and waking the display, so it is not also sent as a
+        // note: that would show the same words a second time on the dashboard. A notification only
+        // reaches them through iOS, late or not at all, and never wakes them.
+        if GlassesLink.shared.connected {
+            GlassesLink.shared.post(.live(kind: .card, text: text))
+            return
+        }
         let content = UNMutableNotificationContent()
         content.body = text
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
-    }
-
-    // MARK: interruptions (a phone call, Siri)
-
-    private func watchInterruptions() {
-        unwatch()
-        let center = NotificationCenter.default
-        let interruption = center.addObserver(
-            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
-            Task { @MainActor in self?.interrupted(ended: raw == AVAudioSession.InterruptionType.ended.rawValue) }
-        }
-        // The audio system restarting, or Lens coming back to the front, are both good moments to try again.
-        let reset = center.addObserver(
-            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
-        ) { [weak self] _ in Task { @MainActor in self?.resume() } }
-        let front = center.addObserver(
-            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in Task { @MainActor in self?.resume() } }
-        observers = [interruption, reset, front]
-    }
-
-    private func unwatch() {
-        for token in observers { NotificationCenter.default.removeObserver(token) }
-        observers = []
-    }
-
-    private func interrupted(ended: Bool) {
-        guard phase == .recording, !(ambient && handedOver) else { return }
-        if ended {
-            resume()
-        } else {
-            endPiece()
-            startPump()
-            pause()
-        }
     }
 }

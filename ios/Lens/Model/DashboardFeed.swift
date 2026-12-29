@@ -213,6 +213,8 @@ final class DashboardFeed {
     }
 
     private func sendOnce(force: Bool) async {
+        // Kept on the phone, so whether or not there is a desktop.
+        HostedApps.shared.keep(entriesForApps())
         guard let relay = Relay.current else {
             status = RelayError.badURL.localizedDescription
             return
@@ -262,6 +264,15 @@ final class DashboardFeed {
                     location: (place?.isEmpty ?? true) ? nil : place
                 )
             }
+    }
+
+    /// The timed ones among them, as an app that may see the calendar gets them.
+    private func entriesForApps() -> [HostedSandbox.Entry] {
+        let formatter = ISO8601DateFormatter()
+        return upcomingEvents().filter { !$0.allDay }.compactMap { event in
+            guard let start = formatter.date(from: event.start), let end = formatter.date(from: event.end) else { return nil }
+            return .init(title: event.title, start: start.timeIntervalSince1970 * 1000, end: end.timeIntervalSince1970 * 1000)
+        }
     }
 
     /// Asks Apple Weather for current conditions where the phone is. Keeps the last reading if this one fails.

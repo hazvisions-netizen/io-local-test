@@ -30,7 +30,7 @@ struct RelayBackend: GlassesBackend {
 }
 
 /// Keeps Lens connected to the glasses over Bluetooth and feeds their dashboard, with no other app
-/// and no desktop Bluetooth in between. Needs the Orange firmware on the glasses.
+/// and no desktop Bluetooth in between. Needs the io-local firmware on the glasses.
 @MainActor
 @Observable
 final class GlassesLink {
@@ -66,6 +66,8 @@ final class GlassesLink {
     private var session: GlassesSession?
     private var bridge: GlassesBridge?
     private var loop: Task<Void, Never>?
+    /// Switching sound-keeping on by default, for the connection under way.
+    @ObservationIgnored private var keepDefault: Task<Void, Never>?
     /// When the link under way was signed in and working.
     @ObservationIgnored private var readyAt: Date?
 
@@ -109,43 +111,104 @@ final class GlassesLink {
         try live()
     }
 
-    /// The first write to the glasses' storage chip: one unused block erased, written, read
-    /// back and erased again. Sound is only kept on the glasses once this has passed.
-    func testStorage(again: Bool = false) async throws -> GlassesStorage.TestResult {
-        try await GlassesStorage.test(live(), again: again)
-    }
-
     /// Whether the glasses keep sound on their own storage while the phone is away.
     func keepsSound() async throws -> Bool {
         try await GlassesStorage.keeping(live()).keep
     }
 
-    /// Switch keeping sound on the glasses on or off. Switching it on runs the storage test
-    /// first if it has not passed since the glasses were switched on, and then takes the stock
-    /// firmware's data area for good.
+    /// Switch keeping sound on the glasses on or off, from Maintenance. The choice is noted:
+    /// an off made here is left alone from then on (`GlassesStorage.keepByDefault`). Switching
+    /// it on runs the storage test first if it has not passed since the glasses were switched
+    /// on, and then takes the stock firmware's data area for good.
     func keepSound(_ on: Bool) async throws {
         let session = try live()
         if on {
-            let now = try await GlassesStorage.keeping(session)
-            if now.keep { return }
-            if !now.tested {
-                let test = try await GlassesStorage.test(session)
-                guard test.passed else {
-                    throw RNLink.Failure("The storage test did not pass: \(test.why ?? "no reason given"). Nothing is kept on the glasses.")
+            try await GlassesStorage.switchKeepOn(session)
+        } else {
+            try await GlassesStorage.keep(session, on: false)
+        }
+        GlassesStorage.noteKeepChoice(on)
+    }
+
+    /// After each connection: the glasses keep sound unless that was switched off in
+    /// Maintenance. They refuse in their first 75 seconds and during an update, so it is
+    /// tried a few times while this connection lasts.
+    private func keepSoundByDefault(_ session: GlassesSession) {
+        keepDefault?.cancel()
+        keepDefault = Task { [weak self] in
+            for attempt in 0..<5 {
+                if attempt > 0 { try? await Task.sleep(for: .seconds(45)) }
+                guard !Task.isCancelled, let self, self.session === session else { return }
+                switch await GlassesStorage.keepByDefault(session) {
+                case .alreadyOn, .leftOff:
+                    return
+                case .switchedOn:
+                    LinkJournal.note("the glasses now keep sound on their own storage (switched on by default)")
+                    return
+                case .notYet(let why):
+                    LinkJournal.note("keeping sound on the glasses could not be switched on yet: \(why)")
                 }
             }
         }
-        try await GlassesStorage.keep(session, on: on)
-    }
-
-    /// Look at the Bluetooth chip's own storage (see `GlassesStorage.bluetoothFlash`).
-    func lookAtBluetoothFlash() async throws -> [UInt32?]? {
-        try await GlassesStorage.bluetoothFlash(live())
     }
 
     /// Erase the sound the glasses are holding for when the phone comes back.
     func forgetStoredSound() async throws {
         try await GlassesStorage.forget(live())
+    }
+
+    /// The ten-second test of the glasses' bone-conduction microphone (`BoneMicTest`).
+    /// `progress` gets each step as the glasses report it. Normal listening stops on the
+    /// glasses for those seconds and starts again by itself.
+    func testBoneMic(progress: @escaping @Sendable (BoneMicTest.State) -> Void) async throws -> BoneMicTest.State {
+        try await BoneMicTest.run(live(), progress: progress)
+    }
+
+    /// The ten-second test of the bone-conduction and left microphones together (`BoneMicCompare`).
+    func compareBoneMic(progress: @escaping @Sendable (BoneMicCompare.State) -> Void) async throws -> BoneMicCompare.State {
+        try await BoneMicCompare.run(live(), progress: progress)
+    }
+
+    /// How the glasses' radio trials stand (`RadioCheck`); choosing one; restarting to use it.
+    func radioState() async throws -> RadioCheck.State {
+        try await RadioCheck.ask(live())
+    }
+
+    func chooseRadio(_ trial: RadioCheck.Trials, _ on: Bool) async throws -> RadioCheck.State {
+        try await RadioCheck.choose(live(), trial, on)
+    }
+
+    func restartForRadio() async throws {
+        _ = try await RadioCheck.restart(live())
+    }
+
+    /// Have the glasses read their radio and battery values into their own log (`RadioCheck`).
+    func readRadioAndBattery() async throws -> RadioCheck.State {
+        try await RadioCheck.read(live())
+    }
+
+    /// The trial of the glasses' extra memory (`ExtraMemory`): how it stands; one step of it, to
+    /// its end; its clock let go. Each is written in the phone's log.
+    func memoryState() async throws -> ExtraMemory.State {
+        try await ExtraMemory.ask(live())
+    }
+
+    func memoryStep(_ step: ExtraMemory.Step, progress: @escaping @Sendable (ExtraMemory.State) -> Void) async throws -> ExtraMemory.State {
+        try await ExtraMemory.make(live(), step, note: { LinkJournal.note($0) }, progress: progress)
+    }
+
+    func releaseMemory() async throws -> ExtraMemory.State {
+        try await ExtraMemory.release(live(), note: { LinkJournal.note($0) })
+    }
+
+    /// One step of setting up the glasses' compass (`CompassSetup`): asked, and waited for.
+    func compassStep(_ step: CompassSetup.Step) async throws -> CompassSetup.State {
+        try await CompassSetup.perform(live(), step)
+    }
+
+    /// Something for the glasses' compass other than a step of the set-up (`CompassSetup.send`).
+    func compassSend(_ json: String) async throws -> CompassSetup.State {
+        try await CompassSetup.send(live(), json)
     }
 
     /// Fetch the glasses' own log and hand it to the desktop, for working out what went wrong.
@@ -290,6 +353,7 @@ final class GlassesLink {
                 self.session = nil
                 self.bridge = nil
                 GlassesEars.shared.disconnected()
+                HostedApps.shared.disconnected()
             }
             let level = UIDevice.current.batteryLevel
             let charging = [.charging, .full].contains(UIDevice.current.batteryState)
@@ -314,23 +378,26 @@ final class GlassesLink {
             firmware = status.firmware
             battery = status.battery
         }
-        // Orange starts with its own defaults every time. Put back what was last saved from Lens.
+        // io-local starts with its own defaults every time. Put back what was last saved from Lens.
         if let saved = UserDefaults.standard.data(forKey: Self.settingsKey),
            let current = try? await session.readSettings(), current.count == saved.count, current != saved {
             _ = try? await session.writeSettings(saved)
         }
         Ahead.shared.glassesConnected()
         GlassesEars.shared.connected(session)
+        keepSoundByDefault(session)
+        CompassKeeper.shared.glassesConnected()
+        HostedApps.shared.connected(session)
     }
 
     // MARK: Settings, straight to the glasses
 
-    /// Send the desktop's Orange build to the glasses over this connection. They check it, write
+    /// Send the desktop's io-local build to the glasses over this connection. They check it, write
     /// it and restart; the connection ends there and Lens finds them again by itself.
-    func install(_ offer: Relay.OrangeUpdate, progress: @escaping @Sendable (Double) -> Void) async throws {
+    func install(_ offer: Relay.IoLocalUpdate, progress: @escaping @Sendable (Double) -> Void) async throws {
         guard let relay = Relay.current else { throw RelayError.badURL }
         let session = try live()
-        let payload = try await relay.orangePayload()
+        let payload = try await relay.ioLocalPayload()
         let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         guard payload.count == offer.size, hash == offer.sha256 else {
             throw RNLink.Failure("The update changed on the desktop while it was being fetched. Check again.")
@@ -386,7 +453,7 @@ final class GlassesLink {
             if raw.count > 12, let row = picture.row { raw[12] = UInt8(min(60, max(0, row))) }
         }
         let back = try await session.writeSettings(Data(raw))
-        // Orange forgets its settings when it restarts, so Lens puts them back on the next connection.
+        // io-local forgets its settings when it restarts, so Lens puts them back on the next connection.
         UserDefaults.standard.set(back, forKey: Self.settingsKey)
         return (Self.settings(from: back), Self.picture(from: back))
     }

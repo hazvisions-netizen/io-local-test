@@ -1,6 +1,6 @@
 // A made-up pair of glasses for tests: the contents of both flash chips, a stock package to
-// compare with, and the four answers the firmware gives (orange-storage/src/backup.rs). The same
-// chips can be written out for the Rust stand-in (rnlink_stdio, ORANGE_SIM_STORE), which answers
+// compare with, and the four answers the firmware gives (io-local-storage/src/backup.rs). The same
+// chips can be written out for the Rust stand-in (rnlink_stdio, IO_LOCAL_SIM_STORE), which answers
 // with the firmware's own code.
 
 import fs from "node:fs";
@@ -50,7 +50,7 @@ export function makeGlasses({ packageDir }) {
     { Name: "nand_bb.rnp", Size: 9000, BurnMode: 3, BurnPath: "/mnt/nand_resource_backup/plugin_apps/game.rnp" },
   ]));
 
-  // NOR: boot code, the stock programs where the package says, Orange after them, and the tail
+  // NOR: boot code, the stock programs where the package says, io-local after them, and the tail
   // that exists nowhere else.
   pattern(10, 30000).copy(nor, 0);
   pack["nuttx_ota.bin"].copy(nor, 0x0e0000);
@@ -117,7 +117,7 @@ export function makeGlasses({ packageDir }) {
   const unreadable = written("data", 40);
   pages.get(unreadable).status = 0xff;
 
-  return { nor, pages, pack, tables, trees, logical, corrected, unreadable, hiddenPage, address: "020000000001", firmware: "orange-test" };
+  return { nor, pages, pack, tables, trees, logical, corrected, unreadable, hiddenPage, address: "020000000001", firmware: "io-local-test" };
 }
 
 /** What the firmware would answer: `[kind, json text, data]`. */
@@ -187,7 +187,7 @@ export function pack(answers) {
   }));
 }
 
-/** The chips as the Rust stand-in reads them (ORANGE_SIM_STORE): only what is not blank. */
+/** The chips as the Rust stand-in reads them (IO_LOCAL_SIM_STORE): only what is not blank. */
 export function writeSimStore(glasses, dir) {
   fs.mkdirSync(dir, { recursive: true });
   const parts = [];

@@ -59,7 +59,7 @@ struct RecordView: View {
                     "Recorded, transcribed on your desktop and written up with its decisions and action items.")
                 Rule()
                 way("ear", "All day",
-                    "A useful line on your glasses now and then, and what you promise to do goes to Reminders. Say \u{201C}Hey Claude\u{201D} to ask something.")
+                    "A useful line on your glasses now and then, and what you promise to do goes to Reminders. Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something.")
             }
             Text("Audio is never kept. The text stays on your desktop.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
@@ -173,10 +173,7 @@ struct RecordView: View {
             Rule()
             pauseRow
             if cards.on {
-                if PhoneMicrophone.endedLens {
-                    Rule()
-                    ProblemBanner(text: "Not listening: Lens closed unexpectedly the last time it took the microphone. Switch on Keep the microphone ready under Glasses to try again.")
-                } else if let problem = cards.problem {
+                if let problem = cards.problem {
                     Rule()
                     ProblemBanner(text: problem)
                 }
@@ -196,7 +193,7 @@ struct RecordView: View {
                     if pause.until != nil {
                         Text("Paused. Nothing heard is kept.")
                     } else if !cards.listening {
-                        Text(PhoneMicrophone.endedLens || cards.problem != nil
+                        Text(cards.problem != nil
                              ? "Not listening."
                              : "Waiting for the microphone. A question or translation on the glasses has it.")
                     } else if let heard = cards.lastHeard {
@@ -235,7 +232,7 @@ struct RecordView: View {
         switch kind {
         case .task: "To do"
         case .reminder: "Remember"
-        case .card, .heard: "Card"
+        case .card, .heard, .more: "Card"
         }
     }
 
@@ -254,7 +251,7 @@ struct RecordView: View {
             }
             Text(recorder.ambient
                  ? "Carries on with the phone locked. Quiet stretches are not sent."
-                 : "Carries on with the phone locked. Words appear about every 15 seconds.")
+                 : "Recorded through the glasses' microphone. Carries on with the phone locked. Words appear about every 15 seconds.")
                 .font(.footnote)
                 .foregroundStyle(Theme.dim)
             if recorder.waitingUploads > 0 {
@@ -639,6 +636,7 @@ struct SettingsView: View {
                 Form {
                     if !open { desktopSection }
                     meetingsSection
+                    WakePhraseSection()
                     if !open { dashboardSection }
                     broughtSection
                     peopleSection

@@ -17,22 +17,19 @@ enum GlassesStorage {
         let got = try await session.storage([GlassesBackup.Ask(k: kind, j: json)])
         guard let answer = got.first(where: { $0.kind == kind }),
               let object = try? JSONSerialization.jsonObject(with: answer.json) as? [String: Any] else {
-            throw RNLink.Failure("The glasses did not answer. Update Orange, then try again.")
+            throw RNLink.Failure("The glasses did not answer. Update io-local, then try again.")
         }
         guard (object["ok"] as? Int) == 1 else {
-            throw RNLink.Failure("The glasses cannot do that yet. Update Orange, then try again.")
+            throw RNLink.Failure("The glasses cannot do that yet. Update io-local, then try again.")
         }
         return object
     }
 
     /// Erases one unused block of the glasses' storage, writes a pattern to it, reads it back
     /// and erases it again. The glasses do it a little at a time and are asked until it is done.
-    /// `again` runs it even though an earlier test was cut short by a restart.
-    static func test(_ session: GlassesSession, again: Bool = false) async throws -> TestResult {
-        var first = again ? "{\"again\":1}" : "{}"
+    static func test(_ session: GlassesSession) async throws -> TestResult {
         for _ in 0..<600 {
-            let answer = try await ask(session, kind: 24, json: first)
-            first = "{}"
+            let answer = try await ask(session, kind: 24, json: "{}")
             if (answer["done"] as? Int) == 1 {
                 return TestResult(
                     passed: (answer["pass"] as? Int) == 1, why: answer["why"] as? String,
@@ -72,6 +69,61 @@ enum GlassesStorage {
             if (answer["done"] as? Int) == 1, ((answer["keep"] as? Int) == 1) == on { return }
         }
         throw RNLink.Failure("The glasses did not finish.")
+    }
+
+    // MARK: Keeping sound without being asked
+
+    /// Where Lens notes what the wearer chose in Maintenance. Nothing stored means they have
+    /// not chosen, and sound is kept: that is how it comes, for a new install and for one from
+    /// before this was the default alike. "off" is a deliberate off, and is left alone.
+    static let keepChoiceKey = "glassesKeepSound"
+
+    static func wantsKeep(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.string(forKey: keepChoiceKey) != "off"
+    }
+
+    static func noteKeepChoice(_ on: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(on ? "on" : "off", forKey: keepChoiceKey)
+    }
+
+    /// Switch keeping on: the storage test first if it has not passed since the glasses were
+    /// switched on (one unused block erased, written, read back and erased again), then the
+    /// step that takes the stock firmware's data area for good. Does nothing if it is on.
+    static func switchKeepOn(_ session: GlassesSession) async throws {
+        let now = try await keeping(session)
+        if now.keep { return }
+        if !now.tested {
+            let test = try await test(session)
+            guard test.passed else {
+                throw RNLink.Failure("The storage test did not pass: \(test.why ?? "no reason given"). Nothing is kept on the glasses.")
+            }
+        }
+        try await keep(session, on: true)
+    }
+
+    enum KeepOutcome: Sendable, Equatable {
+        /// The glasses were keeping sound already.
+        case alreadyOn
+        /// They were not, and now are.
+        case switchedOn
+        /// The wearer switched it off in Maintenance: nothing was asked of the glasses' storage.
+        case leftOff
+        /// It should be on and could not be switched on now (the glasses' reason): try again later.
+        case notYet(String)
+    }
+
+    /// Each time the glasses connect: make sure they keep sound, unless the wearer has
+    /// switched that off. The glasses remember it themselves from then on (it is a mark on
+    /// their storage chip), so after a restart they keep sound before the phone is back.
+    static func keepByDefault(_ session: GlassesSession, defaults: UserDefaults = .standard) async -> KeepOutcome {
+        guard wantsKeep(in: defaults) else { return .leftOff }
+        do {
+            if try await keeping(session).keep { return .alreadyOn }
+            try await switchKeepOn(session)
+            return .switchedOn
+        } catch {
+            return .notYet(error.localizedDescription)
+        }
     }
 
     // MARK: Fetching what was kept
@@ -187,23 +239,6 @@ enum GlassesStorage {
             times.write(in: store.folder)
         }
         return count
-    }
-
-    // MARK: The Bluetooth chip's own storage
-
-    /// Reads eight words of the Bluetooth chip's own flash, which Orange has never read. If that
-    /// chip's bus does not answer, the glasses hang, their watchdog restarts them, and they
-    /// come up in the stock firmware until Orange is installed again. Never part of a backup.
-    /// Returns the words (nil for one that was refused), or nil if a previous look was cut short.
-    static func bluetoothFlash(_ session: GlassesSession) async throws -> [UInt32?]? {
-        let got = try await session.storage([GlassesBackup.Ask(k: 20, j: "{\"s\":3,\"sure\":1}")], patience: .seconds(8))
-        guard let answer = got.first(where: { $0.kind == 20 }),
-              let object = try? JSONSerialization.jsonObject(with: answer.json) as? [String: Any],
-              (object["s"] as? Int) == 3, let words = object["bth"] as? [Int] else {
-            throw RNLink.Failure("The glasses did not answer. Update Orange, then try again.")
-        }
-        if (object["cut"] as? Int) == 1 { return nil }
-        return words.map { $0 < 0 ? nil : UInt32(exactly: $0) }
     }
 
     /// How many blocks of sound the glasses hold, and whether their storage has passed its test.

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Names and limits of what Lens sends to the dashboard on the glasses, and what the glasses send back.
-/// The other half of this is `orange-bt/src/dashboard_wire.rs` and `orange-app-dashboard/src/board.rs`.
+/// The other half of this is `io-local-bt/src/dashboard_wire.rs` and `io-local-app-dashboard/src/board.rs`.
 enum GlassesWire {
     /// The glasses refuse a value longer than this.
     static let maxValueBytes = 384
@@ -67,7 +67,9 @@ enum GlassesWire {
 
     /// What a line on the glasses' Live page is: something heard, an answer or fact that came up by
     /// itself, a task someone took on, or something to remember.
-    enum LiveKind: String, Sendable { case heard = "h", card = "c", task = "t", reminder = "r" }
+    /// `more` is the rest of the card, task or reminder in the line before, which was too long for
+    /// one line. Glasses that do not know it show it as one more card under the first.
+    enum LiveKind: String, Sendable { case heard = "h", card = "c", task = "t", reminder = "r", more = "+" }
     enum Voice: String, Sendable { case idle, listening, thinking, translating }
 
     /// The end of a pause as the glasses take it: the minute after midnight on this phone's
@@ -135,6 +137,9 @@ enum GlassesWire {
 
     /// The most bytes of words in one line of the Live page. The glasses cut anything longer.
     static let liveBytes = 120
+    /// The most bytes of one card, task or reminder: what the glasses' banner shows whole, on five
+    /// lines at most. A longer one ends in "...".
+    static let cardBytes = 180
 
     /// One line for the Live page as the glasses take it: a number 0-255 that goes up by one a
     /// line, so a repeat can be told and ignored, what kind of line it is, this phone's time of day
@@ -143,12 +148,13 @@ enum GlassesWire {
         ["\(seq % 256)", kind.rawValue, "\(seconds)", words].joined(separator: separator)
     }
 
-    /// Words for the Live page, made plain and cut to what a line holds. Something heard that is
-    /// longer goes on in further lines, broken between words, so that rewinding loses none of it;
-    /// a card is one line and ends in "..." if it was longer.
+    /// Words for the Live page, made plain and cut to what a line holds. Anything longer goes on
+    /// in further lines, broken between words: something heard so that rewinding loses none of
+    /// it, and a card (up to `cardBytes`, then it ends in "...") so that the glasses can show all
+    /// of it. The lines after a card's first are sent as `more` (see `liveKind`).
     static func liveLines(_ raw: String, kind: LiveKind) -> [String] {
         // Something heard is never cut, however long a breath it was said in: only made plain.
-        let whole = text(raw, bytes: kind == .heard ? Int.max : liveBytes)
+        let whole = text(raw, bytes: kind == .heard ? Int.max : cardBytes)
         var lines: [String] = []
         var current = ""
         for word in whole.split(separator: " ") {
@@ -163,6 +169,13 @@ enum GlassesWire {
         }
         if !current.isEmpty { lines.append(current) }
         return lines.map { text($0, bytes: liveBytes) }
+    }
+
+    /// The kind that line `index` of `liveLines` is sent as: after the first, a card, task or
+    /// reminder goes on as `more`, which the glasses join to the line before. Something heard
+    /// stays `heard` line after line.
+    static func liveKind(_ kind: LiveKind, line index: Int) -> LiveKind {
+        index == 0 || kind == .heard ? kind : .more
     }
 
     struct Action: Sendable, Equatable {

@@ -14,12 +14,13 @@ struct GlassesView: View {
 
     @Environment(DashboardFeed.self) private var feed
     @State private var spoken = PhoneMicrophone.spokenLanguage
-    @State private var micReady = PhoneMicrophone.keepReady
+    @State private var sayIt = TranslateSaid.wanted
 
     /// The pages reached from here. They are named so the one that is open stays open, with
     /// whatever it is in the middle of, when the phone is folded or unfolded.
-    enum Page: Hashable { case notifications, maintenance }
+    enum Page: Hashable { case notifications, apps, maintenance }
     @State private var path: [Page] = []
+    @State private var hosted = HostedApps.shared
 
     var body: some View {
         FoldSplit {
@@ -31,6 +32,8 @@ struct GlassesView: View {
                         pick(nil, symbol: "slider.horizontal.3", title: "Controls", detail: "The picture, translation and the microphone")
                         Rule()
                         pick(.notifications, symbol: "bell.badge", title: "Phone notifications", detail: link.notifications.on ? "On" : "Off")
+                        Rule()
+                        pick(.apps, symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
                         Rule()
                         pick(.maintenance, symbol: "wrench.and.screwdriver", title: "Maintenance", detail: "Firmware and the glasses' log")
                     }
@@ -48,6 +51,11 @@ struct GlassesView: View {
                             NavigationLink(value: Page.notifications) {
                                 RowLabel(symbol: "bell.badge", title: "Phone notifications",
                                          detail: link.notifications.on ? "On" : "Off")
+                            }
+                            .buttonStyle(.plain)
+                            Rule()
+                            NavigationLink(value: Page.apps) {
+                                RowLabel(symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
                             }
                             .buttonStyle(.plain)
                             Rule()
@@ -74,6 +82,7 @@ struct GlassesView: View {
                     Group {
                         switch page {
                         case .notifications: NotificationsView()
+                        case .apps: HostedAppsView()
                         case .maintenance: MaintenanceView()
                         }
                     }
@@ -81,10 +90,20 @@ struct GlassesView: View {
                     .navigationBarBackButtonHidden(open)
                 }
                 .task { await load() }
+                // A file opened from outside Lens leads here.
+                .onChange(of: hosted.showPage, initial: true) { _, show in
+                    guard show else { return }
+                    hosted.showPage = false
+                    path = [.apps]
+                }
                 .onChange(of: link.connected) { _, _ in Task { await load() } }
                 .refreshable { await load() }
             }
         }
+    }
+
+    private var appsLine: String {
+        hosted.apps.isEmpty ? "Run your own on the glasses" : hosted.apps.map(\.package.name).joined(separator: ", ")
     }
 
     /// One of the pages, picked from the near side of an open phone.
@@ -157,21 +176,14 @@ struct GlassesView: View {
                 }
             }
             .onChange(of: spoken) { _, now in PhoneMicrophone.spokenLanguage = now }
-            Text("Naming the language makes translation quicker and more accurate. English shows what is said as captions. It applies the next time you start Translate on the glasses.")
+            Text("Any language works the pair out by itself: it learns the other person's language from what they say, or say \"in German\" to name it, and what you then say in English comes back in it. Choose a language only to always translate that one. It applies the next time you start Translate on the glasses.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 8)
-        }
-
-        Panel {
-            Toggle(isOn: $micReady) {
-                RowLabel(symbol: "mic", title: "Keep the microphone ready", leads: false)
-            }
-            .onChange(of: micReady) { _, now in PhoneMicrophone.keepReady = now }
-            if PhoneMicrophone.endedLens {
-                Text("Not being held: Lens closed unexpectedly the last time it took the microphone. Switch it on to try again.")
-                    .font(.footnote).foregroundStyle(Theme.alarm).padding(.top, 8)
-            }
-            Text("Ask and Translate then start from the glasses with the phone locked. Your iPhone shows the orange microphone dot the whole time and uses more battery. Nothing is kept or sent until you start something on the glasses.")
-                .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 8)
+            Toggle("Show how to say it", isOn: $sayIt)
+                .onChange(of: sayIt) { _, now in TranslateSaid.wanted = now }
+                .padding(.top, 8)
+            Text("What you say in English comes back in the other language with a line to read aloud, such as \"GOO-ten MOR-gen\". A language the glasses cannot draw, such as Hindi, Marathi or Russian, always comes that way; as written it is shown here.")
+                .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 4)
+            TranslateSaidView()
         }
 
         GroupName("Display")
@@ -192,19 +204,22 @@ struct GlassesView: View {
     private var translateName: some View {
         Image(systemName: "translate").font(.body.weight(.medium)).foregroundStyle(Theme.signal).frame(width: 26)
             .accessibilityHidden(true)
-        Text("Translate from").fixedSize()
+        Text("Always translate").fixedSize()
     }
 
     private var translatePicker: some View {
-        Picker("Translate from", selection: $spoken) {
-            Text("Any language").tag("auto")
+        Picker("Always translate", selection: $spoken) {
+            Text("Any language, both ways").tag("auto")
             Text("English (captions)").tag("en")
             Text("German").tag("de")
             Text("German and English, both ways").tag("de-en")
             Text("Hindi").tag("hi")
+            Text("Hindi and English, both ways").tag("hi-en")
             Text("Marathi").tag("mr")
+            Text("Marathi and English, both ways").tag("mr-en")
             Text("French").tag("fr")
             Text("Spanish").tag("es")
+            Text("Spanish and English, both ways").tag("es-en")
             Text("Italian").tag("it")
         }
         .labelsHidden()

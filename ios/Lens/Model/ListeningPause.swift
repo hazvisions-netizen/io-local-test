@@ -1,14 +1,13 @@
 import Foundation
 import Observation
 
-/// A pause the wearer asks for, from the glasses or the phone: until it ends, nothing the phone
-/// hears by itself is kept or sent. That is the cards as people talk, all-day listening, and with
+/// A pause the wearer asks for, from the glasses or the phone: until it ends, nothing that is
+/// heard by itself is kept or sent. That is the cards as people talk, all-day listening, and with
 /// them "Hey Claude", which is heard the same way. A meeting recorded by hand is not paused, and
 /// neither is a question or a translation started from the glasses: those are asked for.
 ///
-/// The microphone stays on, because iOS will not give it back to an app in the background; what
-/// it picks up is thrown away on the phone. The pause ends by itself, and is remembered if Lens
-/// is closed and opened again meanwhile.
+/// The glasses are told to stop capturing for as long as nothing asked for needs them. The
+/// pause ends by itself, and is remembered if Lens is closed and opened again meanwhile.
 @MainActor
 @Observable
 final class ListeningPause {

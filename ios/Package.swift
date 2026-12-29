@@ -9,13 +9,13 @@ let package = Package(
     targets: [
         // libopus 1.5.2's CELT layer and the few calls into it (see Vendor/opus-celt/LICENSE-opus.txt).
         .target(
-            name: "OrangeCelt", path: "Vendor/opus-celt", exclude: ["LICENSE-opus.txt", "AUTHORS-opus.txt"],
+            name: "IoLocalCelt", path: "Vendor/opus-celt", exclude: ["LICENSE-opus.txt", "AUTHORS-opus.txt"],
             publicHeadersPath: "include",
             cSettings: [
                 .define("HAVE_CONFIG_H"), .headerSearchPath("."), .headerSearchPath("opus/celt"),
                 .headerSearchPath("opus/include"), .unsafeFlags(["-w"]),
             ]
         ),
-        .executableTarget(name: "LinkHarness", dependencies: ["OrangeCelt"], path: ".", sources: ["Lens/Link", "LinkHarness"]),
+        .executableTarget(name: "LinkHarness", dependencies: ["IoLocalCelt"], path: ".", sources: ["Lens/Link", "LinkHarness"]),
     ]
 )

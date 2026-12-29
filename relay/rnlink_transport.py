@@ -265,7 +265,7 @@ def encode_settings(settings):
     return bytes([
         1,
         SETTINGS_WRITE_TAG,
-        1,      # HeadUp wake mode; other Orange fields retain their defaults.
+        1,      # HeadUp wake mode; other io-local fields retain their defaults.
         1,      # distance preset
         210,    # brightness
         100,    # parallax

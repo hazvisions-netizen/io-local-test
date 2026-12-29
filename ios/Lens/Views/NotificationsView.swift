@@ -29,7 +29,7 @@ struct NotificationsView: View {
                 Section {
                     EmptyView()
                 } footer: {
-                    Text("Nothing showing? In Settings > Bluetooth, tap the (i) next to iOrange and turn on Share System Notifications. If iOrange is not listed there, turn the switch above off and on again while the glasses are connected.")
+                    Text("Nothing showing? In Settings > Bluetooth, tap the (i) next to io-local (iOrange before the firmware was renamed) and turn on Share System Notifications. If neither name is listed there, turn the switch above off and on again while the glasses are connected.")
                 }
             }
         }

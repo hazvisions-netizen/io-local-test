@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// A made-up pair of glasses for the link test (orange/tools/test_lens_link.sh).
+// A made-up pair of glasses for the link test (io-local/tools/test_lens_link.sh).
 //
 //   make-sim-glasses.mjs <store dir> <package dir>     writes the chips for the Rust stand-in
-//                                                      (ORANGE_SIM_STORE) and a stock package
+//                                                      (IO_LOCAL_SIM_STORE) and a stock package
 //   make-sim-glasses.mjs --check <backup folder>       checks a backup made from them
 import fs from "node:fs";
 import os from "node:os";

@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Cards that come up by themselves: with the switch on, every sentence the phone hears goes to
+/// Cards that come up by themselves: with the switch on, every sentence the glasses hear goes to
 /// the desktop as it ends, and now and then one comes back with a card, an answer, a correction,
 /// something to do or to remember, which is shown on the glasses at once.
 ///
@@ -19,9 +19,10 @@ final class ProactiveCards {
         let at: Date
     }
 
-    private static let key = "proactiveCards"
+    private static let key = LensDefaults.listenAllDay.key
 
-    var on: Bool = UserDefaults.standard.bool(forKey: ProactiveCards.key) {
+    /// "Listen all day". On as it comes (`LensDefaults`): it is what the glasses are for.
+    var on: Bool = LensDefaults.listenAllDay.value() {
         didSet {
             guard on != oldValue else { return }
             UserDefaults.standard.set(on, forKey: Self.key)
@@ -52,11 +53,12 @@ final class ProactiveCards {
         }
     }
 
-    private static let glassesKey = "listenWithGlassesOnly"
+    private static let glassesKey = LensDefaults.onlyWithGlasses.key
 
     /// Keep nothing that is heard while the glasses are not connected, cards and all-day listening
     /// alike: the phone alone, with the glasses left behind, sends nothing to the desktop.
-    var withGlassesOnly: Bool = UserDefaults.standard.bool(forKey: ProactiveCards.glassesKey) {
+    /// On as it comes (`LensDefaults`).
+    var withGlassesOnly: Bool = LensDefaults.onlyWithGlasses.value() {
         didSet {
             guard withGlassesOnly != oldValue else { return }
             UserDefaults.standard.set(withGlassesOnly, forKey: Self.glassesKey)
@@ -109,8 +111,6 @@ final class ProactiveCards {
     private var outcomes: [Int: Outcome] = [:]
     private var next = 1
     private var failures = 0
-    /// When a sentence last failed to reach the desktop or the day's transcript.
-    private var missedAt: Date?
 
     private init() {}
 
@@ -136,15 +136,6 @@ final class ProactiveCards {
             LinkJournal.note("cards: the desktop is behind, a sentence was left out")
         }
         pump()
-    }
-
-    /// Whether everything said since `since` has reached the all-day transcript by way of the
-    /// cards, so that the recording of the same stretch need not be sent as well. Any doubt,
-    /// and the answer is no: a stretch sent twice is better than one lost.
-    func fed(since: Date) -> Bool {
-        guard on, let began = PhoneMicrophone.shared.cardsSince, began <= since else { return false }
-        if let missedAt, missedAt >= since { return false }
-        return true
     }
 
     // MARK: To the desktop and back
@@ -176,19 +167,16 @@ final class ProactiveCards {
             next += 1
             switch outcome {
             case .leftOut:
-                missedAt = Date()
+                break
             case .failed(let error):
-                missedAt = Date()
                 failures += 1
                 // One sentence lost on the way is not worth a word; two running, or a refusal, is.
                 if failures >= 2 || !error.isTemporary { problem = error.localizedDescription }
-            case .reply(let reply, let meeting):
+            case .reply(let reply, _):
                 failures = 0
                 problem = nil
-                // Left out on purpose, not lost: nothing to show, and no need to send its audio again.
+                // Left out on purpose, not lost: nothing to show.
                 if reply.ignored == true { continue }
-                let heard = reply.heard ?? ""
-                if !heard.isEmpty, meeting != nil, reply.kept != true { missedAt = Date() }
                 show(reply)
             }
         }
@@ -210,9 +198,9 @@ final class ProactiveCards {
             default: .card
             }
             latest = Card(text: text, kind: kind, at: Date())
+            // The glasses put it up as a banner over whatever the wearer is looking at, so it is
+            // not sent as a note as well.
             GlassesLink.shared.post(.live(kind: kind, text: text))
-            // And for a moment on whichever page of the dashboard the wearer is looking at.
-            GlassesLink.shared.post(.note(text))
         }
         // While listening all day, the desktop's other lines and reminders come this way too.
         for line in reply.pushes ?? [] { MeetingRecorder.shared.post(line) }

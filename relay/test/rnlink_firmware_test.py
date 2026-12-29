@@ -6,7 +6,7 @@ link service, package store, settings handling, dashboard feed), built for the h
 `rnlink_stdio`. Only the radio is replaced: bytes go over a pipe instead of BLE.
 
 Build the responder first:
-    cd orange/firmware && cargo build --target x86_64-unknown-linux-gnu -p orange-desktop-sim --bin rnlink_stdio
+    cd io-local/firmware && cargo build --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin rnlink_stdio
 """
 import hashlib
 import json
@@ -28,12 +28,12 @@ from relay import rnlink_transport as transport
 
 REPO = Path(__file__).resolve().parents[2]
 RESPONDER = Path(os.environ.get(
-    "ORANGE_RNLINK_STDIO",
-    REPO / "orange/firmware/target/x86_64-unknown-linux-gnu/debug/rnlink_stdio",
+    "IO_LOCAL_RNLINK_STDIO",
+    REPO / "io-local/firmware/target/x86_64-unknown-linux-gnu/debug/rnlink_stdio",
 ))
 FIELDS = ["nextEvent", "weather", "nextReminder", "agents", "heard",
           "recentTitle", "recentSummary", "lastQuestion", "lastAnswer", "todos"]
-# What the firmware keeps of each field, in bytes (DashboardFeed in orange-app-dashboard).
+# What the firmware keeps of each field, in bytes (DashboardFeed in io-local-app-dashboard).
 CAPACITY = dict(zip(FIELDS, [128, 128, 128, 160, 240, 96, 240, 128, 240, 240]))
 
 
@@ -238,9 +238,10 @@ class TransportAgainstFirmware(unittest.IsolatedAsyncioTestCase):
         try:
             report = await self.controller.firmware_check()
         except transport.ProtocolError as error:
-            self.fail(f"the transport cannot read Orange's firmware prechecks: {error}")
-        self.assertIn("Orange", report["currentVersion"])
-        # While Orange runs, a full OTA must stay refused: the relay's install gates need all three.
+            self.fail(f"the transport cannot read io-local's firmware prechecks: {error}")
+        # "iOrange" is what builds before the firmware was renamed call themselves.
+        self.assertRegex(report["currentVersion"], "io-local|iOrange")
+        # While io-local runs, a full OTA must stay refused: the relay's install gates need all three.
         self.assertEqual(
             (report["idle"], report["validationConfirmed"], report["spaceAvailable"]), (False, False, False))
         self.assertEqual(self.glasses.errors, [])
