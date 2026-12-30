@@ -35,6 +35,7 @@ io-local-bt.workspace = true
 io-local-imu.workspace = true
 io-local-sensors.workspace = true
 io-local-storage.workspace = true
+io-local-layout.workspace = true
 embassy-executor.workspace = true
 embassy-futures.workspace = true
 embassy-time.workspace = true

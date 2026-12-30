@@ -15,9 +15,12 @@ pub mod home;
 pub mod horizon;
 mod live;
 pub mod look;
+pub mod made;
+mod music;
 mod sides;
 
 pub use board::*;
+pub use music::{now_playing, playing};
 
 use heapless::{String, Vec};
 use io_local_anim::DefaultAnimBank;
@@ -105,8 +108,15 @@ pub fn notified_now(app: &str, from: &str, body: &str) {
     notified(app, from, body, minute);
 }
 
+/// The kept notifications count as looked at (host tools; the firmware's are, when opened).
+pub fn read_notices() {
+    board_mut().mark_read();
+}
+
 pub fn reset() {
+    let _ = (made::choose(None), made::preview(None, 0));
     *board_mut() = Board::new();
+    now_playing(&io_local_bt::ams::NowPlaying::new());
     uptime(0);
 }
 
@@ -294,6 +304,11 @@ pub struct DashboardApp {
     policy: MotionPolicy,
     /// So that turning a little too far does not leave a page.
     edge: EdgeGuard,
+    /// With a made dashboard as home: a mark of all it shows, and what the crown is on.
+    made_mark: Option<u64>,
+    made_at: made::Choice,
+    /// The driving screen, asked for from a made dashboard that shows the route itself.
+    driving: bool,
     /// The time at the last tick, for [`Self::look_in_ms`].
     now_ms: u32,
     /// How things were before the last press; see `undo_press`.
@@ -317,6 +332,8 @@ struct Before {
     sent: Option<u8>,
     unread: u8,
     tick_off: focus::TickOff,
+    made_at: made::Choice,
+    driving: bool,
 }
 
 /// "PAUSED 29m" while the phone keeps and sends nothing it hears, else nothing.
@@ -365,6 +382,9 @@ impl DashboardApp {
             tick_off: focus::TickOff::new(),
             policy: MotionPolicy::Full,
             edge: EdgeGuard::new(),
+            made_mark: None,
+            made_at: made::Choice::NONE,
+            driving: false,
             now_ms: 0,
             before: Before {
                 view: View::Glance,
@@ -381,6 +401,8 @@ impl DashboardApp {
                 sent: None,
                 unread: 0,
                 tick_off: focus::TickOff::new(),
+                made_at: made::Choice::NONE,
+                driving: false,
             },
         }
     }
@@ -401,6 +423,8 @@ impl DashboardApp {
             sent: self.sent,
             unread: board().unread() as u8,
             tick_off: self.tick_off.clone(),
+            made_at: self.made_at,
+            driving: self.driving,
         };
     }
 
@@ -411,7 +435,127 @@ impl DashboardApp {
 
     /// How soon the next tick is wanted, so that the hint at the end of a page goes in time.
     pub fn look_in_ms(&self) -> Option<u32> {
-        self.edge.look_in_ms(self.now_ms)
+        let edge = self.edge.look_in_ms(self.now_ms);
+        if !self.on_made() {
+            return edge;
+        }
+        // On a made page nothing is drawn while a to-do ticked off can be had back, or while the
+        // crown rests on a row: only the end of either is waited for.
+        let undo = self.tick_off.ticked().map(|ticked| focus::UNDO_MS.saturating_sub(ticked.ms).max(50));
+        [edge, undo, self.made_at.look_in_ms()].into_iter().flatten().min()
+    }
+
+    /// A made dashboard is what the resting dashboard shows now.
+    fn on_made(&self) -> bool {
+        self.view == View::Glance && !(self.driving && !board().nav().is_empty()) && made::is_home()
+    }
+
+    /// The to-do ticked off a moment ago, by what it says: struck through on a made page.
+    fn struck(&self) -> Option<&str> {
+        self.tick_off.ticked().map(|ticked| ticked.title.as_str())
+    }
+
+    /// The page of the made dashboard the crown acts on, if one is in front.
+    fn made_page(&self) -> Option<u8> {
+        if !self.on_made() {
+            return None;
+        }
+        match self.look_page() {
+            None => Some(made::home_page()),
+            Some(look::Page::Made) => Some(if self.look.at() < 0.0 { 1 } else { 2 }),
+            Some(_) => None,
+        }
+    }
+
+    /// Draws a made dashboard's home, what is beside it, and the signs over both.
+    fn draw_made<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>, sys: &SystemSnapshot) {
+        let home = made::home_page();
+        let px = if self.look_live() { self.look_px() } else { 0.0 };
+        if px.abs() < sides::PAGE_W {
+            painter.with_offset(-px, 0.0, |painter| made::draw_page(painter, 0, home, sys, self.struck(), self.made_at.on(home), self.look_live() && px == 0.0));
+        }
+        let mut signs = px.abs() < sides::PAGE_W;
+        if px == 0.0 {
+            if self.look_live() {
+                let sides = self.look_sides();
+                let moves = self.moves.frame(self.policy);
+                sides::draw_edges(painter, self.look_pages, [self.look.hint(-1, sides), self.look.hint(1, sides)], moves.edge);
+            }
+        } else {
+            let side: i8 = if px < 0.0 { -1 } else { 1 };
+            let from = side as f32 * sides::PAGE_W - px;
+            match self.look_pages[if side < 0 { 0 } else { 1 }] {
+                Some(look::Page::Made) => {
+                    let which = if side < 0 { 1 } else { 2 };
+                    painter.with_offset(from, 0.0, |painter| made::draw_page(painter, 1, which, sys, self.struck(), self.made_at.on(which), false));
+                    signs = true;
+                }
+                Some(page) => self.draw_side(painter, page, side, from, sys),
+                None => {}
+            }
+        }
+        if signs {
+            made::draw_signs(painter, sys);
+        }
+    }
+
+    /// One of the glasses' own side pages, `from` pixels aside.
+    fn draw_side<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>, page: look::Page, side: i8, from: f32, sys: &SystemSnapshot) {
+        let beside = {
+            // The words are larger and the page narrower than the other pages: measured
+            // as if on a page as much wider as this one is narrower, they break to fit it.
+            let wider = TEXT_WIDTH / (sides::SIDE_RIGHT - sides::SIDE_LEFT);
+            let measure = |text: &str| painter.measure_text(text, sides::SIDE_BODY_SIZE).0 * wider;
+            sides::screen(page, sys, &measure)
+        };
+        painter.with_offset(from, 0.0, |painter| sides::draw_page(painter, page, &beside, side, sys));
+    }
+
+    /// A press on a made page: does what the row the crown is on says, or has back the to-do
+    /// ticked off a moment ago. False when there is neither: a press is then the app menu.
+    fn press_made(&mut self, which: u8, sys: &SystemSnapshot, cmds: &mut ShellCmdQueue) -> bool {
+        if self.tick_off.ticked().is_some() {
+            self.tick_off.settled();
+            return true;
+        }
+        let Some(on) = self.made_at.on(which) else { return false };
+        let act = made::hits(which, sys, None).iter().find(|hit| (hit.0, hit.1) == on).map(|hit| hit.2.act);
+        self.made_at = made::Choice::NONE;
+        let Some(act) = act else { return false };
+        let (view, at) = match act {
+            made::Act::Tick(todo) => {
+                self.tick_off.tick_at(todo, board().todos());
+                return true;
+            }
+            made::Act::Todo(at) => (View::Todos, at),
+            made::Act::Todos => (View::Todos, 0),
+            made::Act::Agenda => (View::Meetings, 0),
+            made::Act::Agent(at) => (View::Agents, at),
+            made::Act::Agents => (View::Agents, 0),
+            made::Act::Cards => (View::Live, 0),
+            made::Act::Notice(at) => (View::Notices, at),
+            made::Act::Notices => (View::Notices, 0),
+            made::Act::Music => {
+                let _ = cmds.push(ShellCmd::OpenApp { app: AppId::Music, anchor: (270.0, 110.0) });
+                return true;
+            }
+            made::Act::Route => {
+                if board().nav().is_empty() {
+                    let _ = cmds.push(ShellCmd::OpenApp { app: AppId::Nav, anchor: (270.0, 110.0) });
+                } else {
+                    self.driving = true;
+                }
+                return true;
+            }
+        };
+        if view == View::Notices {
+            board_mut().mark_read();
+        }
+        self.rewind = 0;
+        self.show_actions = false;
+        self.at = at;
+        self.view = view;
+        true
     }
 
     /// What the open agent is waiting on the wearer for, if anything.
@@ -509,7 +653,7 @@ impl DashboardApp {
 
     /// "Look around" is at work: it is switched on, and the resting dashboard is what shows.
     fn look_live(&self) -> bool {
-        self.look_on && self.view == View::Glance && self.stage() == Stage::Idle && board().nav().is_empty()
+        self.look_on && self.view == View::Glance && self.stage() == Stage::Idle && board().nav().is_empty() && !made::previewing()
     }
 
     fn look_sides(&self) -> look::Sides {
@@ -545,7 +689,7 @@ impl DashboardApp {
                 View::Notices
             }
             Some(look::Page::Todos) => View::Todos,
-            Some(look::Page::Today) | None => return false,
+            Some(look::Page::Today | look::Page::Made) | None => return false,
         };
         self.at = 0;
         self.show_actions = false;
@@ -575,15 +719,22 @@ impl DashboardApp {
             painter.with_offset(-px, 0.0, |painter| focus::draw_moving(painter, &home, &moves));
         }
         if let Some(page) = self.look_pages[if side < 0 { 0 } else { 1 }] {
-            let beside = {
-                // The words are larger and the page narrower than the other pages: measured
-                // as if on a page as much wider as this one is narrower, they break to fit it.
-                let wider = TEXT_WIDTH / (sides::SIDE_RIGHT - sides::SIDE_LEFT);
-                let measure = |text: &str| painter.measure_text(text, sides::SIDE_BODY_SIZE).0 * wider;
-                sides::screen(page, sys, &measure)
-            };
-            painter.with_offset(side as f32 * sides::PAGE_W - px, 0.0, |painter| sides::draw_page(painter, page, &beside, side, sys));
+            self.draw_side(painter, page, side, side as f32 * sides::PAGE_W - px, sys);
         }
+    }
+
+    /// Works out the marks of the made pages in view, if anything they show may have changed.
+    fn mark_made(&self, sys: &SystemSnapshot) -> u64 {
+        let mut mark = StateHasher::new();
+        mark.write_u64(made::refresh(0, made::home_page(), sys, self.struck()));
+        if self.look_live() {
+            let at = self.look.at();
+            if at != 0.0 && self.look_pages[if at < 0.0 { 0 } else { 1 }] == Some(look::Page::Made) {
+                mark.write_u64(made::refresh(1, if at < 0.0 { 1 } else { 2 }, sys, self.struck()));
+            }
+        }
+        made::signs_mark(sys, &mut mark);
+        mark.finish()
     }
 
     pub fn view(&self) -> View {
@@ -685,6 +836,14 @@ impl DashboardApp {
         }
         self.edge.moved(sys.now_ms);
         match self.view {
+            // On a made page it goes down whatever there can be pressed, in the same way.
+            View::Glance if self.made_page().is_some() => {
+                let which = self.made_page().unwrap_or(0);
+                // While one is ticked off and can be had back, the crown chooses nothing.
+                if self.tick_off.ticked().is_none() && self.made_at.turn(back, which, &made::hits(which, sys, None), new_turn) {
+                    self.open_menu(0);
+                }
+            }
             // On the resting dashboard the crown goes down the to-dos that have a row, and
             // past the last of them, with a new turn, to the list of what else there is. Up from
             // rest there is nothing. (While a route runs, or a side page is in front, there are no rows.)
@@ -768,6 +927,14 @@ impl DashboardApp {
             // With something new from the phone, a press goes straight to it.
             // On the resting dashboard a press ticks off the to-do that is chosen, or has back
             // the one ticked off a moment ago; with neither, it is the app menu.
+            // The driving screen a made dashboard led to: back to that.
+            View::Glance if self.driving && !board().nav().is_empty() => self.driving = false,
+            View::Glance if self.on_made() => {
+                let which = self.made_page().unwrap_or(0);
+                if !self.press_made(which, sys, cmds) {
+                    let _ = cmds.push(ShellCmd::OpenMenu);
+                }
+            }
             View::Glance => {
                 let choosable = focus::focus(board(), sys, self.tick_off.shown(self.policy)).choosable();
                 if self.tick_off.press(&choosable, board().todos()) == focus::Pressed::Menu {
@@ -1184,12 +1351,11 @@ impl DashboardApp {
                                 push_clipped(&mut whole, " - ");
                             }
                             push_clipped(&mut whole, &notice.from);
-                            let ago = (now + 1440 - notice.minute % 1440) % 1440;
                             push_clipped(&mut whole, " - ");
-                            if ago == 0 {
-                                push_clipped(&mut whole, "now");
-                            } else {
-                                home::span_words(ago, &mut whole);
+                            match notice.age_min(now) {
+                                0 => push_clipped(&mut whole, "now"),
+                                DAY_MIN.. => push_clipped(&mut whole, "1 d+"),
+                                ago => home::span_words(ago, &mut whole),
                             }
                             let mut text = String::<96>::new();
                             fit(&mut text, &whole, measure);
@@ -1414,7 +1580,7 @@ impl IoLocalApp for DashboardApp {
         AppCapabilities {
             uses_imu_spatial: looking,
             // And for the three seconds a to-do that was ticked off can be had back.
-            continuous_render: (looking && self.look.sliding()) || self.moves.wants_frames() || self.tick_off.ticked().is_some(),
+            continuous_render: (looking && self.look.sliding()) || self.moves.wants_frames() || (self.tick_off.ticked().is_some() && !self.on_made()),
             ..AppCapabilities::default()
         }
     }
@@ -1423,10 +1589,14 @@ impl IoLocalApp for DashboardApp {
         let board = board();
         // On the Live page the display stays on while people are talking, as for a translation.
         let following = self.view == View::Live && self.live_quiet_s < LIVE_AWAKE_S;
-        !board.nav().is_empty() || board.voice() != Voice::Idle || self.stage() != Stage::Idle || following
+        // And while a dashboard is being made on the phone, for as long as it is shown here.
+        !board.nav().is_empty() || board.voice() != Voice::Idle || self.stage() != Stage::Idle || following || made::previewing()
     }
 
     fn go_home(&mut self, sys: &SystemSnapshot, cmds: &mut ShellCmdQueue) -> bool {
+        if core::mem::take(&mut self.driving) && self.view == View::Glance && !board().nav().is_empty() && made::is_home() {
+            return true;
+        }
         if self.view == View::Glance && self.stage() == Stage::Idle {
             return false;
         }
@@ -1479,6 +1649,8 @@ impl IoLocalApp for DashboardApp {
         self.needs_age_s = before.needs_age_s;
         self.sent = before.sent;
         self.tick_off = before.tick_off;
+        self.made_at = before.made_at;
+        self.driving = before.driving;
     }
 
     fn on_enter(&mut self, sys: &SystemSnapshot) {
@@ -1569,7 +1741,14 @@ impl IoLocalApp for DashboardApp {
         if self.view != View::Glance {
             self.tick_off = focus::TickOff::new();
         }
-        let home = (self.view == View::Glance).then(|| focus::focus(board(), sys, self.tick_off.shown(self.policy)));
+        board_mut().age_notices();
+        self.made_at.tick(dt_s);
+        if board().nav().is_empty() {
+            self.driving = false;
+        }
+        let on_made = self.on_made();
+        self.made_mark = on_made.then(|| self.mark_made(sys));
+        let home = (self.view == View::Glance && !on_made).then(|| focus::focus(board(), sys, self.tick_off.shown(self.policy)));
         self.home_mark = home.as_ref().map(|home| {
             let mut mark = StateHasher::new();
             home.mark(&mut mark);
@@ -1579,10 +1758,12 @@ impl IoLocalApp for DashboardApp {
         // at the edge for a new card, the arrow for a new turn, the bars for speech heard.
         let driving = !board().nav().is_empty();
         let resting = home.as_ref().filter(|_| !driving);
+        // A made page has nothing that moves by itself; its microphone sign holds still.
+        let speech = if on_made { 0 } else { sys.speech_level };
         let card = if self.look_pages[1] == Some(look::Page::Card) { board().live_count().max(1) } else { 0 };
-        let turn = if driving && self.view == View::Glance { turn_mark(board().nav()) } else { 0 };
+        let turn = if driving && self.view == View::Glance && !on_made { turn_mark(board().nav()) } else { 0 };
         let arrow = if turn != 0 { walking_arrow(board().nav(), sys) } else { None };
-        self.moves.tick(dt_s, resting, card, turn, sys.speech_level, arrow, self.policy);
+        self.moves.tick(dt_s, resting, card, turn, speech, arrow, self.policy);
         if self.look_on && !sys.look_around {
             // Switched off from the phone, perhaps with a side page in front: back to home.
             self.look = look::LookAround::new();
@@ -1594,6 +1775,11 @@ impl IoLocalApp for DashboardApp {
             // a page being read is not swapped for another.
             if self.look.page() == 0 && self.look.at() == 0.0 {
                 self.look_pages = look::neighbours(&sides::context(sys));
+                for (at, which) in [(0, 1), (1, 2)] {
+                    if on_made && made::has_page(which) {
+                        self.look_pages[at] = Some(look::Page::Made);
+                    }
+                }
             }
             let sides = self.look_sides();
             self.look.tick(dt_s, !self.look_live() || sys.hold_still, sides);
@@ -1649,7 +1835,12 @@ impl IoLocalApp for DashboardApp {
         hasher.write_u8(self.seen.0);
         hasher.write_u8(self.seen.1);
         hasher.write_bool(self.seen.2);
+        if let Some(mark) = self.made_mark {
+            hasher.write_u64(mark);
+            self.made_at.mark(hasher);
+        }
         match self.home_mark {
+            _ if self.made_mark.is_some() && (self.look_px() == 0.0 || self.look_page().is_none_or(|page| page == look::Page::Made)) => {}
             // The resting dashboard, with nothing beside it in view: only what is on it.
             Some(mark) if self.view == View::Glance && board().nav().is_empty() && self.look_px() == 0.0 => {
                 hasher.write_u64(mark);
@@ -1685,6 +1876,11 @@ impl IoLocalApp for DashboardApp {
         _anim: &mut DefaultAnimBank,
         _hits: &mut HitTable<32>,
     ) {
+        if self.on_made() {
+            self.moves.drew(self.policy);
+            self.draw_made(painter, sys);
+            return;
+        }
         let screen = {
             let measure = |text: &str| painter.measure_text(text, BODY_SIZE).0;
             self.compose(sys, &measure)

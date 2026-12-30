@@ -1,7 +1,7 @@
 # Glasses
 
 Software for the RayNeo iO glasses. The glasses show a dashboard, listen, and answer questions. All
-the data stays on machines that you own, and on your own Claude and Apple accounts.
+the data stays on machines that you own, and on your own accounts with Apple and your AI provider.
 
 The firmware part writes to the flash of the glasses. I tested it on one pair of glasses only, on
 stock firmware 1.0.8.22 only. It can leave your glasses on the stock firmware until you install
@@ -13,7 +13,7 @@ There are three parts.
 | Part | Folder | Runs on | What it does |
 |---|---|---|---|
 | Lens | `ios/` | iPhone | Holds the Bluetooth link to the glasses. Records meetings. Sends the dashboard. Runs the hosted apps. Updates the firmware. See [ios/README.md](ios/README.md). |
-| Relay | `relay/` | A Linux desktop | Transcribes with a local Whisper server. Asks Claude. Translates. Keeps meetings, to-dos and voices. See [relay/README.md](relay/README.md). |
+| Relay | `relay/` | A Linux desktop | Transcribes with a local Whisper server. Asks Claude, or OpenAI, Gemini or a compatible server on your own computer if you set that. Translates. Keeps meetings, to-dos and voices. See [relay/README.md](relay/README.md). |
 | io-local | `io-local/` | The glasses | Custom firmware, installed beside the stock firmware. It is built on [RayNeoOrange](https://github.com/std-microblock/RayNeoOrange) by std-microblock. See [io-local/README.md](io-local/README.md). |
 
 ## What it does
@@ -24,6 +24,7 @@ what is not.
 | What | How it works |
 |---|---|
 | Dashboard | The glasses show the time, the weather, the one thing that matters now, and a list of calendar entries and to-dos. More pages are beside it when you turn your head. |
+| Your own dashboard | Lens has a page where you design a home page and send it to the glasses. The glasses keep up to eight and draw them without the phone. This is new and I have not run it on the glasses yet. See [creator/FORMAT.md](creator/FORMAT.md). |
 | Listening | The glasses listen with their own microphone, all day if you want. When the phone is away they keep the sound and send it later. The relay writes it up. |
 | Ask | Say "Hey Claude" and a question while the glasses listen all day, or open Ask on the glasses. The answer comes up on the glasses. You can change the wake phrase in Lens. |
 | Translate | Speech in another language shows in English. What you say in English comes back in that language, with a line that tells you how to say it. |
@@ -47,14 +48,14 @@ is an example in the tree. Copy the example and put your values in the copy.
 
 | File | Example | What it holds |
 |---|---|---|
-| `ios/Local.xcconfig` | `ios/Local.example.xcconfig` | Your Apple team ID, the start of the bundle identifiers, the host and port of your relay. |
+| `ios/Local.xcconfig` | `ios/Local.example.xcconfig` | Your Apple team ID and the start of the bundle identifiers. |
 | `ios/ExportOptions.plist` | `ios/ExportOptions.example.plist` | Your Apple team ID, for the upload to TestFlight. |
 | `relay/local.json` | `relay/local.example.json` | The Bluetooth address and name of your glasses, and six bytes that name the desktop to them. Only the old Bluetooth path from the desktop needs this file. |
 | `local.env` | none | `LENS_MAC_HOST`, the ssh name of your Mac. `LENS_EXPORT_OPTIONS`, if the export options file is not in the usual place. `ios/upload.sh` and `io-local/tools/test_lens_link.sh` read this file. |
 
 The Claude API key is not in a file in this tree. The relay reads `ANTHROPIC_API_KEY` from its
 environment. Put the key in `~/.config/glasses-relay/env` with mode 600, or sign in with
-`ant auth login`.
+`ant auth login`. For another provider, see "Choosing the AI" in [relay/README.md](relay/README.md).
 
 Beacon and `control/` have the placeholder host `relay.example.ts.net`. For Beacon, put your host in
 `src/GlanceScene.ts`, `src/BeaconWidget.ts` and `manifest.json` before you build. For `control/`,
@@ -106,7 +107,7 @@ export IO_LOCAL_TEST_FONT=/usr/share/fonts/noto/NotoSans-Regular.ttf   # your co
 cargo test --target x86_64-unknown-linux-gnu -p io-local-ui -p io-local-protocol -p io-local-shell \
   -p io-local-desktop-sim -p io-local-bt -p io-local-app-dashboard -p io-local-app-hub -p io-local-app-sdk \
   -p io-local-app-nav -p io-local-app-reader -p io-local-app-settings -p io-local-sensors -p io-local-hal \
-  -p io-local-celt -p io-local-imu -p io-local-app-hosted
+  -p io-local-celt -p io-local-imu -p io-local-app-hosted -p io-local-layout
 cargo test --target x86_64-unknown-linux-gnu -p io-local-storage   # alone: its features clash with the others
 
 # The settings core

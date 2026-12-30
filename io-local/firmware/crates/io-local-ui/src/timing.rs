@@ -37,11 +37,13 @@ pub struct Parts {
     pub pack: u32,
     /// Both panels.
     pub send: u32,
+    /// The copy for the phone, while the mirror is on; after the panels.
+    pub mirror: u32,
 }
 
 impl Parts {
     pub const fn total(&self) -> u32 {
-        self.layout.saturating_add(self.glyphs).saturating_add(self.gpu).saturating_add(self.pack).saturating_add(self.send)
+        self.layout.saturating_add(self.glyphs).saturating_add(self.gpu).saturating_add(self.pack).saturating_add(self.send).saturating_add(self.mirror)
     }
 }
 
@@ -109,7 +111,8 @@ impl fmt::Display for Line {
             }
         }
         let p = &self.parts;
-        write!(f, "| layout={} glyphs={}({}) gpu={} pack={} send={}", Ms(p.layout), Ms(p.glyphs), p.new_glyphs, Ms(p.gpu), Ms(p.pack), Ms(p.send))
+        write!(f, "| layout={} glyphs={}({}) gpu={} pack={} send={}", Ms(p.layout), Ms(p.glyphs), p.new_glyphs, Ms(p.gpu), Ms(p.pack), Ms(p.send))?;
+        if p.mirror > 0 { write!(f, " mirror={}", Ms(p.mirror)) } else { Ok(()) }
     }
 }
 
@@ -118,11 +121,16 @@ impl fmt::Display for Line {
 pub struct Minute {
     of: [Spread; KINDS],
     frames: Spread,
+    made: Spread,
 }
 
 impl fmt::Display for Minute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "count/median/worst ms: press={} wake={} open={} frame={}", self.of[0], self.of[1], self.of[2], self.frames)
+        write!(f, "count/median/worst ms: press={} wake={} open={} frame={}", self.of[0], self.of[1], self.of[2], self.frames)?;
+        if self.made.count > 0 {
+            write!(f, " made={}", self.made)?;
+        }
+        Ok(())
     }
 }
 
@@ -132,6 +140,8 @@ pub struct Timing {
     began: [Option<u64>; KINDS],
     of: [Spread; KINDS],
     frames: Spread,
+    /// Putting together one eye's picture of a dashboard made in Lens.
+    made: Spread,
     line_at: Option<u64>,
     minute_at: u64,
 }
@@ -144,7 +154,7 @@ impl Default for Timing {
 
 impl Timing {
     pub const fn new() -> Self {
-        Self { began: [None; KINDS], of: [Spread::NONE; KINDS], frames: Spread::NONE, line_at: None, minute_at: 0 }
+        Self { began: [None; KINDS], of: [Spread::NONE; KINDS], frames: Spread::NONE, made: Spread::NONE, line_at: None, minute_at: 0 }
     }
 
     /// It began at `at_us`. The first of several that no frame has followed yet counts.
@@ -185,6 +195,11 @@ impl Timing {
         Some(Line { took_ms, parts })
     }
 
+    /// The frame was a dashboard made in Lens, and putting one eye's picture together took this.
+    pub fn made(&mut self, layout_us: u32) {
+        self.made.add(layout_us as u64);
+    }
+
     /// Once a minute, if a frame was drawn in it: how the minute went. Asked whenever the
     /// caller comes round; it is no reason to come round.
     pub fn minute(&mut self, now_us: u64) -> Option<Minute> {
@@ -196,9 +211,10 @@ impl Timing {
         if now_us.saturating_sub(self.minute_at) < MINUTE_US {
             return None;
         }
-        let minute = Minute { of: self.of, frames: self.frames };
+        let minute = Minute { of: self.of, frames: self.frames, made: self.made };
         self.of = [Spread::NONE; KINDS];
         self.frames = Spread::NONE;
+        self.made = Spread::NONE;
         self.minute_at = now_us;
         Some(minute)
     }
@@ -209,7 +225,7 @@ mod tests {
     use super::*;
     use std::string::ToString;
 
-    const PARTS: Parts = Parts { layout: 24_130, glyphs: 8_050, new_glyphs: 2, gpu: 5_000, pack: 2_700, send: 10_240 };
+    const PARTS: Parts = Parts { layout: 24_130, glyphs: 8_050, new_glyphs: 2, gpu: 5_000, pack: 2_700, send: 10_240, mirror: 0 };
 
     #[test]
     fn a_press_is_timed_to_the_first_frame_put_together_after_it() {
@@ -224,6 +240,8 @@ mod tests {
         let first = timing.drawn(false);
         let line = timing.shown(first, 1_071_900, PARTS).unwrap();
         assert_eq!(line.to_string(), "press=71ms | layout=24.1 glyphs=8.0(2) gpu=5.0 pack=2.7 send=10.2");
+        let mirrored = Line { parts: Parts { mirror: 1_250, ..PARTS }, ..line };
+        assert_eq!(mirrored.to_string(), format!("{line} mirror=1.2"));
         let first = timing.drawn(true);
         // One line a second at most; it is counted all the same.
         assert_eq!(timing.shown(first, 1_201_000, PARTS), None);
@@ -246,6 +264,11 @@ mod tests {
         let first = timing.drawn(true);
         assert_eq!(timing.shown(first, 40_000_000, PARTS), None);
         let minute = timing.minute(61_000_000).unwrap().to_string();
-        assert!(minute.contains("press=0/0/0 wake=5/70/300"), "{minute}");
+        assert!(minute.contains("press=0/0/0 wake=5/70/300") && !minute.contains("made"), "{minute}");
+        // Frames of a made dashboard are told of beside the others.
+        timing.made(9_400);
+        timing.made(12_000);
+        timing.shown(First::default(), 62_000_000, PARTS);
+        assert!(timing.minute(130_000_000).unwrap().to_string().ends_with("frame=1/50/50 made=2/12/12"));
     }
 }

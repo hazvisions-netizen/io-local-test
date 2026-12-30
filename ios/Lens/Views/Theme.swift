@@ -237,13 +237,15 @@ struct LensDisplay: View {
 struct ProblemBanner: View {
     let text: String
     var retry: (() -> Void)?
+    private var unset: Bool { text == RelayAddress.missing }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.alarm)
-            Text(text).font(.callout).foregroundStyle(.primary)
+            // No relay address yet is not a fault: said calmly, and trying again would not help.
+            Image(systemName: unset ? "info.circle" : "exclamationmark.triangle.fill").foregroundStyle(unset ? Theme.dim : Theme.alarm)
+            Text(text).font(.callout).foregroundStyle(unset ? AnyShapeStyle(Theme.dim) : AnyShapeStyle(.primary))
             Spacer(minLength: 0)
-            if let retry {
+            if let retry, !unset {
                 Button("Try again", action: retry).font(.callout.weight(.semibold))
             }
         }

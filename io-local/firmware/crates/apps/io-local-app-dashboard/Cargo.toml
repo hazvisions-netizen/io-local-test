@@ -9,6 +9,7 @@ io-local-app-sdk.workspace = true
 io-local-bt.workspace = true
 io-local-ui.workspace = true
 io-local-anim.workspace = true
+io-local-layout.workspace = true
 heapless.workspace = true
 libm.workspace = true
 

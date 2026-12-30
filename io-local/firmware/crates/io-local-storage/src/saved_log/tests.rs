@@ -6,21 +6,21 @@ use std::collections::{HashMap, HashSet};
 /// to flip bits, or to lose power in the middle of anything. It will not have a block erased
 /// or programmed that it was not told may be.
 #[derive(Default, Clone)]
-struct Chip {
-    pages: HashMap<u32, Vec<u8>>,
-    may_erase: HashSet<u16>,
-    may_program: HashSet<u16>,
-    bad_erase: HashSet<u16>,
-    bad_program: HashSet<u32>,
-    corrected: HashSet<u32>,
-    uncorrectable: HashSet<u32>,
+pub(crate) struct Chip {
+    pub pages: HashMap<u32, Vec<u8>>,
+    pub may_erase: HashSet<u16>,
+    pub may_program: HashSet<u16>,
+    pub bad_erase: HashSet<u16>,
+    pub bad_program: HashSet<u32>,
+    pub corrected: HashSet<u32>,
+    pub uncorrectable: HashSet<u32>,
     /// Erases and programs left before the power goes; `None`: it stays on.
-    power: Option<usize>,
-    dead: bool,
+    pub power: Option<usize>,
+    pub dead: bool,
     /// Its block lock is on: it reads, and refuses to erase or program.
-    locked: bool,
-    erased: Vec<u16>,
-    programmed: Vec<u32>,
+    pub locked: bool,
+    pub erased: Vec<u16>,
+    pub programmed: Vec<u32>,
 }
 
 impl Chip {
@@ -44,7 +44,7 @@ impl Chip {
         Some(true)
     }
 
-    fn power_back(&mut self) {
+    pub fn power_back(&mut self) {
         self.dead = false;
         self.power = None;
     }
@@ -141,7 +141,7 @@ fn mounted(chip: &mut Chip) -> SavedLog {
 
 #[test]
 fn the_four_blocks_are_the_end_of_the_region_and_nothing_else_is_reachable() {
-    assert_eq!((RESERVE_FIRST, RESERVE_LAST, AUDIO_WRITE_LAST), (1000, 1003, 999));
+    assert_eq!((RESERVE_FIRST, RESERVE_LAST, AUDIO_WRITE_LAST), (1000, 1003, 995));
     assert_eq!(RESERVE_LAST as u32, nand::AUDIO_LAST_BLOCK);
     for block in 0..=u16::MAX {
         assert_eq!(in_reserve(block), (1000..=1003).contains(&block), "block {block}");
@@ -547,7 +547,7 @@ fn nothing_outside_the_four_blocks_is_ever_erased_or_programmed() {
 // The audio log and the four blocks.
 // ---------------------------------------------------------------------------------------
 
-fn sound(number: u32) -> [u8; PAGE] {
+pub(crate) fn sound(number: u32) -> [u8; PAGE] {
     let mut out = [0u8; PAGE];
     for (at, byte) in out.iter_mut().enumerate() {
         *byte = (number as usize * 31 + at * 7) as u8;
@@ -578,19 +578,19 @@ fn the_audio_log_no_longer_writes_the_four_blocks() {
     for number in 0..3 * 4 * 63 {
         audio.append(&mut chip, &sound(number)).unwrap();
     }
-    assert!(chip.erased.iter().all(|&block| block <= AUDIO_WRITE_LAST), "{:?}", chip.erased);
-    assert!(chip.programmed.iter().all(|&page| page / PAGES <= AUDIO_WRITE_LAST as u32));
+    assert!(chip.erased.iter().all(|&block| block < RESERVE_FIRST), "{:?}", chip.erased);
+    assert!(chip.programmed.iter().all(|&page| page / PAGES < RESERVE_FIRST as u32));
     // Nor when it is emptied, forgotten, or its mark taken away and put back.
     while !audio.acknowledge(&mut chip, audio.end()) {}
     while !audio.forget(&mut chip).unwrap() {}
     while !audio.unmark(&mut chip) {}
     audio.mark(&mut chip).unwrap();
-    assert!(chip.erased.iter().all(|&block| block <= AUDIO_WRITE_LAST));
-    // The firmware's own ring, by the same rule: 465 and 466 are stock's root, 1000 on are not the log's.
+    assert!(chip.erased.iter().all(|&block| block < RESERVE_FIRST));
+    // The firmware's own ring, by the same rule: 465 and 466 are stock's root, 996 on are not the log's.
     let all: Vec<u16> = (467..=1003).collect();
     let mut whole = AudioLog::new(&all);
-    whole.retire_from(RESERVE_FIRST);
-    assert_eq!(whole.counts().blocks, 533);
+    whole.retire_from(DASH_FIRST);
+    assert_eq!(whole.counts().blocks, 529);
 }
 
 #[test]
@@ -742,11 +742,11 @@ fn saved_settings_load_from_a_locked_chip_and_nothing_on_it_changes() {
 fn sound_kept_before_a_power_reset_is_found_locked_and_goes_on_by_itself_unlocked() {
     let blocks: Vec<u16> = (467..=RESERVE_LAST).collect();
     let mut chip = Chip::new();
-    chip.may_erase = blocks.iter().copied().filter(|&block| block < RESERVE_FIRST).collect();
+    chip.may_erase = blocks.iter().copied().filter(|&block| block < DASH_FIRST).collect();
     chip.may_program = chip.may_erase.clone();
     let start = |chip: &mut Chip| {
         let mut log = AudioLog::new(&blocks);
-        log.retire_from(RESERVE_FIRST);
+        log.retire_from(DASH_FIRST);
         log.scan(chip);
         log
     };

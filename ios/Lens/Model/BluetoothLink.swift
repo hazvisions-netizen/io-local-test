@@ -12,7 +12,7 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
     /// Called when iOS has started Lens again for the glasses; set by the app.
     nonisolated(unsafe) static var restored: (@Sendable () -> Void)?
 
-    let queue = DispatchQueue(label: "com.nelssec.glasses.bluetooth")
+    let queue = DispatchQueue(label: "lens.bluetooth")
     private var made: CBCentralManager?
     private var link: BluetoothLink?
     /// The glasses a connection is asked for (or held) with no link using it.
@@ -26,7 +26,7 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
         if let made { return made }
         let new = CBCentralManager(
             delegate: self, queue: queue,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: "com.nelssec.glasses.central"]
+            options: [CBCentralManagerOptionRestoreIdentifierKey: (Bundle.main.bundleIdentifier ?? "lens") + ".central"]
         )
         made = new
         return new

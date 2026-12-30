@@ -22,6 +22,8 @@
 //!     microphones together, in the same way
 //!   - `kind = 50`: `{"mark":N}` or `{}` the compass's set-up: a step of it, or only how it
 //!     stands (`io_local_imu::mag_setup`)
+//!   - `kind = 51`: `{}` or `{"keep":1}` the kept record of what the battery-powered chips hold
+//!     ([`HELD_KIND`])
 //! - **OTA Read-Only Preflight (`Business::Ota` = `0x09`)**:
 //!   - `kind = 1`: reports `{"OsVersion":"io-local 0.1.0"}`
 //!   - `kind = 2`: reports `{"BatteryLevel":<pct>}`
@@ -77,6 +79,14 @@ pub const RADIO_KIND: u32 = 37;
 /// for one, `{"release":1}` lets its clock go, `{}` only asks. The answer is
 /// `io_local_hal::psram_trial::Trial::answer`.
 pub const MEMORY_KIND: u32 = 38;
+/// What the battery-powered chips held at a good moment (`io_local_sensors::held::Record`): `{}`
+/// asks for the kept record, so that the phone has a copy too; `{"keep":1}` also has what they
+/// hold now kept in its place. The answer: `{"ok":1,"v":V,"st":S,"diff":D,"asked":A}` and the
+/// record's bytes (none if there is none). V is the record's layout, S is 0 not looked at yet in
+/// this start, 1 all the same, 2 D registers differ, 3 a new one was taken in this start, 4 it
+/// could not be read or taken; A is 1 while a new one has been asked for. `{"ok":0,"err":"busy"}`
+/// when the store cannot be read just now.
+pub const HELD_KIND: u32 = 51;
 /// The most bytes of the stream in one answer. (Named for the microphone test's clip, which
 /// was read in pieces of the same size.)
 pub const MIC_CLIP_CHUNK: usize = 480;
@@ -323,6 +333,12 @@ pub trait DiagProvider {
     /// has neither: the phone then gets no answer.
     fn radio(&mut self, _asked: RadioAsked, _json: &mut String<192>) -> bool {
         false
+    }
+
+    /// What the battery-powered chips held at a good moment ([`HELD_KIND`]): the record into
+    /// `data`, returning its length. `None` when this firmware keeps none: not answered.
+    fn held(&mut self, _keep: bool, _json: &mut String<192>, _data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
+        None
     }
 
     /// The trial of the extra memory ([`MEMORY_KIND`]): the step asked for, or the clock let go.
@@ -969,11 +985,13 @@ impl LinkService {
                 // The stream is made of these: none is logged or passed on.
                 (len, None, None)
             }
-            VPU_TEST_KIND | VPU2_TEST_KIND => {
+            VPU_TEST_KIND | VPU2_TEST_KIND | HELD_KIND => {
                 let go = extract_json_u32(env.meta_json, "go") == Some(1);
                 let mut json = String::<192>::new();
                 let mut data = [0u8; MIC_CLIP_CHUNK];
-                let answered = if env.kind == VPU2_TEST_KIND {
+                let answered = if env.kind == HELD_KIND {
+                    provider.held(extract_json_u32(env.meta_json, "keep") == Some(1), &mut json, &mut data)
+                } else if env.kind == VPU2_TEST_KIND {
                     provider.vpu2_test(go, &mut json, &mut data)
                 } else {
                     provider.vpu_test(go, &mut json, &mut data)
@@ -2124,6 +2142,43 @@ mod tests {
         let frame = Frame::data(6, Business::Telemetry, false, &request[..len]);
         let outcome = service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply);
         assert_eq!(outcome.reply_len, 0);
+    }
+
+    #[test]
+    fn the_kept_record_is_read_whole_and_a_new_one_is_taken_only_when_asked() {
+        struct Keeper(std::vec::Vec<bool>);
+        impl DiagProvider for Keeper {
+            fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
+            fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
+                (0, false)
+            }
+            fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
+            fn held(&mut self, keep: bool, json: &mut String<192>, data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
+                self.0.push(keep);
+                let _ = json.push_str("{\"ok\":1}");
+                data[..192].fill(0xA5);
+                Some(192)
+            }
+        }
+        assert_eq!(HELD_KIND, 51);
+        let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
+        let mut keeper = Keeper(std::vec::Vec::new());
+        let mut request = [0u8; 100];
+        let mut ack = [0u8; 16];
+        let mut reply = [0u8; MAX_LINK_REPLY_BYTES];
+        for meta in [&b"{}"[..], b"{\"keep\":0}", b"{\"keep\":1}"] {
+            let len = rnlink::encode_envelope(HELD_KIND, meta, &[], &mut request).unwrap();
+            let frame = Frame::data(4, Business::Telemetry, false, &request[..len]);
+            let outcome = service.handle_frame(&frame, 247, &mut keeper, &mut ack, &mut reply);
+            let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
+            let envelope = rnlink::decode_envelope(decoded.payload).unwrap();
+            assert_eq!((envelope.kind, envelope.binary), (HELD_KIND, &[0xA5; 192][..]));
+        }
+        assert_eq!(keeper.0, [false, false, true]);
+        // A firmware that keeps none says nothing.
+        let len = rnlink::encode_envelope(HELD_KIND, b"{}", &[], &mut request).unwrap();
+        let frame = Frame::data(6, Business::Telemetry, false, &request[..len]);
+        assert_eq!(service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply).reply_len, 0);
     }
 
     #[test]

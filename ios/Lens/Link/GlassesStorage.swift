@@ -52,9 +52,10 @@ enum GlassesStorage {
 
     /// Whether the glasses keep sound on their own storage while the phone is away, and whether
     /// the storage test has passed since they were switched on (it has to, to switch this on).
-    static func keeping(_ session: GlassesSession) async throws -> (keep: Bool, tested: Bool) {
+    /// `chip`: false when the glasses cannot use their storage now; `keep` then says nothing.
+    static func keeping(_ session: GlassesSession) async throws -> (keep: Bool, tested: Bool, chip: Bool) {
         let answer = try await ask(session, kind: 27, json: "{}")
-        return ((answer["keep"] as? Int) == 1, (answer["tested"] as? Int) == 1)
+        return ((answer["keep"] as? Int) == 1, (answer["tested"] as? Int) == 1, (answer["chip"] as? Int) != 0)
     }
 
     /// Switch it on or off. On is the step that cannot be undone: the glasses erase the start of
@@ -86,6 +87,22 @@ enum GlassesStorage {
         defaults.set(on ? "on" : "off", forKey: keepChoiceKey)
     }
 
+    /// Agreed that the glasses may take the maker's data area. Also set when the glasses are found
+    /// to keep sound already, so that an install where it is on is never asked.
+    static let areaAgreedKey = "glassesAreaAgreed"
+    /// The question was answered, with yes or with not now: it does not come up by itself again.
+    static let areaAskedKey = "glassesAreaAsked"
+
+    /// Whether the area may be taken without asking: agreed, or the switch was used in an earlier Lens.
+    static func mayTakeArea(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: areaAgreedKey) || defaults.object(forKey: keepChoiceKey) != nil
+    }
+
+    static func answerArea(_ yes: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: areaAskedKey)
+        if yes { defaults.set(true, forKey: areaAgreedKey) }
+    }
+
     /// Switch keeping on: the storage test first if it has not passed since the glasses were
     /// switched on (one unused block erased, written, read back and erased again), then the
     /// step that takes the stock firmware's data area for good. Does nothing if it is on.
@@ -108,17 +125,26 @@ enum GlassesStorage {
         case switchedOn
         /// The wearer switched it off in Maintenance: nothing was asked of the glasses' storage.
         case leftOff
+        /// They keep none, and taking the maker's data area was not agreed to: nothing was written.
+        case notAgreed
         /// It should be on and could not be switched on now (the glasses' reason): try again later.
         case notYet(String)
     }
 
     /// Each time the glasses connect: make sure they keep sound, unless the wearer has
-    /// switched that off. The glasses remember it themselves from then on (it is a mark on
+    /// switched that off or has not agreed to it yet. The glasses remember it themselves from then on (it is a mark on
     /// their storage chip), so after a restart they keep sound before the phone is back.
     static func keepByDefault(_ session: GlassesSession, defaults: UserDefaults = .standard) async -> KeepOutcome {
         guard wantsKeep(in: defaults) else { return .leftOff }
         do {
-            if try await keeping(session).keep { return .alreadyOn }
+            let now = try await keeping(session)
+            if now.keep {
+                if !defaults.bool(forKey: areaAgreedKey) { defaults.set(true, forKey: areaAgreedKey) }
+                return .alreadyOn
+            }
+            guard mayTakeArea(in: defaults) else {
+                return now.chip ? .notAgreed : .notYet("the glasses cannot use their storage now")
+            }
             try await switchKeepOn(session)
             return .switchedOn
         } catch {

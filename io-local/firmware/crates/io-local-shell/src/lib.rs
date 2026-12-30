@@ -43,7 +43,7 @@ use io_local_protocol::system::{GlassesStatus, HandoffCmd, OwnSettings, Settings
 use io_local_ui::motion::{MotionInputs, MotionPolicy, Walk};
 use io_local_ui::{
     DirtyTracker, HitTable, ImuPointer, RectF, RenderBackend, StateHasher, StereoPainter,
-    TextAlign, VIEWPORT_CX, VIEWPORT_CY, VisualProps, depth, luma,
+    TextAlign, VIEWPORT_CX, VIEWPORT_CY, VIEWPORT_H, VIEWPORT_W, VisualProps, depth, luma,
 };
 
 pub use charge_ring::{
@@ -199,6 +199,20 @@ enum FirstPress {
     Acted { before: AppId, after: AppId, panel: bool, kept: KeptSettings },
 }
 
+/// Words of the graphics chip's command list (12,288 for one eye) that an app takes, until it
+/// has been drawn once (in the order of `AppId`); and at most, what is drawn over an app. `tests/room.rs` of the desktop
+/// simulator holds these against the glasses' own encoder.
+const APP_WORDS: [u16; AppId::ALL.len()] = [3_800, 6_500, 6_500, 6_500, 5_900, 6_500, 6_500];
+const TOAST_WORDS: u16 = 4_800;
+const PANEL_WORDS: u16 = 6_300;
+const CHARGE_WORDS: u16 = 1_200;
+const MIRROR_WORDS: u16 = 260;
+/// The middle of the mark that says the picture is being mirrored: right of everything that the
+/// apps and the dashboard's own corner of signs put at the top.
+const MIRROR_MARK: (f32, f32) = (527.0, 12.0);
+/// Where the last row of a full page begins: see `render_scene`.
+const LAST_ROW_Y: f32 = 190.0;
+
 /// Core io-local Shell, Window Manager, and Power-Saving Director.
 pub struct IoLocalShell {
     power_state: PowerState,
@@ -213,6 +227,11 @@ pub struct IoLocalShell {
     app_entered: bool,
     /// How soon the open app wants its next tick, as of its last; see [`AppRegistry::look_in_ms`].
     look_in_ms: Option<u32>,
+
+    /// Words of the graphics chip's command list each app took when last drawn at rest.
+    app_words: [u16; AppId::ALL.len()],
+    /// During a change of page: whether the page left is drawn too. Decided once for each change.
+    draw_left: Option<bool>,
 
     sys: SystemSnapshot,
     anim: DefaultAnimBank,
@@ -283,6 +302,8 @@ impl IoLocalShell {
             active_app: AppId::Hub,
             app_entered: false,
             look_in_ms: None,
+            app_words: APP_WORDS,
+            draw_left: None,
             sys: SystemSnapshot::default(),
             anim: DefaultAnimBank::new(),
             dirty,
@@ -1480,6 +1501,7 @@ impl IoLocalShell {
         h.write_bool(self.sys.phone_charging);
         h.write_bool(self.sys.font_ready);
         h.write_bool(self.sys.debug_hud);
+        h.write_bool(self.sys.mirroring);
         if self.sys.debug_hud {
             h.write_u16(self.sys.fps_x10);
             h.write_u32(self.sys.perf_build_us / 500);
@@ -1538,6 +1560,14 @@ impl IoLocalShell {
         if !self.should_power_display() {
             return;
         }
+        self.sys.words_above = self.words_above();
+        // What a banner covers it covers whole: the page is drawn only below it.
+        let covered = libm::floorf(self.toast.covers(painter)) - 1.0;
+        self.sys.covered_px = covered.clamp(0.0, VIEWPORT_H) as u8;
+        // The quick panel lies over a page dimmed to almost nothing. Where there is no room for
+        // both, the page is left out: without that the panel would lose its last tiles.
+        let page = !self.quick_panel.is_visible()
+            || painter.backend().room_words().is_none_or(|room| self.app_words[self.active_app.as_u8() as usize] as usize + PANEL_WORDS as usize + self.sys.words_above as usize <= room);
 
         // Global long-press gentle screen scale-down (`1.0 -> 0.92`, rebounding on early release)
         let charge_progress = self.charge_ring.display_progress();
@@ -1554,12 +1584,15 @@ impl IoLocalShell {
             VisualProps::IDENTITY
         };
 
+        if self.sys.covered_px > 0 {
+            painter.push_clip(RectF::from_min_max(-40.0, covered, VIEWPORT_W + 40.0, VIEWPORT_H + 40.0));
+        }
         painter.with_layer(root_props, |p| {
             // 1. Active App / Cross-Page Transition / Optical Wake & Sleep Collapse
             let show_active_content =
                 self.power_state == PowerState::Active || self.transitions.is_sleep_collapsing();
 
-            if show_active_content {
+            if show_active_content && page {
                 let live_dim = if self.quick_panel.is_visible() {
                     io_local_anim::lerp(1.0, 0.06, self.quick_panel.open_progress())
                 } else {
@@ -1571,9 +1604,19 @@ impl IoLocalShell {
                     live_dim
                 };
 
+                // The fullest page there can be leaves no room for the ring of a long press: it
+                // goes without its last row meanwhile, not the ring without a part of itself.
+                let words = self.app_words[self.active_app.as_u8() as usize] as usize + CHARGE_WORDS as usize;
+                let cut = self.charge_ring.is_visible() && p.backend().room_words().is_some_and(|room| words > room);
+                if cut {
+                    p.push_clip(RectF::from_min_max(-40.0, -40.0, VIEWPORT_W + 40.0, LAST_ROW_Y));
+                }
                 p.with_opacity(qp_dim * active_hold_dim, |pa| {
                     self.render_active_layer(pa, registry);
                 });
+                if cut {
+                    p.pop_clip();
+                }
             }
 
             // 2. Restrained Split-Slide Glance Bar (active or fading out to Sleep / Active)
@@ -1583,6 +1626,9 @@ impl IoLocalShell {
                     .render(p, &self.sys, toast_dim * active_hold_dim);
             }
         });
+        if self.sys.covered_px > 0 {
+            painter.pop_clip();
+        }
 
         // 3. Double-Click Quick Control Panel (`2 × 3` floating icon-first grid + hover parallax)
         if self.quick_panel.is_visible() {
@@ -1621,6 +1667,14 @@ impl IoLocalShell {
 
         // 6. Topmost Subpixel Radial IMU Pointer (`depth::CURSOR`, no-op when disabled)
         self.pointer.draw(painter);
+
+        // The picture is being copied to the phone: said on every screen, over everything.
+        if self.sys.mirroring {
+            let (x, y) = MIRROR_MARK;
+            painter.fill_circle(x, y, 8.5, luma::BG, 255);
+            painter.stroke_circle(x, y, 6.0, 1.5, luma::BRIGHT, 255);
+            painter.fill_circle(x, y, 2.5, luma::BRIGHT, 255);
+        }
 
         // 7. Optional Top-Left Real-Time Performance Debug HUD (ASCII-only, <0.2 ms, zero CJK reads)
         if self.sys.debug_hud && matches!(self.power_state, PowerState::Active | PowerState::Glance)
@@ -1704,6 +1758,33 @@ impl IoLocalShell {
         });
     }
 
+    /// About how many words what is drawn over the open app takes now: see `Self::app_words`.
+    fn words_above(&self) -> u16 {
+        let mut words = 0;
+        if self.toast.is_visible() {
+            words += TOAST_WORDS;
+        }
+        if self.charge_ring.is_visible() {
+            words += CHARGE_WORDS;
+        }
+        if self.sys.mirroring {
+            words += MIRROR_WORDS;
+        }
+        words
+    }
+
+    /// Whether the page being left can be drawn with the one opened: both, and what is over
+    /// them, have room in the command list. If not only the one opened is drawn. Both at once
+    /// would lose the last parts of the page opened, and those are what is being waited for.
+    fn both_fit<B: RenderBackend>(&mut self, painter: &StereoPainter<'_, B>, left: AppId) -> bool {
+        if self.draw_left.is_none() {
+            let words = |app: AppId| self.app_words[app.as_u8() as usize] as usize;
+            let need = words(left) + words(self.active_app) + self.words_above() as usize;
+            self.draw_left = Some(painter.backend().room_words().is_none_or(|room| need <= room));
+        }
+        self.draw_left == Some(true)
+    }
+
     fn render_active_layer<B: RenderBackend>(
         &mut self,
         painter: &mut StereoPainter<'_, B>,
@@ -1718,6 +1799,7 @@ impl IoLocalShell {
             let out_props = self.transitions.outgoing_visual_props();
             let in_props = self.transitions.incoming_visual_props();
             let mut dummy_hits = HitTable::<32>::new();
+            let both = self.both_fit(painter, out_app);
 
             if self.transitions.mode() == ShellTransitionMode::CloseToHub {
                 // Incoming Hub expands softly behind, outgoing App shrinks back toward anchor on top.
@@ -1730,14 +1812,18 @@ impl IoLocalShell {
                         &mut self.app_hits,
                     );
                 });
-                painter.with_layer(out_props, |po| {
-                    registry.render(out_app, po, &self.sys, &mut self.anim, &mut dummy_hits);
-                });
+                if both {
+                    painter.with_layer(out_props, |po| {
+                        registry.render(out_app, po, &self.sys, &mut self.anim, &mut dummy_hits);
+                    });
+                }
             } else {
                 // Outgoing Hub scales & fades gently behind, incoming App expands from anchor in front.
-                painter.with_layer(out_props, |po| {
-                    registry.render(out_app, po, &self.sys, &mut self.anim, &mut dummy_hits);
-                });
+                if both {
+                    painter.with_layer(out_props, |po| {
+                        registry.render(out_app, po, &self.sys, &mut self.anim, &mut dummy_hits);
+                    });
+                }
                 painter.with_layer(in_props, |pi| {
                     registry.render(
                         self.active_app,
@@ -1750,6 +1836,7 @@ impl IoLocalShell {
             }
             return;
         }
+        self.draw_left = None;
 
         // Wake optical expand or Sleep optical collapse wrapper
         if self.transitions.is_active() {
@@ -1764,6 +1851,7 @@ impl IoLocalShell {
                 );
             });
         } else {
+            let before = painter.backend().room_words();
             registry.render(
                 self.active_app,
                 painter,
@@ -1771,6 +1859,10 @@ impl IoLocalShell {
                 &mut self.anim,
                 &mut self.app_hits,
             );
+            let whole = !self.toast.is_visible() && !self.quick_panel.is_visible() && !self.charge_ring.is_visible();
+            if let (Some(before), Some(after), true) = (before, painter.backend().room_words(), whole) {
+                self.app_words[self.active_app.as_u8() as usize] = before.saturating_sub(after).min(u16::MAX as usize) as u16;
+            }
         }
     }
 
@@ -1880,6 +1972,34 @@ impl IoLocalShell {
     /// Open the Settings app directly.
     pub fn open_settings(&mut self, registry: &mut impl AppRegistry) {
         self.open_app_internal(AppId::Settings, (VIEWPORT_CX, VIEWPORT_CY), registry);
+    }
+
+    /// What is being made on the phone is to be seen on the home app's first screen. When that
+    /// `begins` it comes to the front, with the display on; a change after that only keeps the
+    /// display on, or brings it back, and leaves the wearer wherever they have gone since.
+    pub fn show_home(&mut self, begins: bool, registry: &mut impl AppRegistry) {
+        if !begins && self.power_state == PowerState::Active {
+            self.active_idle_s = 0.0;
+            return;
+        }
+        if self.quick_panel.is_open() {
+            self.close_quick_panel(registry);
+        }
+        if self.power_state != PowerState::Active {
+            self.wake_to_active(registry);
+        }
+        if self.active_app != self.base() {
+            self.close_to_hub_internal(registry);
+        } else {
+            for _ in 0..4 {
+                let mut cmds = ShellCmdQueue::new();
+                if !registry.go_home(self.active_app, &self.sys, &mut cmds) {
+                    break;
+                }
+                self.process_app_cmds(cmds, registry);
+            }
+        }
+        self.dirty.mark_dirty();
     }
 
     fn open_app_internal(
@@ -2242,6 +2362,11 @@ impl IoLocalShell {
                 self.push_outbound(ShellOutbound::ApplyHardwareSetting(
                     HardwareSetting::CrownLevel(self.sys.crown_level),
                 ));
+            }
+            // The firmware sees it change, fetches that one and puts it in its place.
+            SettingDelta::SetDashboard(slot) => {
+                sync_to_phone = false;
+                self.sys.dashboard = slot;
             }
             SettingDelta::ToggleDebugHud => {
                 self.sys.debug_hud = !self.sys.debug_hud;

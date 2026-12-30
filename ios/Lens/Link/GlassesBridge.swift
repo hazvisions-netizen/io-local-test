@@ -397,7 +397,7 @@ actor GlassesBridge {
                 do {
                     snapshot.glance = try await backend.glance()
                 } catch {
-                    snapshot.problem = "Can't reach the desktop. Is Tailscale on?"
+                    snapshot.problem = "Can't reach your relay."
                 }
                 if snapshot.problem == nil {
                     // Agents come from Herdr and meetings from disk; either can be missing without the rest failing.
@@ -650,7 +650,7 @@ actor GlassesBridge {
                     try? await Task.sleep(for: answerSettle)
                 } catch {
                     // The desktop says why: what was asked changed, or it could not tell which key answers it.
-                    sink.yield(.note(error.localizedDescription))
+                    if let words = RelayCall.problem(error) { sink.yield(.note(words)) }
                 }
                 // Either way, what it is waiting on now.
                 let summary = (try? await backend.agentSummary(pane: agent.pane)) ?? AgentSummary(text: "Couldn't read what it said.")
@@ -681,7 +681,7 @@ actor GlassesBridge {
                     sink.yield(.voiceIdle(token: token))
                 } catch {
                     sink.yield(.voiceIdle(token: token))
-                    sink.yield(.note(error.localizedDescription))
+                    if let words = RelayCall.problem(error) { sink.yield(.note(words)) }
                 }
             }
 
@@ -719,7 +719,7 @@ actor GlassesBridge {
                     do {
                         sink.yield(.answer(question: text, answer: try await backend.ask(text)))
                     } catch {
-                        sink.yield(.note(error.localizedDescription))
+                        if let words = RelayCall.problem(error) { sink.yield(.note(words)) }
                     }
                 }
             }
@@ -770,7 +770,7 @@ actor GlassesBridge {
                 try await backend.agentPrompt(pane: agent.pane, text: text)
                 sink.yield(.note("Sent to \(agent.name)."))
             } catch {
-                sink.yield(.note(error.localizedDescription))
+                if let words = RelayCall.problem(error) { sink.yield(.note(words)) }
             }
         }
     }

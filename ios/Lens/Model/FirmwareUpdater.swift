@@ -39,7 +39,7 @@ final class FirmwareUpdater {
     private func load() async throws -> (Relay.FirmwarePackageInfo, FirmwarePackage) {
         if let info, let package { return (info, package) }
         guard let relay = Relay.current else { throw RelayError.badURL }
-        phase = .working("Getting the package from your desktop…")
+        phase = .working("Getting the package from your relay…")
         let info = try await relay.firmwarePackage()
         var members: [String: Data] = [:]
         var manifest = Data()
@@ -60,10 +60,14 @@ final class FirmwareUpdater {
 
     /// Run `work` on a fresh connection, with the dashboard link out of the way.
     private func withGlasses(_ work: (GlassesSession) async throws -> Void) async throws {
+        phase = .working("Connecting to the glasses…")
+        try await Self.alone(work)
+    }
+
+    static func alone(_ work: (GlassesSession) async throws -> Void) async throws {
         let link = GlassesLink.shared
         link.stop()
         defer { link.start() }
-        phase = .working("Connecting to the glasses…")
         let opened = try await link.openSession()
         defer { opened.link.close() }
         try await work(opened.session)
@@ -82,7 +86,7 @@ final class FirmwareUpdater {
                 phase = ready.custom ? .custom : problems.isEmpty ? .ready : .blocked(problems)
             }
         } catch {
-            phase = .failed(error.localizedDescription)
+            phase = RelayCall.problem(error).map(Phase.failed) ?? .idle
         }
     }
 
@@ -107,7 +111,7 @@ final class FirmwareUpdater {
                 phase = .installing
             }
         } catch {
-            phase = .failed(error.localizedDescription)
+            phase = .failed(RelayCall.words(error))
         }
     }
 }

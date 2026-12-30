@@ -120,7 +120,7 @@ struct MemoryView: View {
                     writeUp(.summary)
                 }
                 .navigationTitle("Memory")
-                .refreshable { await refresh() }
+                .refreshable { await Task { await refresh() }.value }
             }
         } main: { open in
             NavigationStack {
@@ -143,7 +143,7 @@ struct MemoryView: View {
                         }
                     }
                 }
-                .refreshable { await refresh() }
+                .refreshable { await Task { await refresh() }.value }
                 .task(id: wanted) { await load(marksToo: true) }
                 .task { await ahead.refresh() }
             }
@@ -200,12 +200,12 @@ struct MemoryView: View {
             // The calendar's side says what is happening; this side only says what will be here.
             if writing {
                 aside("Being written up", "Who said what, what to find again and how the \(scope.rawValue.lowercased()) went appear here.")
-            } else if problem == nil {
+            } else if problem == nil || problem == RelayAddress.missing {
                 aside("Nothing recorded", "Pick a day with a dot to read what was said.")
             }
         } else if writing {
             waiting
-        } else if problem == nil {
+        } else if problem == nil || problem == RelayAddress.missing {
             nothing
         }
     }
@@ -387,7 +387,7 @@ struct MemoryView: View {
         Panel {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Nothing recorded").font(Theme.label).foregroundStyle(.white)
-                Text("Days with a dot have something. Turn on all-day listening on the Record tab, or record a meeting, and it is written up here.")
+                Text("Record a meeting, or turn on all-day listening in the Record tab. The day is then written up here: what it was about, what you said you would do, what others said they would do, and who was there. Days with a dot have something.")
                     .font(.footnote).foregroundStyle(Theme.dim)
             }
         }
@@ -407,13 +407,16 @@ struct MemoryView: View {
             problem = RelayError.badURL.localizedDescription
             return
         }
+        if shown != asked { digest = nil }
+        writing = true
+        // An old problem is not shown beside "Writing up": it is said again only if this try fails too.
+        problem = nil
+        // Called off because the page was left: coming back starts another try, which this one must not end.
+        defer { if asked == wanted, !Task.isCancelled { writing = false } }
         if marksToo, let month = try? await relay.memoryMonth(String(MemoryDates.key(picked).prefix(7))) {
             for day in month.days { marks[day.day] = day }
             todos = month.todos
         }
-        if shown != asked { digest = nil }
-        writing = true
-        defer { if asked == wanted { writing = false } }
         do {
             let reply = try await relay.memory(asked)
             guard asked == wanted else { return }
@@ -424,7 +427,7 @@ struct MemoryView: View {
         } catch is CancellationError {
         } catch {
             guard asked == wanted else { return }
-            problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            problem = RelayCall.problem(error)
         }
     }
 }

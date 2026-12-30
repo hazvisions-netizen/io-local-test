@@ -52,10 +52,17 @@ enum FirmwareInstall {
         /// builds before the firmware was renamed call themselves.
         var custom: Bool { ["io-local", "iOrange"].contains { firmware.contains($0) } }
 
-        /// Why an install must not start, in words for the wearer. Empty when it may.
-        func problems(for package: FirmwarePackage) -> [String] {
+        /// Why an install must not start, in words for the wearer. Empty when it may. `trialFrom` is the one
+        /// other version it may start from: what the glasses run, when the wearer agreed to try that.
+        func problems(for package: FirmwarePackage, trialFrom: String? = nil) -> [String] {
             var problems: [String] = []
-            if firmware != package.version { problems.append("The glasses run \(firmware); this package is for \(package.version).") }
+            if firmware != package.version, firmware != trialFrom { problems.append("The glasses run \(firmware); this package is for \(package.version).") }
+            return problems + notNow
+        }
+
+        /// The part of it that has nothing to do with versions.
+        var notNow: [String] {
+            var problems: [String] = []
             if battery < 50 { problems.append("The glasses are at \(battery)%. Charge them to 50% or more.") }
             if !idle { problems.append("The glasses are busy with another update.") }
             if !confirmed { problems.append("The glasses have not confirmed their current firmware.") }
@@ -115,11 +122,11 @@ enum FirmwareInstall {
     /// Start the update and serve the glasses until they restart to install. This writes firmware.
     /// `zipBytes` is the size of the package as one archive, which is what the glasses make room for.
     static func run(
-        _ session: GlassesSession, package: FirmwarePackage, zipBytes: Int,
+        _ session: GlassesSession, package: FirmwarePackage, zipBytes: Int, trialFrom: String? = nil,
         progress: @Sendable (Step) -> Void
     ) async throws {
         let ready = try await check(session, packageBytes: zipBytes)
-        if let problem = ready.problems(for: package).first { throw RNLink.Failure(problem) }
+        if let problem = ready.problems(for: package, trialFrom: trialFrom).first { throw RNLink.Failure(problem) }
         let started = try await session.update(kind: 4, json: "{\"Mode\":2}")
         guard started.json["Result"]?.bool == true else { throw RNLink.Failure("The glasses would not start the update.") }
         var sent: [String: Int] = [:]

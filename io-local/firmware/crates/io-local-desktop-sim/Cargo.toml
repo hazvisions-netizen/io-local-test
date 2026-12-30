@@ -22,7 +22,15 @@ io-local-app-dashboard.workspace = true
 io-local-app-hosted = { workspace = true }
 io-local-bt = { workspace = true }
 io-local-hal = { workspace = true }
+io-local-layout = { workspace = true }
+io-local-storage = { workspace = true }
 io-local-imu = { workspace = true }
 io-local-celt = { workspace = true }
 heapless = { workspace = true }
 libm = { workspace = true }
+
+[dev-dependencies]
+io-local-sensors = { workspace = true }
+io-local-display = { workspace = true }
+io-local-gpu = { workspace = true }
+io-local-gpu-backend = { workspace = true }

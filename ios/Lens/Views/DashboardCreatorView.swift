@@ -7,6 +7,8 @@ struct DashboardCreatorView: View {
     @State private var library = DashboardLibrary.shared
     @State private var page: CreatorPage?
     @State private var problem: String?
+    @State private var glasses = GlassesDashboards.shared
+    @Environment(\.scenePhase) private var scene
 
     var body: some View {
         Group {
@@ -35,7 +37,28 @@ struct DashboardCreatorView: View {
         .alert("Could not open the file", isPresented: Binding(get: { library.problem != nil }, set: { if !$0 { library.problem = nil } })) {
             Button("Close") {}
         } message: { Text(library.problem ?? "") }
-        .onDisappear { library.choose(nil) }
+        .toolbar {
+            if glasses.canPreview {
+                Button("On the glasses", systemImage: "eyeglasses") { glasses.listShown = true }
+            }
+        }
+        .sheet(isPresented: $glasses.listShown, onDismiss: { glasses.closed() }) { GlassesDashboardsView() }
+        // While the page is in front, what is made shows on the glasses; away from it, they have
+        // their own home back.
+        .onChange(of: glasses.canPreview && scene == .active) { _, on in
+            Task {
+                await page?.preview(on)
+                if !on { await glasses.endPreview() }
+            }
+        }
+        .onDisappear {
+            library.choose(nil)
+            glasses.listShown = false
+            Task {
+                await page?.preview(false)
+                await glasses.endPreview()
+            }
+        }
     }
 
     private func start() async {
@@ -54,6 +77,8 @@ struct DashboardCreatorView: View {
             }
         }
         await takeWaiting()
+        // The connection may have come while the page was opening.
+        await page?.preview(glasses.canPreview && scene == .active)
         // Fresh while the page is open; it is only read, never written into a dashboard.
         while !Task.isCancelled {
             try? await page?.show(day: library.today())

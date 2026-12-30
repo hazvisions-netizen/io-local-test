@@ -10,7 +10,7 @@ struct DashboardFiles: Sendable {
     struct Saved: Equatable, Sendable { var id: String, name: String, text: String }
 
     /// The same limits as `LIMITS` in creator/layout.mjs.
-    static let maxFileBytes = 32_768, maxLayoutBytes = 1984, maxName = 20, version = 1
+    static let maxFileBytes = 32_768, maxLayoutBytes = 1984, maxName = 20, version = 2
     static let maxFiles = 200
 
     let folder: URL
@@ -125,19 +125,18 @@ struct DashboardFiles: Sendable {
     static func layout(_ base64: String) throws -> Data {
         guard base64.utf8.count <= maxLayoutBytes * 2, let data = Data(base64Encoded: base64) else { throw noDashboard }
         let b = [UInt8](data)
-        guard (32...maxLayoutBytes).contains(b.count), b[0] == 0x44, b[1] == 0x4C, Int(b[2]) == version, b[3] == 0,
+        guard (32...maxLayoutBytes).contains(b.count), b[0] == 0x44, b[1] == 0x4C, (1...version).contains(Int(b[2])), b[3] == 0,
               b.count == 32 + 4 * Int(b[4]) + 16 * Int(b[5]) + 8 * Int(b[6]) + (Int(b[8]) | Int(b[9]) << 8) else { throw noDashboard }
         return data
     }
 }
 
-/// What can put a dashboard on the glasses. The firmware cannot show one yet; when it can, the
-/// link takes this over and nothing else in Lens has to change. See "To the glasses" in
-/// creator/FORMAT.md for the message it is to send.
+/// What can put a dashboard on the glasses: `DashboardDesk` over a connection. Without one, or
+/// with firmware that has no such dashboards, `NoCustomDashboards`.
 protocol DashboardGlasses: Sendable {
     /// Whether what is drawn on the phone can be shown at once, without being kept.
     func canPreview() async -> Bool
-    /// Show it now, and keep nothing. The page sends one at a time, ten a second at most.
+    /// Show it now, and keep nothing. The page sends one at a time, a few a second at most.
     func preview(_ layout: Data) async throws
     /// Keep it on the glasses and use it as their home page.
     func use(_ layout: Data, name: String) async throws

@@ -8,6 +8,10 @@ struct RecordView: View {
     @State private var cards = ProactiveCards.shared
     @State private var pause = ListeningPause.shared
     @State private var timers = Timers.shared
+    @AppStorage(RelayAddress.key) private var relayAddress = ""
+    @AppStorage(BrainMode.key) private var brain = ""
+    /// Lens works on this phone alone: no meetings, and nothing kept.
+    private var alone: Bool { brain == BrainMode.phone.rawValue }
 
     var body: some View {
         FoldSplit {
@@ -18,7 +22,7 @@ struct RecordView: View {
                     timersPanel
                     cardsPanel
                 }
-                .safeAreaInset(edge: .bottom, spacing: 0) { RecordControl() }
+                .safeAreaInset(edge: .bottom, spacing: 0) { if !alone { RecordControl() } }
                 .navigationTitle("Record")
             }
         } main: { open in
@@ -33,7 +37,7 @@ struct RecordView: View {
                     }
                 }
                 .task { await VoiceBook.shared.load() }
-                .safeAreaInset(edge: .bottom, spacing: 0) { if !open { RecordControl() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { if !open, !alone { RecordControl() } }
                 .navigationTitle(open ? "Heard" : "Record")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -48,20 +52,28 @@ struct RecordView: View {
     /// the fold, so they are left out here.
     @ViewBuilder
     private func status(open: Bool) -> some View {
-        if let problem = recorder.problem {
+        if relayAddress.isEmpty, !alone { Panel { ProblemBanner(text: RelayAddress.missing) } }
+        if let problem = recorder.problem, !alone, problem != RelayAddress.missing, problem != BrainMode.needsRelay {
             Panel { ProblemBanner(text: problem) }
         }
         switch recorder.phase {
+        case _ where alone:
+            Panel {
+                way("iphone", "On this phone",
+                    "Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something, set a timer or be reminded. The answer comes up on your glasses.")
+            }
+            Text("Sound is turned into text on this iPhone. Neither is kept. Where text goes: \(PhoneBrain.shared.setup.goes)")
+                .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
         case .idle, .starting:
             if !open { finishedLink }
             Panel {
                 way("record.circle", "Meeting",
-                    "Recorded, transcribed on your desktop and written up with its decisions and action items.")
+                    "Recorded, transcribed on your own computer and written up with its decisions and action items.")
                 Rule()
                 way("ear", "All day",
                     "A useful line on your glasses now and then, and what you promise to do goes to Reminders. Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something.")
             }
-            Text("Audio is never kept. The text stays on your desktop.")
+            Text("Audio is not kept. The text is kept on your own computer, which sends it to your AI provider.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
         case .recording, .finishing:
             running(heardToo: !open)
@@ -162,13 +174,15 @@ struct RecordView: View {
     private var cardsPanel: some View {
         GroupName("Cards")
         Panel {
-            Toggle(isOn: $cards.on) {
+            Toggle(isOn: Binding(get: { cards.on }, set: { on in if on { cards.switchOn() } else { cards.on = false } })) {
                 RowLabel(symbol: "ear", title: "Listen all day",
-                         detail: "What is said is kept for your memory, and an answer, a correction or something to do comes up on your glasses. On until you switch it off; Pause stops it for a while.", leads: false)
+                         detail: alone ? "Your wake phrase is listened for, and what else is said is let go. On until you switch it off; Pause stops it for a while." : "What is said is kept for your memory, and an answer, a correction or something to do comes up on your glasses. On until you switch it off; Pause stops it for a while.", leads: false)
             }
             Rule()
-            NamedOnlySwitch()
-            Rule()
+            if !alone {
+                NamedOnlySwitch()
+                Rule()
+            }
             WithGlassesSwitch()
             Rule()
             pauseRow
@@ -187,11 +201,13 @@ struct RecordView: View {
                     .foregroundStyle(Theme.signal)
                     Text(card.text).padding(.top, 4)
                 } else {
-                    Text("No card yet. Most of what is said needs none.").font(.callout).foregroundStyle(Theme.dim)
+                    Text(alone && !PhoneBrain.shared.setup.kept.cards ? "Cards that come up by themselves are off. They are in Settings, This phone." : "No card yet. Most of what is said needs none.").font(.callout).foregroundStyle(Theme.dim)
                 }
                 Group {
                     if pause.until != nil {
                         Text("Paused. Nothing heard is kept.")
+                    } else if relayAddress.isEmpty, !alone {
+                        Text("Not listening. It needs the relay.")
                     } else if !cards.listening {
                         Text(cards.problem != nil
                              ? "Not listening."
@@ -285,6 +301,7 @@ private struct RecordControl: View {
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var beat = false
     @State private var cards = ProactiveCards.shared
+    @AppStorage(RelayAddress.key) private var relayAddress = ""
 
     var body: some View {
         // All-day listening is not a meeting: the round control starts one over it.
@@ -316,7 +333,7 @@ private struct RecordControl: View {
                 .font(Theme.heading)
                 .accessibilityHidden(true)
             Text(recorder.listeningID != nil ? "Listening all day"
-                 : (cards.on ? (on ? "Listening comes back after the meeting" : "Listening is starting") : "Listening is off"))
+                 : (cards.on ? (on ? "Listening comes back after the meeting" : (relayAddress.isEmpty ? "Listening needs the relay" : "Listening is starting")) : "Listening is off"))
                 .font(Theme.readout(.footnote))
                 .foregroundStyle(recorder.listeningID != nil ? Theme.signal : Theme.dim)
         }
@@ -388,10 +405,10 @@ struct AskView: View {
         Task {
             defer { busy = false }
             do {
-                guard let relay = Relay.current else { throw RelayError.badURL }
-                answer = try await relay.ask(text)
+                guard let brain = Brain.current else { throw RelayError.badURL }
+                answer = try await brain.ask(text)
             } catch {
-                problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+                problem = RelayCall.problem(error)
             }
         }
     }
@@ -421,14 +438,14 @@ struct MeetingsView: View {
                 }
             }
             .overlay {
-                if loaded, rows.isEmpty, problem == nil {
+                if loaded, rows.isEmpty, problem == nil || problem == RelayAddress.missing {
                     ContentUnavailableView("No meetings yet", systemImage: "list.bullet.rectangle",
-                                           description: Text("Meetings you record appear here."))
+                                           description: Text("Meetings you record appear here, each with its write-up and what was said."))
                 }
             }
             .onBackdrop()
             .navigationTitle("Meetings")
-            .refreshable { await load() }
+            .refreshable { await Task { await load() }.value }
             .task { await load() }
         }
     }
@@ -460,12 +477,14 @@ struct MeetingsView: View {
     }
 
     private func load() async {
+        (problem, loaded) = (nil, false)
         do {
             guard let relay = Relay.current else { throw RelayError.badURL }
             rows = try await relay.meetings()
-            problem = nil
         } catch {
-            problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            // Called off: nothing is known, so nothing is said, "No meetings yet" neither.
+            guard let words = RelayCall.problem(error) else { return }
+            problem = words
         }
         loaded = true
     }
@@ -520,11 +539,12 @@ struct MeetingView: View {
         }
         .task {
             guard loaded == nil else { return }
+            problem = nil
             do {
                 guard let relay = Relay.current else { throw RelayError.badURL }
                 loaded = try await relay.meeting(id)
             } catch {
-                problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+                problem = RelayCall.problem(error)
             }
         }
     }
@@ -604,13 +624,12 @@ struct SummaryText: View {
 struct SettingsView: View {
     @Environment(MeetingRecorder.self) private var recorder
     @Environment(DashboardFeed.self) private var feed
-    @AppStorage(Relay.addressKey) private var address = Relay.defaultAddress
-    @State private var check = ""
-    @State private var checking = false
     @State private var terms = ""
     @State private var termsStatus = ""
     @State private var weatherLegal: URL?
     @State private var ahead = Ahead.shared
+    @AppStorage(BrainMode.key) private var brain = ""
+    private var alone: Bool { brain == BrainMode.phone.rawValue }
     /// Launching with `-openVoices YES` in a debug build opens Voices, for simulator screenshots.
     @State private var showVoices: Bool = {
         #if DEBUG
@@ -635,19 +654,23 @@ struct SettingsView: View {
             NavigationStack {
                 Form {
                     if !open { desktopSection }
-                    meetingsSection
+                    if !alone { meetingsSection }
                     WakePhraseSection()
                     if !open { dashboardSection }
-                    broughtSection
-                    peopleSection
+                    if !alone {
+                        broughtSection
+                        peopleSection
+                    }
                     termsSection
                     shortcutsSection
+                    privacySection
                 }
                 .onBackdrop()
                 .navigationTitle(open ? "Choices" : "Settings")
                 .navigationDestination(isPresented: $showVoices) { VoicesView() }
-                .task {
-                    if let loaded = try? await Relay.current?.vocabulary() { terms = loaded.joined(separator: "\n") }
+                // Again when Lens is set to work with the other: each has its own list.
+                .task(id: alone) {
+                    if let loaded = try? await Brain.current?.vocabulary() { terms = loaded.joined(separator: "\n") }
                     weatherLegal = try? await WeatherService.shared.attribution.legalPageURL
                 }
             }
@@ -657,17 +680,22 @@ struct SettingsView: View {
     @ViewBuilder
     private var desktopSection: some View {
         Section {
-            TextField("Relay address", text: $address)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Check connection") { Task { await test() } }
-                .disabled(checking)
-            if !check.isEmpty { Text(check).font(.callout) }
-        } header: {
-            Text("Desktop")
+            NavigationLink { BrainModeView() } label: { LabeledContent("What thinks for Lens", value: alone ? "This phone" : "My own relay") }
+            if alone { NavigationLink("This phone") { PhoneSetupView() } }
         } footer: {
-            Text("The relay runs on your desktop and is reachable only over Tailscale. Keep Tailscale on.")
+            if alone { Text("Your AI key, languages, cards and what it costs are under This phone.") }
+        }
+        if !alone { relaySection }
+    }
+
+    @ViewBuilder
+    private var relaySection: some View {
+        Section {
+            RelayAddressFields()
+        } header: {
+            Text("Relay")
+        } footer: {
+            Text("The relay is the program on your own computer that Lens talks to. If you reach it over Tailscale, keep Tailscale on.")
         }
     }
 
@@ -699,7 +727,7 @@ struct SettingsView: View {
                 get: { feed.travelEnabled },
                 set: { on in Task { await feed.setTravel(on) } }
             ))
-            Button("Send now") { Task { await feed.send(force: true) } }
+            Button(alone ? "Bring up to date" : "Send now") { Task { await feed.send(force: true) } }
             Text(feed.status).font(.callout)
             if let weatherLegal {
                 Link("Weather data from Apple Weather", destination: weatherLegal)
@@ -708,7 +736,7 @@ struct SettingsView: View {
         } header: {
             Text("Dashboard")
         } footer: {
-            Text("Lens sends your next calendar entries, reminders, the weather and this phone's battery level to your desktop only, so the glasses can show them. Your location goes to Apple Weather and Apple Maps and nowhere else. It updates while Lens is open or recording.")
+            Text(alone ? "Your calendar, your reminders and the weather go from this phone to the glasses. The name of your town and the weather go along with a question to your AI provider, if you set one. Your calendar and your reminders do not. Your location goes to Apple Weather and Apple Maps. It updates while Lens is open or connected to the glasses." : "Lens sends your next calendar entries, reminders, the weather with the name of your town, and this phone's battery level to your relay, so the glasses can show them. Your relay can use them when it asks your AI provider something for you. Your location goes to Apple Weather and Apple Maps, and during a route to your relay for the streets around you. It updates while Lens is open or recording.")
         }
     }
 
@@ -721,7 +749,7 @@ struct SettingsView: View {
         } header: {
             Text("Brought up for you")
         } footer: {
-            Text("The briefing is what is necessary today, shown once when the glasses first connect after 5 in the morning. The nudge is one thing a day you said you would do and have not ticked off. The card comes ten minutes before a calendar entry your desktop has something kept about, and needs the calendar switched on above.")
+            Text("The briefing is what is necessary today, shown once when the glasses first connect after 5 in the morning. The nudge is one thing a day you said you would do and have not ticked off. The card comes ten minutes before a calendar entry your relay has something kept about, and needs the calendar switched on above.")
         }
     }
 
@@ -744,7 +772,7 @@ struct SettingsView: View {
         } header: {
             Text("People")
         } footer: {
-            Text("Teach Lens your voice and name the people it hears, so transcripts say who spoke. Voiceprints stay on your desktop.")
+            Text("Teach Lens your voice and name the people it hears, so transcripts say who spoke. Voiceprints stay on your own computer.")
         }
     }
 
@@ -759,7 +787,7 @@ struct SettingsView: View {
         } header: {
             Text("Names and terms")
         } footer: {
-            Text("One per line: people, products, project names. Speech-to-text and the write-up use this list to spell them correctly.")
+            Text(alone ? "One per line: people, products, project names. Speech-to-text listens for them. They go along when something is translated by your AI provider, or a card is made." : "One per line: people, products, project names. Speech-to-text and the write-up use this list to spell them correctly.")
         }
     }
 
@@ -771,27 +799,23 @@ struct SettingsView: View {
         }
     }
 
-    private func saveTerms() async {
-        let list = terms.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        do {
-            guard let relay = Relay.current else { throw RelayError.badURL }
-            let saved = try await relay.saveVocabulary(list)
-            terms = saved.joined(separator: "\n")
-            termsStatus = "Saved \(saved.count)."
-        } catch {
-            termsStatus = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+    @ViewBuilder
+    private var privacySection: some View {
+        Section("Privacy") {
+            NavigationLink("What listening does") { ListeningReadView() }
+            NavigationLink("Privacy") { PrivacyView() }
         }
     }
 
-    private func test() async {
-        checking = true
-        defer { checking = false }
+    private func saveTerms() async {
+        let list = terms.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         do {
-            guard let relay = Relay(address: address) else { throw RelayError.badURL }
-            let health = try await relay.health()
-            check = health.whisper ? "Connected. Speech-to-text is running." : "Connected, but speech-to-text on the desktop is off."
+            guard let brain = Brain.current else { throw RelayError.badURL }
+            let saved = try await brain.saveVocabulary(list)
+            terms = saved.joined(separator: "\n")
+            termsStatus = "Saved \(saved.count)."
         } catch {
-            check = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            termsStatus = RelayCall.problem(error) ?? ""
         }
     }
 }

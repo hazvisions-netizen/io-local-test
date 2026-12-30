@@ -1,13 +1,21 @@
 import SwiftUI
 
-/// Installs the io-local firmware package from the desktop onto the glasses, from this phone.
+/// The first install: from the relay for people who have one, otherwise with this phone alone.
 struct FirmwareUpdateView: View {
+    var body: some View {
+        if Relay.current == nil { FirstInstallView() } else { DesktopInstallView() }
+    }
+}
+
+/// Installs the io-local firmware package from the desktop onto the glasses, from this phone.
+private struct DesktopInstallView: View {
     @State private var updater = FirmwareUpdater()
     @State private var typed = ""
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Form {
+            InstallWarningSection()
             Section {
                 if let info = updater.info {
                     LabeledContent("Package", value: info.name)
@@ -21,7 +29,7 @@ struct FirmwareUpdateView: View {
                 Button("Download and check") { Task { await updater.check() } }
                     .disabled(updater.busy || updater.phase == .installing)
             } footer: {
-                Text("Fetches the audited package from your desktop over Tailscale, verifies every file, and asks the glasses whether they would take it. Nothing is written.")
+                Text("Fetches the package from your relay, verifies every file, and asks the glasses whether they would take it. Nothing is written.")
             }
 
             Section {
@@ -62,8 +70,14 @@ struct FirmwareUpdateView: View {
                     }
                     .disabled(typed.lowercased() != updater.confirmation)
                 } footer: {
-                    Text("This writes the glasses' firmware. Keep the glasses awake, charging and next to this phone, and keep Lens open on this screen until they restart. It takes a while. io-local then runs once for three minutes and the glasses return to their usual firmware.")
+                    Text("This writes the glasses' firmware. Keep the glasses awake, charging and next to this phone, and keep Lens open on this screen until they restart. It takes a while. They restart into RayNeo's firmware first and then start io-local.")
                 }
+            }
+
+            Section {
+                NavigationLink("Install without the relay") { FirstInstallView() }
+            } footer: {
+                Text("Makes the package on this phone, from the published release and RayNeo's own file.")
             }
         }
         .onBackdrop()

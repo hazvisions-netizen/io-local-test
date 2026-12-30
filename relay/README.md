@@ -1,10 +1,17 @@
 # Glasses relay
 
 Runs on the desktop. The Lens iPhone app and the glasses app call it over Tailscale; it calls the local Whisper
-server (127.0.0.1:8178) for speech-to-text and the Claude API for answers, live notes and meeting write-ups.
+server (127.0.0.1:8178) for speech-to-text and a language model for answers, live notes and meeting write-ups.
+The model is Claude unless you choose another: see [Choosing the AI](#choosing-the-ai).
 
 - `server.mjs`: the whole service. Binds to 127.0.0.1:8460. Only the tailnet node's owner is answered.
-- `package.json`: `npm test` runs the tests. They use a made-up Whisper and a made-up Claude.
+- `llm.mjs`, `llm-config.mjs`, `llm-http.mjs`, `llm-claude.mjs`, `llm-openai.mjs`, `llm-gemini.mjs`: the one way
+  the relay asks a language model anything, and one file for each way of asking.
+- `package.json`: `npm test` runs the tests, after `shared/prompts/check.mjs`. They use a made-up Whisper and made-up models. `npm run check-ai` asks
+  the real one a tiny question, when you run it.
+- `../shared/prompts/`: the prompts and small rules that the relay and Lens without a relay both use. `prompts.json`
+  has the prompts, `rules.mjs` the rules, `vectors.json` what each rule must give. After a change made on purpose, raise the
+  number in `VERSION` and run `node shared/prompts/check.mjs --write`. The relay does not start without this folder.
 - `glasses-relay.service`: the user unit. Copy it to `~/.config/systemd/user/`. It expects this repo in `~/Projects/glasses`; change the path in `ExecStart` if yours is somewhere else.
 - Meetings are stored in `~/.local/share/glasses-relay/meetings/` (one JSON file each). Audio is not kept.
 - Clean-room glasses settings and firmware state are stored in
@@ -17,6 +24,101 @@ Put it on the tailnet once (needs sudo): `sudo tailscale serve --bg --https=8460
 
 Claude credentials: `ant auth login`, or `ANTHROPIC_API_KEY=...` in `~/.config/glasses-relay/env` (mode 600),
 then `systemctl --user restart glasses-relay`. The key is read from the environment only. Do not put it in this tree.
+
+## Choosing the AI
+
+With nothing set, the relay uses Claude. To use OpenAI, Google Gemini, or a model on your own computer:
+
+1. Put the key in `~/.config/glasses-relay/env` (mode 600). Keys are read from the environment only. The relay
+   refuses to use a `local.json` with a key in it.
+
+   | Provider | `provider` | Environment |
+   | --- | --- | --- |
+   | Claude | `anthropic` | `ANTHROPIC_API_KEY`, or `ant auth login` |
+   | OpenAI | `openai` | `OPENAI_API_KEY` |
+   | Google Gemini | `gemini` | `GEMINI_API_KEY` |
+   | Ollama, LM Studio, llama.cpp, or anything else that speaks OpenAI's Chat Completions | `compatible` | `GLASSES_AI_BASE_URL`, unless `baseUrl` is in `local.json`; `GLASSES_AI_API_KEY` if the server wants a key |
+
+2. Make `local.json` beside this file with an `ai` part. `local.example.json` has one example for each. Take only
+   the `ai` part unless you also use the old Bluetooth path.
+
+       { "ai": { "provider": "openai", "models": { "smart": "...", "fast": "..." } } }
+
+   `smart` writes answers, translations and write-ups. `fast` does cards, sorting and web searches, and it has to
+   answer within 8 seconds. `draft` is optional, for Hindi and Marathi while they are being said. Without `fast`,
+   `smart` does everything. The relay has no list of models, because they change. Current names are at
+   [OpenAI](https://developers.openai.com/api/docs/models) and [Google](https://aistudio.google.com/docs/models),
+   and `ollama list` shows your own.
+3. Run `npm run check-ai`. It sends each model one short question with nothing of yours in it, and says what is
+   wrong if it fails. A paid provider charges for it. The relay never runs it by itself.
+4. `systemctl --user restart glasses-relay`.
+
+If a setting is wrong, the relay still runs, but everything that needs the model says what to fix. It does not fall
+back to another provider.
+
+Other settings in `ai`, all optional:
+
+- `use`: another provider or model for one purpose: `cards`, `ask`, `translate`, `notes`, `summaries`, `memory` or
+  `agents`. For example, `"use": { "cards": { "provider": "compatible", "baseUrl": "...", "models": { ... } } }`
+  keeps the cards on your own computer. With the same provider, say only what is different.
+- `assistant`: the name it goes by. It is `Claude` with Claude and `Assistant` otherwise. The wake phrase starts as
+  "Hey" and that name, until Lens sends another. If Lens already has a phrase, change it there.
+- `search`: `true` lets OpenAI or Gemini search the web. It is off at first, because both ask for something the
+  glasses cannot do: OpenAI wants its sources shown as links, and
+  [Google's terms](https://aistudio.google.com/docs/terms) want its search suggestions shown with the answer and the
+  answer left unchanged. The relay shows a short answer alone. Read the terms and decide for yourself.
+- `quickEffort`: how hard to think where speed matters. OpenAI starts at `low` and Gemini at `minimal`. Some models
+  take `none`. A `compatible` server is told nothing unless you set this.
+- `quickSeconds`: how long a card may take: 8, or 20 for `compatible`.
+- `maxOutput`: the most tokens for one answer, thinking included: 32000, or 8192 for `compatible`.
+- `maxInput`: the most characters to send at once. Longer text loses its middle. Set this for a local model. A day's
+  write-up can send several hundred thousand characters, and a server with a small context can drop the start, where
+  the instructions are, without saying so.
+
+### What works with which
+
+Only Claude has been used for real. The other three are tested **only against made-up servers**, written from the
+providers' documentation in December 2026. I had no key to try them with.
+
+| | Claude | OpenAI | Gemini | Compatible |
+| --- | --- | --- | --- | --- |
+| Tried for real | yes | no | no | no |
+| Cards, answers, translation, notes | works | works | works | works; quality is up to the model |
+| Web search | works | works with `"search": true` | works with `"search": true` | not supported |
+| Sorting a question (tools) | works | works | works | works; in words if the model has no tools |
+| Write-ups of days, briefing, nudges (JSON) | works | works | works | works; JSON mode or plain words if there is no schema |
+| Long write-ups (streaming) | works | works | works | works |
+| Rules kept ready between requests (caching) | works | works without the relay's marker; up to OpenAI | works without the relay's marker; up to Google | up to the server |
+| How hard to think | works | works; left out if the model refuses it | works; left out if the model refuses it | only `quickEffort` |
+| Another model when one cannot answer | works | not supported | not supported | not supported |
+
+- Without web search, a question that needs it is answered from what the model knows, and the answer starts with
+  "Not looked up:". A card that needs it is not shown.
+- With every provider but Claude, JSON is checked, and asked for once more if it does not fit.
+- When a model refuses one of these extras, the relay goes on without it and says so once in the log.
+
+### Where your words go
+
+Choosing a provider is choosing who gets the text of what the glasses hear.
+
+- Sound is turned into text on this computer. The recordings and the voiceprints are never sent to a provider.
+- The provider gets text: what was heard, with the names of the people you have named; your questions; lines to
+  translate with the few before them; transcripts for write-ups; earlier write-ups and to-dos when you ask about the
+  past; what a coding agent's terminal shows; your `profile.txt` and vocabulary; and, with a question, the place and
+  weather your phone last reported.
+- Calendar entries are not sent. They are matched on this computer. What is said aloud about a meeting is sent like
+  anything else, and so is the title you give a meeting you record, when you ask about the past.
+- The relay asks OpenAI and Google not to store the requests (`store: false`). They still keep logs for a while to
+  look for abuse: see [OpenAI](https://developers.openai.com/api/docs/guides/your-data) and
+  [Google](https://aistudio.google.com/docs/terms).
+- **With Gemini's free quota, Google uses what you send to improve its products, and people may read it.** That is
+  other people's conversations too. Use a project with billing on.
+- With `compatible` at an address on this computer, nothing leaves it, as long as the server runs the model itself.
+  Ollama can also pass requests to models in its cloud. `use` can still send one purpose elsewhere.
+- Plain `http://` is accepted only for your own machine and network. The key and the text go to the address you set
+  and are not sent on to another if the server redirects.
+
+## Other set-up
 
 The old Bluetooth path from this computer to stock glasses (`rnlink_transport.py`) needs the address of your
 glasses and six bytes that name this computer to them. Copy `local.example.json` to `local.json` and put them
@@ -80,23 +182,23 @@ plain question takes no longer than before:
   30,000 characters in all. What an unnamed voice said in an all-day record is left out once voices are
   named, as it is from the day's write-up. The answer ends with when it was said, `(Tue 2:14 PM)`, and
   `when` is that moment as ISO 8601, or `""`. What is not there is answered `Not in what I heard.`
-- `from: "web"`: needed looking up today.
+- `from: "web"`: needed looking up today. Without web search it is `general`, and starts with "Not looked up:".
 - `from: "capture"`: "note …", "remember to …", "remind me to …", "add … to my list", "to-do …" put a
   to-do on the list the glance screen reads (`from: "said"`) and answer `Added: …`; the reply then also
   carries `captured: { title, due }` (`due` ISO 8601 or `null`). Only those openings do this
-  (`recall.mjs`, `isCapture`): "remember when we …?" is a question. Something already on the list is not
+  (`isCapture` in `shared/prompts/rules.mjs`): "remember when we …?" is a question. Something already on the list is not
   added again and comes back without `captured`.
 - `from: "timer"`: "set a timer for ten minutes", "timer 3 minutes pasta", "cancel the timer". Worked
-  out from the words alone (`timers.mjs`), with no call to Claude: seconds, minutes and hours, in figures
+  out from the words alone (`timerSaid` in `shared/prompts/rules.mjs`), with no call to Claude: seconds, minutes and hours, in figures
   or words, "half an hour", "a minute and a half". The reply carries `timer: { seconds, label, at }` to
   start one (`at` is when it was asked for) or `timer: { cancel: true, label, all }` to stop one; the
   phone runs the timer and tells the glasses. One that cannot be set (no length, a day or more) is
   answered without `timer`. Asked for by "Hey Claude" while listening all day, the timer goes to the phone
   as `timers: [...]` on its next piece of audio or sentence, beside `reminders`.
 
-"Hey Claude" is what wakes it unless another phrase is chosen in Lens: `GET /api/wake-phrase` gives `{ phrase }`,
+"Hey Claude" is what wakes it ("Hey Assistant" with another AI) unless another phrase is chosen in Lens: `GET /api/wake-phrase` gives `{ phrase }`,
 and `PUT` with `{ phrase }` changes it or answers 400 with the reason in `error` and keeps the old one. It is
-kept in `wake-phrase.txt` in the data folder. The rules and the matching are in `wake.mjs`. A phrase has 2 to 4
+kept in `wake-phrase.txt` in the data folder. The rules and the matching are in `shared/prompts/rules.mjs`. A phrase has 2 to 4
 words, letters only, at least 3 syllables and at most 32 characters, and not only everyday words. A phrase of
 your own is matched by its sound as well as its spelling, so a word that Whisper writes wrong can still count.
 "Hey", "hi" and "okay" in front count as the same word. Without one of them in front, the same words in ordinary
@@ -130,8 +232,8 @@ relay find out. `?partial=1` is the sentence so far, sent while the person is st
 - Who spoke is worked out from how loud the speech was at the glasses (`own.mjs`). It is a guess. A sentence that
   is not clear counts as the wearer's.
 
-Whisper hears the words, and Claude does the finished sentence. For a sentence so far, the relay uses Whisper's
-own English or a quicker Claude model. The relay does not keep the audio. The log has language codes, sizes and
+Whisper hears the words, and the model does the finished sentence. For a sentence so far, the relay uses Whisper's
+own English or a quicker model. The relay does not keep the audio. The log has language codes, sizes and
 timings, never the words. I have not measured how good the say-it lines are in each language.
 
 ## Firmware for the glasses
@@ -157,12 +259,28 @@ relay/tools/verify-backup.mjs` checks it. The comparison with stock's files need
 `GET /api/hosted-apps` lists the `.rpk` files in `build/hosted/`, and `GET /api/hosted-apps/<name>.rpk` gives
 one. `GLASSES_HOSTED_APPS` names another folder. The relay does not run them. See `examples/hosted/README.md`.
 
+## Mirror
+
+`/mirror` on the relay is a page that shows what the glasses show, live. Open it on your computer. Then
+switch the mirror on in Lens: Glasses, Mirror. "Record" makes a video and "Save PNG" a picture. Your
+browser makes both and saves them on that computer. You can choose the size (1x, 2x, 3x) and green or grey.
+
+The page follows the same rule as the rest of the relay: only the owner gets it. The relay passes the
+pictures on and keeps none. It writes nothing of them to disk and has no line for them in the journal. Lens
+sends pictures only while a page is open. A page that cannot keep up misses some, and then gets a whole
+picture again.
+
+Lens posts to `POST /api/mirror`. The answer says how many pages watch and if one needs a whole picture. The
+page listens at `GET /api/mirror/watch` (server-sent events). The code is in `mirror.mjs` and `mirror/`. To
+write the test's pictures again after a change of the format, run the firmware test `mirror` with
+`IO_LOCAL_MIRROR_OUT=<path>/relay/test/fixtures/mirror.json`.
+
 ## Brought up before it is asked for
 
 Three things Lens asks for by itself and puts on the glasses' Live page. Each is written from the days
 already written up and the to-do list; what to look at is worked out in `ahead.mjs` and Claude only words
 it. Every line is at most 120 bytes. A calendar entry is matched against what was kept on this machine and
-is never sent to Claude. The journal has counts and timings, never the lines.
+is never sent to Claude or any other model. The journal has counts and timings, never the lines.
 
 - `GET /api/briefing/<YYYY-MM-DD>` gives `{ lines, written }`: at most five lines for the morning of that
   day. Up to three say what is necessary, from the day before's write-up (`necessary`, `mine`) and the open

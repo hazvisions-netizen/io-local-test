@@ -7,6 +7,8 @@
 pub mod canvas;
 pub mod depth;
 pub mod driver;
+pub mod start;
+pub mod supplies;
 
 pub use canvas::{
     CANVAS_BUFFER_BYTES, Gray4Canvas, MAX_HW_SHIFT_BYTES, StereoCanvas, StereoFramebuffer,

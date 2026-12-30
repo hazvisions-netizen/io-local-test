@@ -1187,6 +1187,10 @@ impl RenderBackend for SoftBackend {
         }
     }
 
+    fn baseline_below_middle(&self, size_px: u8) -> f32 {
+        self.baseline_y_scaled(0.0, size_px, 1.0)
+    }
+
     fn measure_text(&self, text: &str, size_px: u8) -> (f32, f32) {
         if size_px == 0 {
             return (0.0, 0.0);

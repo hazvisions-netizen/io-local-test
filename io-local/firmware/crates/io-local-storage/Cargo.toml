@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 io-local-pac.workspace = true
+io-local-layout.workspace = true
 critical-section.workspace = true
 heapless.workspace = true
 

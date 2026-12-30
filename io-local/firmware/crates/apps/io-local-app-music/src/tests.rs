@@ -2667,3 +2667,105 @@ fn minimal_single_line_renders_only_active_lyric_in_lower_third_with_smooth_tran
             if text == "Waiting for phone music" && approx(*y, MINIMAL_LYRIC_Y, 0.1)
     )));
 }
+
+/// What a phone reports: a song of 215 s at 12.5 s, and the commands its player knows.
+fn song(state: &str, commands: &[u8], now_ms: u32) -> io_local_bt::ams::NowPlaying {
+    io_local_bt::ams::NowPlaying::from_reports(&[(0, 0, "Tunes"), (0, 1, state), (2, 0, "Juno Marsh"), (2, 2, "Slow Tide"), (2, 3, "215.4")], commands, now_ms)
+}
+
+const ALL: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
+
+fn words(frame: &MockBackend) -> std::vec::Vec<std::string::String> {
+    frame.cmds.iter().filter_map(|cmd| match cmd {
+        MockCmd::DrawText { text, .. } => Some(text.as_str().into()),
+        _ => None,
+    }).collect()
+}
+
+fn controls(cmds: &mut ShellCmdQueue) -> std::vec::Vec<MusicControl> {
+    let out = cmds.iter().map(|cmd| match cmd {
+        ShellCmd::SendMusicControl(control) => *control,
+        other => panic!("{other:?}"),
+    }).collect();
+    cmds.clear();
+    out
+}
+
+#[test]
+fn told_by_the_phone_itself_the_page_is_drawn_once_a_second_and_never_while_paused() {
+    let (mut app, mut anim, mut cmds) = (MusicApp::new_standby(), DefaultAnimBank::new(), ShellCmdQueue::new());
+    let mut sys = SystemSnapshot { now_ms: 5_000, ..Default::default() };
+    app.now_playing(&song("1,1.0,12.5", ALL, 5_000), 5_000);
+    app.on_enter(&sys);
+    assert_eq!((app.title(), app.artist(), app.position_ms(), app.duration_ms()), ("Slow Tide", "Juno Marsh", 12_500, 215_400));
+    assert!(app.playing() && !app.capabilities().continuous_render);
+    let mut seen = std::vec::Vec::new();
+    for ms in (5_000..8_000).step_by(20) {
+        sys.now_ms = ms;
+        app.tick(0.02, &sys, &mut anim, &mut cmds);
+        seen.push(current_state_hash(&app));
+    }
+    seen.dedup();
+    assert_eq!(seen.len(), 4, "12, 13, 14 and 15 seconds");
+    assert!(app.look_in_ms().unwrap() <= 1_000);
+    assert!(cmds.is_empty(), "nothing is put on other pages");
+    // Asleep for a minute, it is at the right place at once.
+    sys.now_ms = 65_000;
+    app.on_enter(&sys);
+    assert_eq!(app.position_ms(), 72_500);
+    let (frame, _) = render_once(&mut app, &sys, &mut anim, 0.02);
+    let shown = words(&frame);
+    for want in ["Slow Tide", "Juno Marsh", "1:12", "3:35"] {
+        assert!(shown.iter().any(|one| one.trim_start_matches('0') == want), "{want} in {shown:?}");
+    }
+    assert!(!shown.iter().any(|one| one.contains("yrics")));
+    // The end of the track, and a pause.
+    sys.now_ms = 900_000;
+    app.tick(0.02, &sys, &mut anim, &mut cmds);
+    assert_eq!((app.position_ms(), app.look_in_ms()), (215_400, None));
+    app.now_playing(&song("0,0,30", ALL, 900_000), 900_000);
+    let before = current_state_hash(&app);
+    sys.now_ms = 990_000;
+    app.tick(0.02, &sys, &mut anim, &mut cmds);
+    assert_eq!((app.position_ms(), app.look_in_ms(), current_state_hash(&app)), (30_000, None, before));
+    // Nothing plays any more.
+    app.now_playing(&io_local_bt::ams::NowPlaying::new(), 990_000);
+    assert!(words(&render_once(&mut app, &sys, &mut anim, 0.02).0).iter().any(|one| one == "Nothing playing"));
+}
+
+#[test]
+fn a_press_pauses_a_turn_is_one_track_and_a_tap_makes_it_the_volume() {
+    let (mut app, mut anim, mut cmds) = (MusicApp::new_standby(), DefaultAnimBank::new(), ShellCmdQueue::new());
+    let mut sys = SystemSnapshot { now_ms: 5_000, ..Default::default() };
+    app.now_playing(&song("1,1.0,12.5", ALL, 5_000), 5_000);
+    let mut act = |app: &mut MusicApp, input, now_ms| {
+        sys.now_ms = now_ms;
+        app.tick(0.02, &sys, &mut anim, &mut cmds);
+        app.on_input(input, &sys, &mut anim, &mut cmds);
+        controls(&mut cmds)
+    };
+    // It shows the pause at once, at its place, and goes on from there.
+    assert_eq!(act(&mut app, AppInput::CrownPress, 7_000), [MusicControl::TogglePlay]);
+    assert_eq!((app.playing(), app.position_ms()), (false, 14_500));
+    assert_eq!(act(&mut app, AppInput::CrownPress, 9_000), [MusicControl::TogglePlay]);
+    act(&mut app, AppInput::CrownRotate(0), 10_000);
+    assert_eq!((app.playing(), app.position_ms()), (true, 15_500));
+    // One turn of several steps is one track.
+    assert_eq!(act(&mut app, AppInput::CrownRotate(3), 20_000), [MusicControl::Next]);
+    assert_eq!(act(&mut app, AppInput::CrownRotate(2), 20_200), []);
+    assert_eq!(act(&mut app, AppInput::CrownRotate(-1), 21_000), [MusicControl::Prev]);
+    // A tap: the volume, each step, until another tap or the page is opened again.
+    assert_eq!(act(&mut app, AppInput::TempleTap, 22_000), []);
+    assert_eq!(act(&mut app, AppInput::CrownRotate(2), 22_100), [MusicControl::VolumeDelta(2)]);
+    assert_eq!(act(&mut app, AppInput::CrownRotate(-300), 22_200), [MusicControl::VolumeDelta(-4)]);
+    app.now_playing(&song("1,1.0,20", ALL, 22_300), 22_300);
+    assert_eq!(act(&mut app, AppInput::CrownRotate(1), 22_400), [MusicControl::VolumeDelta(1)], "another report does not change it");
+    act(&mut app, AppInput::TempleTap, 23_000);
+    assert_eq!(act(&mut app, AppInput::CrownRotate(1), 24_000), [MusicControl::Next]);
+    // What the player does not know is not sent, and nothing is shown as if it were.
+    app.now_playing(&song("1,1.0,12.5", &[], 30_000), 30_000);
+    for input in [AppInput::CrownPress, AppInput::TempleTap, AppInput::CrownRotate(1), AppInput::CrownRotate(-1)] {
+        assert_eq!(act(&mut app, input, 40_000), []);
+    }
+    assert!(app.playing());
+}

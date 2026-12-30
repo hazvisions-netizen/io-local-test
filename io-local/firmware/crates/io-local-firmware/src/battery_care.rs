@@ -5,6 +5,9 @@
 //! - At start each MAX17335 is read and what it holds is logged (`[CHG] L found ...`): its
 //!   charge voltage and current, its Config, and its stored protection settings. That is what
 //!   the chip enforces by itself, and charging is never made stronger than it.
+//! - In the ordinary range nothing is written: a battery is charged as its chip was found set.
+//!   (72 mA to 4530 mV, seen until the ship mode test of 2026-12-29, was stock's setting still in
+//!   the chips, not one of io-local's: once the batteries have been cut off it does not come back.)
 //! - Hot (45 to 60 degrees, on a charger): stock's gentler voltage and current. Hotter than
 //!   that, or under freezing: charging is switched off where the chip allows it, and the battery
 //!   is no longer fed (`charge_feed`), after which its chip stops by itself. Back in the
@@ -231,6 +234,11 @@ impl Care {
     /// look should not wait its usual time.
     pub fn in_doubt(&self) -> bool {
         self.climate.in_doubt() || self.feed.iter().any(FeedWatch::in_doubt)
+    }
+
+    /// Whether charging is as it was found, so that what the chips hold is their usual settings.
+    pub fn as_found(&self) -> bool {
+        self.heat == [Heat::Normal; 2] && self.gentle == [false; 2] && self.off == [false; 2] && self.ship_test_ms.is_none()
     }
 
     /// One look at the batteries, with `power` saying whether a charger is connected.

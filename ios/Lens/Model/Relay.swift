@@ -66,12 +66,6 @@ struct MeetingRow: Codable, Sendable, Identifiable, Hashable {
     var startedDate: Date? { ISO8601DateFormatter.relay.date(from: started) }
 }
 
-struct Health: Codable, Sendable {
-    let ok: Bool
-    let whisper: Bool
-    let model: String
-}
-
 struct GlassesSettings: Codable, Sendable, Hashable {
     var captionsEnabled: Bool
     var translationEnabled: Bool
@@ -99,42 +93,6 @@ struct GlassesSettingsUpdate: Encodable, Sendable {
     let settings: GlassesSettings
 }
 
-struct FirmwareStatus: Codable, Sendable {
-    let connected: Bool
-    let currentVersion: String?
-    let batteryLevel: Int?
-    let idle: Bool
-    let validationConfirmed: Bool
-    let spaceAvailable: Bool
-    let checkedAt: UInt64?
-    let installState: String
-    let updateAvailable: Bool
-    let targetVersion: String?
-    let canInstall: Bool
-    let detail: String
-}
-
-struct AppUpdateInfo: Codable, Sendable {
-    let package: String
-    let protocolVersion: Int
-    let runtimeSupported: Bool
-    let connected: Bool
-    let currentVersion: String?
-    let currentSha256: String?
-    let candidateVersion: String?
-    let candidateSha256: String?
-    let updateAvailable: Bool
-    let canInstall: Bool
-    let installState: String
-    let detail: String
-}
-
-struct AppsResponse: Codable, Sendable { let apps: [AppUpdateInfo] }
-struct AppPackageRequest: Codable, Sendable {
-    let package: String
-    let confirm: Bool?
-}
-
 struct ChunkResult: Codable, Sendable {
     let text: String
     let segments: Int
@@ -155,56 +113,13 @@ extension ISO8601DateFormatter {
     }()
 }
 
-enum RelayError: LocalizedError, Sendable {
-    case badURL
-    case unreachable
-    case server(Int, String)
-    case decoding
-
-    var errorDescription: String? {
-        switch self {
-        case .badURL: "The relay address in Settings is not valid."
-        case .unreachable: "Can't reach the desktop. Turn on Tailscale on this phone and check the desktop is awake."
-        case .server(403, _): "The relay refused this phone. It only answers the Tailscale account that owns the desktop."
-        case .server(502, let message), .server(503, let message), .server(504, let message):
-            message.isEmpty ? "Tailscale is up, but the relay on the desktop is not answering." : message
-        case .server(_, let message): message.isEmpty ? "The relay returned an error." : message
-        case .decoding: "The relay sent a reply this app does not understand."
-        }
-    }
-
-    /// Worth trying the same upload again later.
-    var isTemporary: Bool {
-        switch self {
-        case .unreachable, .server(502, _), .server(503, _), .server(504, _), .server(429, _): true
-        default: false
-        }
-    }
-}
-
 /// Client for the relay on the desktop. There is no key: `tailscale serve` tells the relay which Tailscale
 /// account is calling, and the relay only answers its owner.
 struct Relay: Sendable {
-    /// The address used until one is typed in Settings. The build takes it from `RELAY_HOST` in
-    /// Local.xcconfig. It is empty when that is not set, and Settings then asks for an address.
-    static let defaultAddress: String = {
-        let host = (Bundle.main.object(forInfoDictionaryKey: "RelayHost") as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return host.isEmpty ? "" : "https://" + host
-    }()
-    static let addressKey = "relayAddress"
-
     let base: URL
 
-    init?(address: String) {
-        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), url.scheme?.lowercased() == "https", url.host != nil else { return nil }
-        base = url
-    }
-
-    static var current: Relay? {
-        Relay(address: UserDefaults.standard.string(forKey: addressKey) ?? defaultAddress)
-    }
+    /// The relay at the address typed on this phone, or nil while there is none, or Lens is set to work without it.
+    static var current: Relay? { BrainMode.isPhone ? nil : RelayAddress.saved().map(Relay.init(base:)) }
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -230,17 +145,7 @@ struct Relay: Sendable {
     func send<T: Decodable & Sendable>(_ request: URLRequest, body: Data? = nil, timeout: TimeInterval = 60) async throws -> T {
         var request = request
         request.timeoutInterval = timeout
-        let data: Data
-        let response: URLResponse
-        do {
-            if let body {
-                (data, response) = try await Self.session.upload(for: request, from: body)
-            } else {
-                (data, response) = try await Self.session.data(for: request)
-            }
-        } catch {
-            throw RelayError.unreachable
-        }
+        let (data, response) = try await RelayCall.data(for: request, body: body, in: Self.session)
         guard let http = response as? HTTPURLResponse else { throw RelayError.unreachable }
         guard (200..<300).contains(http.statusCode) else {
             let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? ""
@@ -259,10 +164,6 @@ struct Relay: Sendable {
         return (request, try JSONEncoder().encode(payload))
     }
 
-    func health() async throws -> Health {
-        try await send(request("/api/health"), timeout: 10)
-    }
-
     func glassesSettings() async throws -> GlassesSettingsState {
         try await send(request("/api/glasses/settings"), timeout: 20)
     }
@@ -272,40 +173,6 @@ struct Relay: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body = try JSONEncoder().encode(GlassesSettingsUpdate(settings: settings))
         return try await send(request, body: body, timeout: 20)
-    }
-
-    func firmwareStatus() async throws -> FirmwareStatus {
-        try await send(request("/api/glasses/firmware"), timeout: 20)
-    }
-
-    func checkFirmware() async throws -> FirmwareStatus {
-        try await send(request("/api/glasses/firmware/check", method: "POST"), body: Data(), timeout: 120)
-    }
-
-    func installFirmware() async throws -> FirmwareStatus {
-        var request = try request("/api/glasses/firmware/install", method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body = try JSONEncoder().encode(["confirm": true])
-        return try await send(request, body: body, timeout: 600)
-    }
-
-    func dashboardStatus() async throws -> AppUpdateInfo? {
-        let response: AppsResponse = try await send(request("/api/glasses/apps"), timeout: 20)
-        return response.apps.first { $0.package == "com.nelssec.rayneo_dashboard" }
-    }
-
-    func checkDashboard() async throws -> AppUpdateInfo {
-        var request = try request("/api/glasses/apps/check", method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body = try JSONEncoder().encode(AppPackageRequest(package: "com.nelssec.rayneo_dashboard", confirm: nil))
-        return try await send(request, body: body, timeout: 120)
-    }
-
-    func installDashboard() async throws -> AppUpdateInfo {
-        var request = try request("/api/glasses/apps/install", method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body = try JSONEncoder().encode(AppPackageRequest(package: "com.nelssec.rayneo_dashboard", confirm: true))
-        return try await send(request, body: body, timeout: 600)
     }
 
     func ask(_ question: String) async throws -> String {
@@ -729,9 +596,9 @@ struct Relay: Sendable {
     func ioLocalPayload() async throws -> Data {
         var request = try request("/api/glasses/firmware/update/payload")
         request.timeoutInterval = 120
-        guard let (data, response) = try? await Self.session.data(for: request) else { throw RelayError.unreachable }
+        let (data, response) = try await RelayCall.data(for: request, in: Self.session)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "The desktop did not hand over the update.")
+            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "Your relay did not hand over the update.")
         }
         return data
     }
@@ -743,9 +610,9 @@ struct Relay: Sendable {
     }
 
     func hostedApp(_ name: String) async throws -> Data {
-        guard let (data, response) = try? await Self.session.data(for: try request("/api/hosted-apps/\(name)")) else { throw RelayError.unreachable }
+        let (data, response) = try await RelayCall.data(for: try request("/api/hosted-apps/\(name)"), in: Self.session)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "The desktop did not hand over \(name).")
+            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "Your relay did not hand over \(name).")
         }
         return data
     }
@@ -753,9 +620,9 @@ struct Relay: Sendable {
     func firmwareMember(_ name: String) async throws -> Data {
         var request = try request("/api/glasses/firmware/package/\(name)")
         request.timeoutInterval = 300
-        guard let (data, response) = try? await Self.session.data(for: request) else { throw RelayError.unreachable }
+        let (data, response) = try await RelayCall.data(for: request, in: Self.session)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "The desktop did not hand over \(name).")
+            throw RelayError.server((response as? HTTPURLResponse)?.statusCode ?? 0, "Your relay did not hand over \(name).")
         }
         return data
     }

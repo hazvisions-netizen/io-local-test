@@ -51,6 +51,8 @@ pub enum OsEvent {
     SystemMsg(SystemMessage),
     NotifyMsg(NotifyMessage),
     AppMsg(AppPayload),
+    /// What the phone plays is another (`io_local_app_dashboard::playing`).
+    NowPlaying,
 
     // --- Periodic sensor & PMU RTC telemetry ---
     TelemetryUpdate {
@@ -66,6 +68,9 @@ pub enum OsEvent {
     AmbientBrightness(u8),
     /// A timer on the dashboard has a new second to show.
     TimerTick,
+    /// A dashboard is being made in Lens and is to be seen: it comes to the front, with the display
+    /// on, when that begins, and the display stays on while it is being changed.
+    ShowHome { begins: bool },
 }
 
 /// Glasses -> Phone outbound push messages transmitted cancel-safely by `bluetooth_task`.
@@ -81,6 +86,10 @@ pub enum BleOutbound {
     GlassesStatus(GlassesStatus),
     SettingsSync(SettingsSync),
     OwnSettings(OwnSettings),
+    /// About dashboards made in Lens (`0xF1`, app tag `0x05`): how things stand, half of the
+    /// slots; and what became of a message.
+    Dashboards { part: u8 },
+    DashboardAnswer(io_local_layout::link::Answer),
     /// The microphone stream has blocks the phone has not read (`0xF3`, kind 34); `head` is
     /// the number of the next block to be finished.
     AudioReady { head: u32 },

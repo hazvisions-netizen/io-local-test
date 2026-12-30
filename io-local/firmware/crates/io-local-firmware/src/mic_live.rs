@@ -146,6 +146,11 @@ fn push_caught_up() -> bool {
     pushing() && with_ring(|ring| pusher.caught_up(ring)).unwrap_or(false)
 }
 
+/// Whether finished blocks are waiting to be sent to a phone: anything less pressing waits then.
+pub fn owes() -> bool {
+    pushing() && !push_caught_up()
+}
+
 unsafe extern "C" {
     static _stack_limit: u8;
     static _stack_top: u8;

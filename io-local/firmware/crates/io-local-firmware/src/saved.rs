@@ -30,6 +30,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use io_local_app_sdk::SystemSnapshot;
 use io_local_hal::log_println;
+use io_local_sensors::held;
 use io_local_storage::saved_log::{MAX_VALUE, Put, SaveError, SavedLog, Status, Why, key};
 
 /// How long after the last change before it is written: a switch flicked back and forth, or a
@@ -41,8 +42,8 @@ const AGAIN_SOON_MS: u64 = 5_000;
 const AGAIN_LATER_MS: u64 = 600_000;
 
 /// Values waiting to be written. More than this many different keys at once are not expected
-/// (there are ten keys); one more would be refused and said.
-const WAITING: usize = 10;
+/// (there are fourteen keys); one more would be refused and said.
+const WAITING: usize = 14;
 
 #[derive(Clone, Copy)]
 struct Waiting {
@@ -353,6 +354,20 @@ pub fn watch(sys: &SystemSnapshot) {
 /// something else or has not answered yet: "nothing is saved" is only true once this is.
 pub fn readable() -> bool {
     with_store(false, |_, _, _, _| ()).is_ok()
+}
+
+/// What the battery-powered chips held at a good moment, for `held.rs`. `None`: the store cannot
+/// be read now.
+pub fn held_load() -> Option<Result<held::Record, held::Unusable>> {
+    readable().then(|| held::Record::from_parts(|n, part| get_bytes(key::HELD + n as u16, part)))
+}
+
+/// Notes it to be saved. If the power goes between its parts they do not check together, and
+/// another is taken at the next start.
+pub fn held_save(record: &mut held::Record) {
+    for (n, part) in record.sealed().chunks_exact(held::PART).enumerate() {
+        set_bytes(key::HELD + n as u16, part);
+    }
 }
 
 /// What the compass has learnt and is worth keeping.

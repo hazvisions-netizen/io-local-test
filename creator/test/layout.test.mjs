@@ -8,6 +8,14 @@ import { build, RESULTS } from "../build.mjs";
 
 const dir = new URL("../templates/", import.meta.url), golden = new URL("golden.json", import.meta.url);
 const templates = Object.fromEntries(readdirSync(dir).sort().map((f) => [f.slice(0, -5), readFileSync(new URL(f, dir), "utf8")]));
+/// Every way music is shown, at once. Not a template: the golden bytes have it for the glasses' tests.
+const MUSIC = { format: 2, name: "Music parts", pages: { home: [
+  { kind: "clock", box: [56, 12, 120, 40] },
+  { kind: "music", box: [56, 64, 428, 48], player: true, press: "item" },
+  { kind: "music", box: [56, 120, 300, 28], size: 22, lines: 1, when: "track" },
+  { kind: "text", box: [56, 152, 200, 20], text: "Quiet", size: 16, when: "nomusic" },
+  { kind: "text", box: [56, 184, 428, 24], text: "{music.state}: {music.title}, {music.artist}, {music.album}, {music.app}", when: "music" }] },
+  when: { track: "music.title present", nomusic: "music.title missing", music: "music.playing == 1" } };
 const hex = (b) => Buffer.from(b).toString("hex"), copy = (o) => structuredClone(o);
 const base = () => ({ format: 1, name: "Test", pages: { home: [{ kind: "clock", box: [56, 12, 120, 40] }] }, when: {} });
 const one = (w) => ({ ...base(), pages: { home: [w] } }), codes = (d) => L.validate(d).map((e) => e.code);
@@ -25,7 +33,7 @@ test("the nine templates: no errors, one way of writing, bytes and back", () => 
   }
 });
 test("golden bytes: the firmware's reader is tested against the same ones", () => {
-  const now = Object.fromEntries(Object.entries(templates).map(([n, t]) => { const b = L.pack(JSON.parse(t)); return [n, { bytes: b.length, crc32: L.crc32(b).toString(16).padStart(8, "0"), hex: hex(b) }]; }));
+  const now = Object.fromEntries([...Object.entries(templates), ["music-parts", JSON.stringify(MUSIC)]].map(([n, t]) => { const b = L.pack(JSON.parse(t)); return [n, { bytes: b.length, crc32: L.crc32(b).toString(16).padStart(8, "0"), hex: hex(b) }]; }));
   if (process.env.UPDATE || !existsSync(golden)) writeFileSync(golden, JSON.stringify(now, null, 1) + "\n");
   assert.deepEqual(now, JSON.parse(readFileSync(golden, "utf8")));
   assert.equal(L.crc32(Buffer.from("123456789")), 0xcbf43926);
@@ -48,7 +56,7 @@ test("every preset condition is one, and one that names nothing known does not h
 test("hostile layouts are refused, each with its reason", () => {
   const clock = (box) => one({ kind: "clock", box }), text = (o) => one({ kind: "text", box: [56, 60, 100, 24], text: "x", ...o });
   for (const [want, d] of [
-    ["not-a-layout", null], ["not-a-layout", []], ["version", { ...base(), format: 2 }], ["version", { ...base(), format: "1" }], ["unknown-key", { ...base(), run: 1 }], ["name", { ...base(), name: "x".repeat(21) }], ["name", { ...base(), name: "caf\u00e9" }], ["name", { ...base(), name: " " }],
+    ["not-a-layout", null], ["not-a-layout", []], ["version", { ...base(), format: 3 }], ["version", { ...base(), format: 0 }], ["version", { ...base(), format: "1" }], ["unknown-key", { ...base(), run: 1 }], ["name", { ...base(), name: "x".repeat(21) }], ["name", { ...base(), name: "caf\u00e9" }], ["name", { ...base(), name: " " }],
     ["pages", { ...base(), pages: 3 }], ["pages", { ...base(), pages: { ...base().pages, back: [] } }], ["empty", { ...base(), pages: { home: [] } }], ["kind", one({ kind: "constructor", box: [56, 60, 40, 40] })], ["kind", one(null)], ["unknown-key", text({ url: "x" })], ["missing", one({ kind: "list", box: [56, 60, 200, 72] })],
     ["text", text({ text: "{nope}" })], ["text", text({ text: "{toString}" })], ["text", text({ text: "a{b" })], ["text", text({ text: "x".repeat(65) })], ["text", text({ text: "" })], ["text", text({ text: "\u0001" })], ["field", one({ kind: "ring", box: [56, 60, 40, 40], field: "next.title" })], ["value", text({ size: 18 })], ["value", text({ lines: 1.5 })],
     ["press", one({ kind: "list", box: [56, 60, 200, 72], from: "agenda", press: "tick" })], ["quiet", text({ size: 16, tier: "quiet", box: [56, 60, 100, 20] })], ["box", clock([56.5, 60, 100, 40])], ["box", clock([56, 60, 100])], ["box", clock(["56", 60, 100, 40])], ["box", clock([NaN, 60, 100, 40])], ["small", clock([56, 60, 39, 40])], ["height", clock([56, 60, 100, 19])], ["height", text({ box: [56, 60, 100, 25] })],
@@ -63,7 +71,7 @@ test("hostile layouts are refused, each with its reason", () => {
 test("hostile files: known parts taken and held to the limits, the rest left out", () => {
   const { doc, lost } = L.openFile(JSON.stringify({ format: 1, name: "<img src=x>", pages: { home: [{ kind: "constructor", box: [0, 0, 1, 1] }, { kind: "list", box: [-5, 9999, 1e9, 1], size: 7, rows: 99, from: "today", press: "toString" }, { kind: "text", box: [0, 0, 9, 9], text: "{nope}" }, { kind: "text", box: [0, 0, 9, 9], text: "x", when: "toString" }, { kind: "text", box: [1e99, "a", null, 9], text: "caf\u00e9" }] } }));
   assert.equal(lost, 3); assert.deepEqual(L.validate(doc), []); assert.equal(doc.pages.home[1].text, "cafe"); assert.deepEqual(doc.pages.home[0], { kind: "list", box: [56, 20, 350, 192], from: "today", rows: 8 });
-  for (const t of ["", "{", "[]", "null", "3", '{"format":1}', '{"format":0,"pages":{}}', '{"format":2,"pages":{}}', '{"format":"1","pages":{}}', " ".repeat(32769)]) assert.throws(() => L.openFile(t), /file/i, t.slice(0, 40));
+  for (const t of ["", "{", "[]", "null", "3", '{"format":1}', '{"format":0,"pages":{}}', '{"format":3,"pages":{}}', '{"format":"1","pages":{}}', " ".repeat(32769)]) assert.throws(() => L.openFile(t), /file/i, t.slice(0, 40));
   const many = L.openFile(JSON.stringify({ format: 1, pages: { home: Array.from({ length: 200 }, (_, i) => ({ kind: "text", box: [56, 60, 100, 24], text: `${i} `.padEnd(64, "x") })) } })); assert.deepEqual(L.validate(many.doc), []); assert.ok(many.lost > 168);
   assert.equal({}.polluted, undefined); L.openFile('{"format":1,"pages":{"home":[]},"when":{"__proto__":{"polluted":1}}}'); assert.equal({}.polluted, undefined);
 });
@@ -83,6 +91,15 @@ test("notifications: the text is hidden unless asked for, and no other widget ca
   assert.equal(L.filled({ kind: "note", box: [] }).show_text, false); assert.equal(L.openFile(JSON.stringify(one({ kind: "note", box: [56, 60, 300, 52], show_text: "yes" }))).doc.pages.home[0].show_text, undefined);
   for (const text of ["{notification.body}", "{notification.text}"]) assert.ok(codes(one({ kind: "text", box: [56, 60, 100, 24], text })).includes("text"));
   assert.ok(codes(one({ kind: "notes", box: [56, 60, 300, 144], rows: 6 })).includes("value"));
+});
+test("music: version 2 only where it is used, and its height is that of its lines", () => {
+  assert.deepEqual(L.validate(MUSIC), []); const bytes = L.pack(MUSIC); assert.equal(bytes[2], 2); assert.deepEqual(L.unpack(bytes), L.normalize(MUSIC));
+  for (const text of Object.values(templates)) assert.equal(L.pack(JSON.parse(text))[2], 1);
+  // Known by what is in it, whatever the file says: the page adds a widget to an older file.
+  const w = { kind: "music", box: [56, 60, 300, 48] }; assert.equal(L.pack(one(w))[2], 2); assert.equal(L.pack({ ...base(), format: 2 })[2], 1); assert.equal(L.openFile(JSON.stringify(one(w))).doc.format, 2);
+  assert.equal(L.pack(one({ kind: "text", box: [56, 60, 100, 24], text: "{music.title}" }))[2], 2); assert.equal(L.pack({ ...one({ ...base().pages.home[0], when: "a" }), when: { a: "music.playing == 1" } })[2], 2);
+  const old = bytes.slice(); old[2] = 1; assert.throws(() => L.unpack(old), /later version/);
+  assert.ok(codes(one({ ...w, box: [56, 60, 300, 24] })).includes("height")); assert.ok(codes(one({ ...w, lines: 3 })).includes("value")); assert.ok(codes(one({ ...w, press: "tick" })).includes("value"));
 });
 test("fit: any place, any size, ends on whole pixels, inside, off the signs", () => {
   const roll = dice(3), kinds = Object.keys(L.KINDS), S = L.SAFE;

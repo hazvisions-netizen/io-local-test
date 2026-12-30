@@ -9,13 +9,16 @@ mod compass;
 mod deep;
 mod display_care;
 mod events;
+mod dash;
 mod extra_memory;
 mod font_loader;
 mod heard;
+mod held;
 mod kept;
 mod mic_capture;
 mod mic_clip;
 mod mic_live;
+mod mirror;
 mod pace;
 mod power_log;
 mod radio_care;
@@ -42,6 +45,7 @@ use io_local_app_sdk::{AppId, AppRegistry};
 use io_local_boot as _; // Links BES v5 header, vector table, SP805 watchdog, MPU, ITCM analog_boot, panic handler
 use io_local_bt::app_store::{DashboardApp, DashboardAppRuntime, NorPackageFlash};
 use io_local_bt::{BleAppEvent, BtController, BtState, DiagProvider, rnlink};
+use io_local_display::start::{After, PanelStart};
 use io_local_display::{
     DisplayController, Eye, MARGIN_LEFT_BYTES, STRIDE, VIEWPORT_HEIGHT, take_stereo_buffers,
 };
@@ -462,6 +466,10 @@ impl DiagProvider for IoLocalDiagProvider {
         true
     }
 
+    fn held(&mut self, keep: bool, json: &mut heapless::String<192>, data: &mut [u8; io_local_bt::link_service::MIC_CLIP_CHUNK]) -> Option<usize> {
+        Some(held::answer(keep, json, data))
+    }
+
     fn memory(&mut self, step: Option<u32>, release: bool, json: &mut heapless::String<192>) -> bool {
         extra_memory::answer(step, release, json);
         true
@@ -692,6 +700,7 @@ async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut IoLocalDiagProvider) {
                 handle,
                 reason
             );
+            dash::link_lost();
             post_os_event(OsEvent::BleConnected(false));
         }
         BleAppEvent::Registered { phone_id } => {
@@ -783,7 +792,9 @@ async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut IoLocalDiagProvider) {
                 _ if seen.category == io_local_bt::ancs::CATEGORY_INCOMING_CALL => NotifyAppKind::PhoneCall,
                 _ => NotifyAppKind::Generic,
             };
-            // Kept as well as shown, so one that was missed can be read later.
+            // Kept as well as shown, so one that was missed can be read later. How old it is by
+            // then is counted from now.
+            io_local_app_dashboard::uptime(io_local_hal::time::now_ms() as u32);
             io_local_app_dashboard::notified_now(name, seen.title.as_str(), seen.message.as_str());
             post_os_event(OsEvent::NotifyMsg(NotifyMessage::Toast(NotificationToast {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -803,6 +814,7 @@ async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut IoLocalDiagProvider) {
                 Ok(msg) => post_os_event(OsEvent::NotifyMsg(msg)),
                 Err(e) => log_println!("[BT] 0x15 decode err {:?} ({}B)", e, payload.len()),
             },
+            rnlink::Business::NativeAppData if dash::message(payload.as_slice()) || mirror::message(payload.as_slice()) => {}
             rnlink::Business::NativeAppData => match AppPayload::decode(payload.as_slice()) {
                 Ok(msg) => post_os_event(OsEvent::AppMsg(msg)),
                 Err(e) => log_println!("[BT] 0xF1 decode err {:?} ({}B)", e, payload.len()),
@@ -815,7 +827,23 @@ async fn handle_ble_app_event(ev: BleAppEvent, diag: &mut IoLocalDiagProvider) {
 }
 
 async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
-    if FAST_OTA_ACTIVE.load(Ordering::Relaxed) || !bt.is_notifications_enabled() {
+    if FAST_OTA_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    // Music: the phone itself takes the command, with or without Lens.
+    if let BleOutbound::MusicControl(control) = &msg && bt.now_playing_ready() {
+        use io_local_bt::ams::Command;
+        use io_local_protocol::music::MusicControl;
+        let (command, times) = match *control {
+            MusicControl::TogglePlay => (Command::PlayPause, 1),
+            MusicControl::Next => (Command::Next, 1),
+            MusicControl::Prev => (Command::Previous, 1),
+            MusicControl::VolumeDelta(steps) => (if steps > 0 { Command::Louder } else { Command::Quieter }, steps.unsigned_abs().min(4)),
+        };
+        bt.command_music(command, times).await;
+        return;
+    }
+    if !bt.is_notifications_enabled() {
         return;
     }
     let mut buf = [0u8; 128];
@@ -856,6 +884,16 @@ async fn send_ble_outbound(bt: &mut BtController, msg: BleOutbound) {
             rnlink::Business::NativeAppData,
             ReaderMessage::RequestChunk { book_id, offset }.encode(&mut buf),
         ),
+        BleOutbound::Dashboards { part } => {
+            let state = dash::state(part);
+            buf[..state.len()].copy_from_slice(&state);
+            (rnlink::Business::NativeAppData, Ok(state.len()))
+        }
+        BleOutbound::DashboardAnswer(answer) => {
+            let answer = answer.encode();
+            buf[..answer.len()].copy_from_slice(&answer);
+            (rnlink::Business::NativeAppData, Ok(answer.len()))
+        }
         BleOutbound::AudioReady { head } => {
             let mut meta = heapless::String::<32>::new();
             let _ = core::fmt::Write::write_fmt(&mut meta, format_args!("{{\"head\":{}}}", head));
@@ -943,6 +981,10 @@ async fn bluetooth_task() {
             prev_notify_enabled = bt.is_notifications_enabled();
             sync_bt_diag_state(&bt);
         }
+        if let Some(now) = bt.take_now_playing() {
+            io_local_app_dashboard::now_playing(now);
+            post_os_event(OsEvent::NowPlaying);
+        }
         // power: the folded trials (deep.rs): more events skipped while resting deeper, and
         // the link put away in deep sleep and brought back when the glasses are opened.
         bt.set_long_rest(deep::long_rest());
@@ -1025,6 +1067,10 @@ async fn bluetooth_task() {
                     phone_notifications = wanted;
                     bt.set_phone_notifications(wanted).await;
                 }
+                // What plays is asked for only while a dashboard shows it, and only one that is
+                // in use, not one being looked at, has the phone pair for it.
+                let (music, kept) = io_local_app_dashboard::made::wants_music();
+                bt.set_now_playing(music, kept).await;
                 let notify_now = bt.is_notifications_enabled();
                 if notify_now && !prev_notify_enabled {
                     // Push fresh GlassesStatus once CCCD notifications are actually subscribed.
@@ -1757,6 +1803,9 @@ async fn sensors_task() {
     // Live button hold state driving the smooth 0.85s Long-Press Exit Charge Ring.
     let mut press_start_ms: Option<u64> = None;
     let mut hold_active = false;
+    // The crown was held as the temples opened, and has not been let go since: that chose the
+    // built-in dashboard, and is no long press.
+    let mut held_open = false;
     let mut last_hold_tick_ms: u64 = 0;
     let mut hold_suppressor = HoldClickSuppressor::default();
     let mut last_telem_ms = io_local_hal::time::now_ms();
@@ -1776,6 +1825,7 @@ async fn sensors_task() {
     let mut spent_mark = power_log::mark();
     let mut clock_watch = pace::Watch::new();
     let mut folded_watch = deep::Watch::new();
+    let mut held_look = held::Look::new();
     // power: how big the batteries are, said once, so that milliamps can be turned into hours.
     {
         let said = |side: &str, size: Option<(u32, u32)>| match size {
@@ -1794,10 +1844,12 @@ async fn sensors_task() {
 
     loop {
         radio_try::read_if_asked(&mut hub).await;
+        held_look.step(&mut hub, last_temple_open && care.as_found());
         let now_ms = io_local_hal::time::now_ms();
         let pressed_now = is_button_pressed();
 
-        if pressed_now {
+        if held_open && pressed_now {
+        } else if pressed_now {
             match press_start_ms {
                 None => {
                     press_start_ms = Some(now_ms);
@@ -1827,6 +1879,7 @@ async fn sensors_task() {
                 }
             }
         } else {
+            held_open = false;
             if hold_active {
                 hold_active = false;
                 post_os_event(OsEvent::CrownHoldUpdate {
@@ -1953,10 +2006,16 @@ async fn sensors_task() {
                         }
                         InputEvent::TempleOpened => {
                             log_println!("[INPUT] TempleOpened");
+                            let was_folded = !last_temple_open;
                             last_temple_open = true;
                             TEMPLE_OPEN_ATOMIC.store(true, Ordering::Relaxed);
                             update_diag(|s| s.temple_open = true);
                             post_os_event(OsEvent::TempleFolded(false));
+                            // Held down as they open: the built-in dashboard. After the shell knows
+                            // they are open, so that what is said about it is seen.
+                            if was_folded && (press_start_ms.take().is_some() || is_button_pressed()) {
+                                (held_open, hold_active) = (true, held_while_opening(&mut hold_suppressor, hold_active));
+                            }
                         }
                         InputEvent::TempleClosed => {
                             log_println!("[INPUT] TempleClosed");
@@ -2136,6 +2195,17 @@ async fn sensors_task() {
     }
 }
 
+/// The temples open with the crown held: the built-in dashboard until the next start. A long
+/// press that had begun ends, and letting go is no press. Returns that no hold is active.
+fn held_while_opening(presses: &mut HoldClickSuppressor, hold_active: bool) -> bool {
+    presses.mark_hold_engaged();
+    if hold_active {
+        post_os_event(OsEvent::CrownHoldUpdate { holding: false, dt_s: 0.0 });
+    }
+    dash::crown_held();
+    false
+}
+
 // ============================================================================
 // Task 5: IoLocalShell, 5 OS Apps, GC265 Backend & Dirty-Driven Power-Saving Loop
 // ============================================================================
@@ -2217,6 +2287,8 @@ fn apply_os_event_shell(
         }
         OsEvent::NotifyMsg(msg) => shell.on_notify_message(msg),
         OsEvent::AppMsg(payload) => shell.on_app_payload(&payload, apps),
+        // It does not wake the display: only what is shown already is drawn again.
+        OsEvent::NowPlaying => apps.music.now_playing(io_local_app_dashboard::playing(), io_local_hal::time::now_ms() as u32),
         OsEvent::TelemetryUpdate {
             rtc,
             bat_l,
@@ -2263,6 +2335,11 @@ fn apply_os_event_shell(
         }
         // Nothing to do but look again: the dashboard draws its countdown from the time.
         OsEvent::TimerTick => {}
+        OsEvent::ShowHome { begins } => {
+            if TEMPLE_OPEN_ATOMIC.load(Ordering::Relaxed) {
+                shell.show_home(begins, apps);
+            }
+        }
     }
     None
 }
@@ -2397,6 +2474,7 @@ fn record_eye_commands(
 ) -> bool {
     gpu.begin_frame(0.0, 0.0);
     let gen_before = gfx.atlas.dirty_generation();
+    dash::drawing();
     let had_overflow = gpu.record(|rec| {
         let mut backend = Gc265Backend::new(
             rec,
@@ -2411,6 +2489,7 @@ fn record_eye_commands(
         shell.render_eye(&mut painter, eye_sign, apps);
         backend.had_overflow()
     });
+    dash::drawn();
     if gfx.atlas.dirty_generation() != gen_before {
         // Ensure freshly rasterized DTCM A8 glyphs are globally visible on SysBus before GPU submit.
         cortex_m::asm::dsb();
@@ -2655,14 +2734,44 @@ async fn prepare_next_left_eye(
     Ok((Some(prebuilt), deferred_ambient))
 }
 
+/// One try at the panels, told in one line. It holds the processor for about half a second.
+#[inline(never)]
+fn try_panels(display: &mut DisplayController, panels: &mut PanelStart) -> Result<After, (io_local_display::DisplayError, After)> {
+    io_local_boot::watchdog_feed();
+    charge_feed::poke();
+    let began = display.start();
+    io_local_boot::watchdog_feed();
+    charge_feed::poke();
+    let now_ms = io_local_hal::time::now_ms();
+    let after = panels.tried(now_ms, began.is_ok());
+    match began {
+        Ok(()) => {
+            log_println!("[DISP] came up at try {}, {} ms after the start", panels.tries(), now_ms);
+            Ok(after)
+        }
+        Err(e) => {
+            log_println!("[DISP] try {} at {} ms: {:?}; again in {} ms", panels.tries(), now_ms, e, panels.wait_ms(now_ms));
+            Err((e, after))
+        }
+    }
+}
+
 #[embassy_executor::task]
 async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     // Let watchdog_task and bluetooth_task bring up live BLE 0xB81D + 0xF3 first.
     Timer::after(Duration::from_millis(500)).await;
     io_local_boot::watchdog_feed();
 
-    let display_opt = match DisplayController::init() {
-        Ok(d) => {
+    // Stock has this rail on before the panels. Here the sensors task was the first to switch it on,
+    // a second after the panels' first try.
+    let (before, done, after) = io_local_sensors::power::vsensor_before_panels();
+    log_println!("[PWR] 3.3 V sensor rail on before the panels: {:?}; PMU word 08 was {:04X?}, now {:04X?}", done, before, after);
+
+    let mut display = DisplayController::new();
+    let mut panels = PanelStart::new();
+    match try_panels(&mut display, &mut panels) {
+        Ok(_) => {
+            let d = &display;
             let info = d.info();
             io_local_boot::record_flight_slot(
                 0xA0,
@@ -2684,9 +2793,8 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 info.right_panel_id,
                 info.supply_bus
             );
-            Some(d)
         }
-        Err(e) => {
+        Err((e, _)) => {
             let ecode = match e {
                 io_local_display::DisplayError::PoweredOff => 1,
                 io_local_display::DisplayError::UnexpectedPanelId { left, right } => {
@@ -2707,22 +2815,12 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 0,
             );
             log_println!(
-                "[DISP] WARNING: DisplayController::init failed: {:?} (continuing headless)",
+                "[DISP] WARNING: the display did not start: {:?}; everything else goes on, and it is tried again",
                 e
             );
-            None
         }
-    };
+    }
     io_local_boot::set_boot_stage(30);
-
-    let Some(mut display) = display_opt else {
-        log_println!(
-            "[DISP] running headless (display unavailable; BLE 0xF3 diagnostics remain active)"
-        );
-        loop {
-            Timer::after(Duration::from_secs(10)).await;
-        }
-    };
 
     let fb = take_stereo_buffers().expect("stereo buffers already taken");
     let mut gfx = init_graphics_buffers().expect("graphics buffers already taken");
@@ -2785,6 +2883,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
     // The switches kept over a restart (`saved`): read from the storage chip, before the first frame.
     saved::load_settings(shell.system_mut());
     black_box::tell();
+    dash::start();
 
     shell.system_mut().font_ready = font_ready;
     // "Look around" comes back as the wearer left it.
@@ -2860,6 +2959,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
         // Before the phone's messages are taken, which may ask for it.
         shell.system_mut().extra_memory_note = extra_memory::note();
+        shell.system_mut().mirroring = mirror::on();
         let mut prebuilt = prebuilt_left.take();
         let mut got_imu_motion = false;
         let mut tick_now_us = last_tick_us;
@@ -2931,7 +3031,21 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
         panel_heat.step(&mut display, heat_now_ms);
 
         // 4. Sync power-gating atomics & diagnostics telemetry.
-        let should_power = shell.should_power_display() && !panel_heat.held_off(heat_now_ms) && !battery_care::must_rest();
+        let may_power = !panel_heat.held_off(heat_now_ms) && !battery_care::must_rest();
+        let wanted = shell.should_power_display() && may_power;
+        // Panels that do not answer are tried again: soon at first, then ever more seldom, and
+        // when the display is asked for. Until they do, the shell runs with the display dark.
+        if panels.due(heat_now_ms, wanted) && may_power {
+            let after = match try_panels(&mut display, &mut panels) {
+                Ok(after) | Err((_, after)) => after,
+            };
+            match after {
+                After::FirstPicture => shell.wake_to_active(apps),
+                After::Rest => shell.sleep_immediate(),
+                After::Back | After::Soon => {}
+            }
+        }
+        let should_power = shell.should_power_display() && may_power && panels.up();
         let active_app = shell.active_app();
         let pwr_state = shell.power_state();
         let need_motion = should_power
@@ -2960,6 +3074,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
 
         // A saved switch that was just changed is noted, to be written a few seconds on.
         saved::watch(shell.system());
+        dash::watch(shell.system_mut());
 
         // 5. Display Power-Off State: cut micro-LED rails & block with ZERO wakeups until input!
         //    Call `power_off()` BEFORE `end_streaming()` so LCDC IRQs are cleared while bus clocks
@@ -2987,13 +3102,23 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
             });
 
             let sleep_enter_us = io_local_hal::time::now_us();
-            let wake_ev = OS_EVENT_CH.receive().await;
+            let wake_ev = if panels.up() {
+                Some(OS_EVENT_CH.receive().await)
+            } else {
+                // Not before the next try; nor at once, should the panels have to rest just then.
+                let now_ms = io_local_hal::time::now_ms();
+                let wait = if may_power { panels.wait_ms(now_ms).max(20) } else { 30_000 };
+                match select(OS_EVENT_CH.receive(), Timer::after(Duration::from_millis(wait))).await {
+                    Either::First(ev) => Some(ev),
+                    Either::Second(()) => None,
+                }
+            };
             let wake_now_us = io_local_hal::time::now_us();
             let slept_s = (wake_now_us.wrapping_sub(sleep_enter_us) as f32) * 1e-6;
             if slept_s > 0.0 {
                 shell.advance_clock(slept_s);
             }
-            pending_event = Some(wake_ev);
+            pending_event = wake_ev;
             last_tick_us = wake_now_us;
             wake_event_us = wake_now_us;
             continue;
@@ -3037,7 +3162,7 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 }
                 Err(e) => {
                     log_println!("[DISP] wake power_on error: {:?}", e);
-                    Timer::after(Duration::from_millis(250)).await;
+                    let _ = panels.tried(io_local_hal::time::now_ms(), false);
                     continue;
                 }
             }
@@ -3081,6 +3206,14 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                 // has changed).
                 if active_app == AppId::Dashboard && heard::lately(io_local_hal::time::now_ms() as u32, 900) {
                     sleep_ms = sleep_ms.min(100);
+                }
+                if let Some(ms) = dash::look_in_ms() {
+                    sleep_ms = sleep_ms.min(ms.max(16) as u64);
+                }
+                // The display is at rest and its picture whole: what the mirror still owes of it.
+                mirror::offer(fb_left, false);
+                if let Some(ms) = mirror::look_in_ms() {
+                    sleep_ms = sleep_ms.min(ms.max(16) as u64);
                 }
                 // The wait is as long as it ever was. Until the common letters are ready it is
                 // spent on them, a letter at a time, and any event ends that as it ends the wait.
@@ -3253,7 +3386,14 @@ async fn display_ui_task(nor_jedec_id: [u8; 3], nand_ok: bool) {
                         gpu: pr.combined.gpu_us,
                         pack: pr.combined.pack_us,
                         send: scan_total_us,
+                        // Both eyes have their picture; the left's buffer holds this one or,
+                        // whole, the next.
+                        mirror: if next_gpu_err.is_none() { mirror::offer(fb_left, true) } else { 0 },
                     };
+                    let one_eye_us = if pr.replayed { parts.layout } else { parts.layout / 2 };
+                    if dash::frame(one_eye_us) {
+                        timing.made(one_eye_us);
+                    }
                     // The right eye's picture followed the left's by the time it took to send,
                     // whatever was done beside that.
                     if let Some(line) = timing.shown(first, left_shown_us + display.last_scan_us() as u64, parts) {
@@ -3457,7 +3597,14 @@ pub extern "C" fn io_local_main() -> ! {
             spawner.spawn(task);
         }
         // Writes changed settings to the storage chip; asleep until one changes.
+        if let Ok(task) = dash::task() {
+            spawner.spawn(task);
+        }
         if let Ok(task) = saved::task() {
+            spawner.spawn(task);
+        }
+        // A copy of the picture for the phone; asleep until Lens asks for it.
+        if let Ok(task) = mirror::task() {
             spawner.spawn(task);
         }
         loop {

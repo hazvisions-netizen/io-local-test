@@ -315,27 +315,47 @@ pub fn set_vsensor_power(on: bool) -> Result<(), PmuError> {
         return pmu_modify_reg(PMU_REG_VSENSOR_CTRL, 0, 0x0100);
     }
 
-    let target = vsensor_target_code();
-    let active = pmu_read_reg(PMU_REG_VSENSOR_ACTIVE)?;
-    let mut low = pmu_read_reg(PMU_REG_VSENSOR_LP)?;
-    let mut level = active & VSENSOR_LEVEL_MASK;
+    vsensor_on_with(pmu_read_reg, pmu_write_reg, vsensor_target_code())?;
+    // As stock waits after switching it on (AP 1.0.8.22, file offset 0x195d4).
+    time::delay_ms(2);
+    Ok(())
+}
 
-    while level != target || (low & VSENSOR_LEVEL_MASK) != target {
+/// The writes that switch `vsensor` on, through any register reader and writer (so they can be
+/// tested). On a rail that is on already they change nothing: the level stays, and so do the bits.
+fn vsensor_on_with<E>(
+    mut read: impl FnMut(u16) -> Result<u16, E>,
+    mut write: impl FnMut(u16, u16) -> Result<(), E>,
+    target: u16,
+) -> Result<(), E> {
+    let mut level = read(PMU_REG_VSENSOR_ACTIVE)? & VSENSOR_LEVEL_MASK;
+    let mut low = read(PMU_REG_VSENSOR_LP)? & VSENSOR_LEVEL_MASK;
+    let mut modify = |reg: u16, clear: u16, set: u16| {
+        let old = read(reg)?;
+        write(reg, (old & !clear) | set)
+    };
+    while level != target || low != target {
         level = if level.saturating_add(VSENSOR_RAMP_STEP) < target {
             level + VSENSOR_RAMP_STEP
         } else {
             target
         };
         low = target;
-        pmu_modify_reg(PMU_REG_VSENSOR_ACTIVE, VSENSOR_LEVEL_MASK, level)?;
-        pmu_modify_reg(PMU_REG_VSENSOR_LP, VSENSOR_LEVEL_MASK, target)?;
-        pmu_modify_reg(PMU_REG_VSENSOR_AUX, VSENSOR_LEVEL_MASK, level)?;
+        modify(PMU_REG_VSENSOR_ACTIVE, VSENSOR_LEVEL_MASK, level)?;
+        modify(PMU_REG_VSENSOR_LP, VSENSOR_LEVEL_MASK, target)?;
+        modify(PMU_REG_VSENSOR_AUX, VSENSOR_LEVEL_MASK, level)?;
     }
+    modify(PMU_REG_VSENSOR_CTRL, 0x0100, 0)?;
+    modify(PMU_REG_VSENSOR_CTRL, 0, 0x3E00)
+}
 
-    pmu_modify_reg(PMU_REG_VSENSOR_CTRL, 0x0100, 0)?;
-    pmu_modify_reg(PMU_REG_VSENSOR_CTRL, 0, 0x3E00)?;
-    time::delay_ms(2);
-    Ok(())
+/// [`set_vsensor_power`] on, with the rail's switch word as it was before and is after. The display
+/// task calls this once before it first tries the panels, as stock has the rail on before them;
+/// the crown's start switches it on again later, which then changes nothing.
+pub fn vsensor_before_panels() -> (Option<u16>, Result<(), PmuError>, Option<u16>) {
+    let before = pmu_read_reg(PMU_REG_VSENSOR_CTRL).ok();
+    let done = set_vsensor_power(true);
+    (before, done, pmu_read_reg(PMU_REG_VSENSOR_CTRL).ok())
 }
 
 /// Telemetry snapshot from a single MAX17335 battery fuel gauge.
@@ -767,6 +787,41 @@ impl ChargerDriver {
 mod tests {
     extern crate std;
     use super::*;
+
+    /// The words are those the glasses logged on 2026-12-29: rail off, then on.
+    #[test]
+    fn the_sensor_rail_goes_on_once_and_a_second_time_changes_nothing() {
+        use core::cell::RefCell;
+        let regs = RefCell::new([0u16; 0x100]);
+        let writes = RefCell::new(0usize);
+        for (reg, value) in [(0x08, 0x6810), (0x85, 0x0078), (0x86, 0x0078), (0x87, 0x0078)] {
+            regs.borrow_mut()[reg] = value;
+        }
+        let on = || {
+            vsensor_on_with(
+                |reg| Ok::<u16, ()>(regs.borrow()[reg as usize]),
+                |reg, value| {
+                    if reg == PMU_REG_VSENSOR_CTRL && value & 0x1200 == 0x1200 {
+                        assert_eq!(regs.borrow()[0x85], 0x01B7, "switched on only at its level");
+                    }
+                    if reg == PMU_REG_VSENSOR_ACTIVE {
+                        assert!(value - regs.borrow()[0x85] <= VSENSOR_RAMP_STEP, "raised in small steps");
+                    }
+                    regs.borrow_mut()[reg as usize] = value;
+                    *writes.borrow_mut() += 1;
+                    Ok(())
+                },
+                0x01B7,
+            )
+        };
+        on().unwrap();
+        let first = *regs.borrow();
+        assert_eq!((first[0x08], first[0x85], first[0x86], first[0x87]), (0x7E10, 0x01B7, 0x01B7, 0x01B7));
+        *writes.borrow_mut() = 0;
+        on().unwrap();
+        assert_eq!(*regs.borrow(), first);
+        assert_eq!(*writes.borrow(), 2, "no second ramp");
+    }
 
     #[test]
     fn what_the_start_saw_of_the_boost_converter_is_kept_and_said() {

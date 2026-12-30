@@ -632,6 +632,17 @@ pub trait RenderBackend {
         );
     }
 
+    /// How many words the list of drawing commands still has room for, for a backend that has
+    /// one: what no longer fits is left out whole, so a page can choose what that is.
+    fn room_words(&self) -> Option<usize> {
+        None
+    }
+
+    /// How far below the `y` given to [`Self::draw_text`] letters `size_px` tall stand.
+    fn baseline_below_middle(&self, size_px: u8) -> f32 {
+        0.3615 * size_px as f32
+    }
+
     /// Measure the `(width_px, height_px)` bounding box of `text` at `size_px`.
     fn measure_text(&self, text: &str, size_px: u8) -> (f32, f32);
 

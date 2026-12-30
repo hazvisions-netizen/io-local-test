@@ -20,10 +20,6 @@ final class GlassesEars {
 
     /// What the glasses last said about their stream, while connected.
     private(set) var status: GlassesAudio.Status?
-    /// The glasses are connected and their firmware has no stream to give.
-    private(set) var unsupported = false
-    /// Older blocks on the phone that the desktop does not have yet.
-    private(set) var older = 0
 
     /// The glasses' sound, cut into sentences: the only microphone `PhoneMicrophone` hands out.
     @ObservationIgnored let ears = LiveMicrophone()
@@ -36,18 +32,13 @@ final class GlassesEars {
     /// The live blocks go through this one decoder in order. (Opus, which glasses with an older
     /// build may still send, carries on from block to block.)
     @ObservationIgnored private var decoder = GlassesAudio.Decoder()
-    /// The two battery trials: the glasses' processor at half pace while their display is off,
-    /// and their radio asleep between its events. Each is on only until the glasses next
-    /// restart: a restart is what a trial gone wrong looks like from here, so it ends them.
+    /// The battery switches: the glasses' processor at half pace while their display is off, a
+    /// deeper rest while folded, and deep sleep once folded for ten minutes. Each is on only
+    /// until the glasses next restart: a restart is what one gone wrong looks like from here,
+    /// so it ends them.
     nonisolated static let slowClockKey = LensDefaults.slowClock.key
-    nonisolated static let radioSleepKey = LensDefaults.radioSleep.key
-    /// The trials for folded glasses, which end the same way: a deeper rest while folded,
-    /// and deep sleep once folded for ten minutes, with the processor's clock stopped as well
-    /// if that is switched on.
     nonisolated static let deeperRestKey = LensDefaults.deeperRest.key
     nonisolated static let deepSleepKey = LensDefaults.deepSleep.key
-    nonisolated static let deepClockKey = LensDefaults.deepSleepClock.key
-    nonisolated static let deepSleepMinutes = 10
     /// A test of ship mode was asked for in Maintenance and has not been sent yet.
     @ObservationIgnored private var shipTestWanted = false
     /// The start of the glasses the trials were switched on in (their `boot` number).
@@ -82,14 +73,16 @@ final class GlassesEars {
             ?? FileManager.default.temporaryDirectory
         store = GlassesAudio.Store(folder: base.appendingPathComponent("glasses-audio", isDirectory: true))
         store.adopt()
-        older = store.waiting().count
-        if older > 0 { sendLate(after: .seconds(5)) }
+        LensDefaults.clearRetired()
+        if !store.waiting().isEmpty { sendLate(after: .seconds(5)) }
     }
 
     /// Whether the glasses should be capturing: listening is on and not paused, or something was
     /// asked for (a question, a translation, a voice sample, a meeting) that needs a microphone now.
     private var wanted: Bool {
-        (ProactiveCards.shared.on && !ListeningPause.shared.isPaused) || PhoneMicrophone.shared.asked
+        guard ListeningConsent.agreed() else { return false }
+        // All day only with something to listen for it: capturing costs the glasses' battery.
+        return (ProactiveCards.shared.on && !ListeningPause.shared.isPaused && Brain.current != nil) || PhoneMicrophone.shared.asked
             || MeetingRecorder.shared.recordingMeeting
     }
 
@@ -99,7 +92,6 @@ final class GlassesEars {
     func connected(_ session: GlassesSession) {
         reader?.cancel()
         status = nil
-        unsupported = false
         last = nil
         let store = store
         reader = Task { [weak self] in
@@ -107,17 +99,16 @@ final class GlassesEars {
                 wanted: { await GlassesEars.shared.wanted },
                 // Nothing is said of the trials before the glasses have said which start this is: after
                 // a restart they were asked for once more, by the very first word to the glasses.
-                power: {
+                slowClock: {
                     guard await GlassesEars.shared.status != nil else { return nil }
-                    return (UserDefaults.standard.bool(forKey: GlassesEars.slowClockKey), UserDefaults.standard.bool(forKey: GlassesEars.radioSleepKey))
+                    return UserDefaults.standard.bool(forKey: GlassesEars.slowClockKey)
                 },
                 folded: {
                     guard await GlassesEars.shared.status != nil else { return nil }
                     let defaults = UserDefaults.standard
                     return (
                         defaults.bool(forKey: GlassesEars.deeperRestKey),
-                        defaults.bool(forKey: GlassesEars.deepSleepKey) ? GlassesEars.deepSleepMinutes : 0,
-                        defaults.bool(forKey: GlassesEars.deepClockKey) ? 2 : 1,
+                        defaults.bool(forKey: GlassesEars.deepSleepKey) ? LensDefaults.deepSleepMinutes : 0,
                         await GlassesEars.shared.takeShipTest()
                     )
                 },
@@ -131,7 +122,6 @@ final class GlassesEars {
             } catch {
                 guard !Task.isCancelled else { return }
                 if (error as? RNLink.Failure) == GlassesAudio.unsupported {
-                    self?.unsupported = true
                     LinkJournal.note("the glasses' firmware has no microphone stream; nothing is listened to")
                 }
                 self?.status = nil
@@ -187,7 +177,7 @@ final class GlassesEars {
     /// not switched on again until someone does it in Maintenance.
     private func trials(boot: UInt32) {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: Self.slowClockKey) || defaults.bool(forKey: Self.radioSleepKey)
+        guard defaults.bool(forKey: Self.slowClockKey)
             || defaults.bool(forKey: Self.deeperRestKey) || defaults.bool(forKey: Self.deepSleepKey)
         else {
             defaults.removeObject(forKey: Self.trialBootKey)
@@ -200,11 +190,10 @@ final class GlassesEars {
         }
         if begun != Int(boot) {
             defaults.set(false, forKey: Self.slowClockKey)
-            defaults.set(false, forKey: Self.radioSleepKey)
             defaults.set(false, forKey: Self.deeperRestKey)
             defaults.set(false, forKey: Self.deepSleepKey)
             defaults.removeObject(forKey: Self.trialBootKey)
-            trialNote = "The glasses restarted, so the battery trials were switched off. Send the glasses' log from here before switching one on again."
+            trialNote = "The glasses restarted, so these were switched off."
             LinkJournal.note("the glasses restarted: battery trials switched off")
         }
     }
@@ -214,7 +203,6 @@ final class GlassesEars {
     private func heard(_ block: GlassesAudio.Block, live: Bool, offset: Int64) async {
         stayAwake()
         guard live else {
-            older += 1
             sendLate(after: .seconds(3))
             return
         }
@@ -269,6 +257,7 @@ final class GlassesEars {
     private func sound(_ chunk: [Int16], own: [Bool]? = nil) {
         ears.add(chunk, own: own)
         MeetingRecorder.shared.sound(chunk)
+        SpeechTrial.shared.feed(chunk)
         tally.samples += chunk.count
         for value in chunk {
             tally.squares += Double(value) * Double(value)
@@ -280,6 +269,7 @@ final class GlassesEars {
     private func silence(_ count: Int) {
         ears.quiet(count)
         MeetingRecorder.shared.quiet(count)
+        SpeechTrial.shared.quiet(count)
     }
 
     /// A sentence was cut from the glasses' sound and sent on.
@@ -320,6 +310,12 @@ final class GlassesEars {
 
     // MARK: Older sound, for the day's transcript
 
+    /// Lens goes to work without the relay (`BrainSwitch`), or with it again.
+    func setAside(_ away: Bool) {
+        store.setAside(away)
+        if !away { sendLate(after: .seconds(5)) }
+    }
+
     private func sendLate(after wait: Duration) {
         late?.cancel()
         late = Task { [weak self] in
@@ -332,15 +328,16 @@ final class GlassesEars {
     /// Sends what is waiting, oldest first, a piece of up to a minute at a time. A piece goes
     /// from the phone's disk only when the desktop has answered for it.
     private func sendLate() async {
+        // Without a relay there is no transcript of the day for it to go into: what comes late is let go.
+        if BrainMode.isPhone {
+            for file in store.waiting() { try? FileManager.default.removeItem(at: file.url) }
+            return
+        }
         guard !sendingLate else { return }
         sendingLate = true
-        defer {
-            sendingLate = false
-            older = store.waiting().count
-        }
+        defer { sendingLate = false }
         while !Task.isCancelled {
             let kept = store.waiting()
-            older = kept.count
             guard let first = kept.first else { return }
             var blocks: [GlassesAudio.Block] = []
             for file in kept.prefix(400) where file.boot == first.boot {
@@ -404,21 +401,5 @@ final class GlassesEars {
         guard grace != .invalid else { return }
         UIApplication.shared.endBackgroundTask(grace)
         grace = .invalid
-    }
-
-    // MARK: For Maintenance
-
-    /// One line on which microphone is listening and how the glasses' stream is doing.
-    var line: String {
-        let which = "The glasses'"
-        guard let status else {
-            return which + (unsupported ? "; the glasses' firmware has none to give" : "") + (older > 0 ? ", \(older) older blocks to send" : "")
-        }
-        var parts = [which, "\(status.waiting + older) blocks waiting", "\(status.lost) lost", "\(status.overruns) overruns",
-                     String(format: "reader %.1f%%, encoder %.1f%%", Double(status.reader) / 10, Double(status.encoder) / 10)]
-        if let codec = status.codec { parts.append(codec == 2 ? "Opus" : "ADPCM") }
-        parts.append(status.push ? "sent as made" : "asked for block by block")
-        if let why = status.why { parts.insert("not capturing (\(why))", at: 1) }
-        return parts.joined(separator: ", ")
     }
 }

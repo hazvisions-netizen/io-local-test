@@ -14,6 +14,13 @@ ios/Vendor/opus-celt/
     under the BSD licence in io-local/firmware/vendor/libopus-1.5.2/COPYING and
     ios/Vendor/opus-celt/LICENSE-opus.txt.
 
+creator/src/font.mjs, creator/creator.html
+ios/Lens/Resources/creator.html
+    The letters that the dashboard creator shows are pictures made from Source Han Sans (CN,
+    Regular), copyright (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
+    'Source'. The font is under the SIL Open Font License, version 1.1, in
+    creator/LICENSE-SourceHanSans.txt. The font file itself is not in this tree.
+
 res/app_icon.svg, res/avatar.svg, res/logo.png, res/message.txt
     These files are from the sample app that RayNeo supplies with its app kit
     (@rayneo/rapp-packs). The kit does not give a licence for them. Replace them if you publish

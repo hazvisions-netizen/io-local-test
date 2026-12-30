@@ -50,6 +50,12 @@ actor GlassesSession {
 
     /// What the glasses say about hosted apps, and what is on their display. Ends when the link drops.
     nonisolated let hosted: AsyncStream<HostedWire.Reply>
+    private let dashboardSink: AsyncStream<DashboardWire.Half>.Continuation
+    /// What the glasses say of their dashboards without being asked.
+    nonisolated let dashboardNews: AsyncStream<DashboardWire.Half>
+    private let mirrorSink: AsyncStream<Data>.Continuation
+    /// The mirror's messages (`MirrorWire`). Ends when the link drops.
+    nonisolated let mirror: AsyncStream<Data>
 
     /// `phone` is six bytes that name this phone to the glasses.
     init(
@@ -63,6 +69,8 @@ actor GlassesSession {
         self.timeout = timeout
         self.random = random
         (actions, actionSink) = AsyncStream.makeStream(of: GlassesWire.Action.self)
+        (dashboardNews, dashboardSink) = AsyncStream.makeStream(of: DashboardWire.Half.self, bufferingPolicy: .bufferingNewest(8))
+        (mirror, mirrorSink) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(256))
         (hosted, hostedSink) = AsyncStream.makeStream(of: HostedWire.Reply.self, bufferingPolicy: .bufferingNewest(64))
         (updateMessages, updateSink) = AsyncStream.makeStream(of: RNLink.Envelope.self)
     }
@@ -115,6 +123,11 @@ actor GlassesSession {
             } else if frame.business == RNLink.Business.ota.rawValue,
                       let envelope = try? RNLink.parseEnvelope(frame.payload) {
                 updateSink.yield(envelope)
+            } else if let message = MirrorWire.body(of: frame) {
+                mirrorSink.yield(message)
+            } else if let half = DashboardWire.half(in: frame) {
+                // Something changed: stored, chosen in the glasses' own Settings, or switched off.
+                dashboardSink.yield(half)
             } else if let reply = HostedWire.reply(in: frame) {
                 hostedSink.yield(reply)
             }
@@ -136,6 +149,8 @@ actor GlassesSession {
         actionSink.finish()
         updateSink.finish()
         hostedSink.finish()
+        dashboardSink.finish()
+        mirrorSink.finish()
     }
 
     private func timedOut(_ id: Int) {
@@ -280,6 +295,31 @@ actor GlassesSession {
         for message in messages { try await post(.nativeApp, message) }
     }
 
+    // MARK: Dashboards made in Lens (`DashboardWire`)
+
+    /// Half of the slots on the glasses, and how things stand. Older firmware does not answer.
+    func dashboards(part: Int, patience: Duration = .seconds(3)) async throws -> DashboardWire.Half {
+        let frame = try await request(.nativeApp, DashboardWire.message(.list, [UInt8(clamping: part)]), patience: patience) { frame in
+            DashboardWire.half(in: frame)?.part == part
+        }
+        guard let half = DashboardWire.half(in: frame) else { throw RNLink.Failure("The glasses did not answer.") }
+        return half
+    }
+
+    /// Ask for something about a dashboard and wait for what became of it.
+    func dashboard(_ ask: DashboardWire.Ask, _ rest: [UInt8] = []) async throws -> DashboardWire.Answer {
+        try await dashboard(ask, DashboardWire.message(ask, rest), id: nil)
+    }
+
+    func dashboard(_ ask: DashboardWire.Ask, _ message: Data, id: UInt8?) async throws -> DashboardWire.Answer {
+        let frame = try await request(.nativeApp, message) { frame in
+            guard let answer = DashboardWire.answer(in: frame) else { return false }
+            return answer.to == ask.rawValue && (id == nil || answer.id == id)
+        }
+        guard let answer = DashboardWire.answer(in: frame) else { throw RNLink.Failure("The glasses did not answer.") }
+        return answer
+    }
+
     // MARK: Clock, phone and settings
 
     func setClock(_ date: Date, calendar: Calendar = .current) async throws {
@@ -391,8 +431,8 @@ actor GlassesSession {
     /// which blocks of which start of the glasses the phone has safely (all below the number).
     func audioStatus(
         on: Bool? = nil, push: Bool? = nil, have: (boot: UInt32, below: UInt32)? = nil,
-        power: (slowClock: Bool, radioSleep: Bool)? = nil,
-        folded: (deeper: Bool, deepMinutes: Int, depth: Int, shipTest: Bool)? = nil
+        slowClock: Bool? = nil,
+        folded: (deeper: Bool, deepMinutes: Int, shipTest: Bool)? = nil
     ) async throws -> RNLink.Envelope {
         let business = RNLink.Business.diagnostics.rawValue
         let fields = [
@@ -401,11 +441,13 @@ actor GlassesSession {
             // they restart. Whoever sets the stream up says ADPCM (1); a newer build reads past it.
             on != nil || push != nil ? "\"codec\":\(GlassesAudio.adpcm)" : nil,
             push.map { "\"push\":\($0 ? 1 : 0)" }, have.map { "\"boot\":\($0.boot),\"ack\":\($0.below)" },
-            // The two battery trials in Maintenance. A firmware without them reads past the words.
-            power.map { "\"slow\":\($0.slowClock ? 1 : 0),\"rsl\":\($0.radioSleep ? 1 : 0)" },
-            // The trials for folded glasses: a deeper rest, deep sleep after so many minutes
-            // (0 is off) at a depth, and, once, a test of ship mode.
-            folded.map { "\"dfr\":\($0.deeper ? 1 : 0),\"dsl\":\($0.deepMinutes),\"dsd\":\($0.depth)" + ($0.shipTest ? ",\"ship\":1" : "") },
+            // The processor at half pace (Maintenance). A firmware without it reads past the words.
+            // The radio asleep between its events (`rsl`) drops the link: always told off.
+            slowClock.map { "\"slow\":\($0 ? 1 : 0),\"rsl\":0" },
+            // For folded glasses: a deeper rest, deep sleep after so many minutes (0 is off),
+            // and, once, a test of ship mode. `dsd` 1 is deep sleep without stopping the
+            // processor's clock, always: stopping it (2) is untried.
+            folded.map { "\"dfr\":\($0.deeper ? 1 : 0),\"dsl\":\($0.deepMinutes),\"dsd\":1" + ($0.shipTest ? ",\"ship\":1" : "") },
         ].compactMap { $0 }
         let json = "{" + fields.joined(separator: ",") + "}"
         let frame = try await request(.diagnostics, RNLink.envelope(kind: 32, json: json)) { frame in

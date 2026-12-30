@@ -23,6 +23,25 @@ pub struct Notice {
     pub body: String<128>,
     /// When it arrived, in minutes after midnight.
     pub minute: u16,
+    /// When it arrived by the glasses' own clock (see [`uptime`]): `minute` has no day.
+    at_ms: u32,
+    /// It came a day ago or longer. Noted while that can still be told: the glasses' own clock
+    /// comes round after 49 days.
+    old: bool,
+}
+
+/// Minutes in a day: an age is not counted further than this.
+pub const DAY_MIN: u16 = 1440;
+
+impl Notice {
+    /// How long ago it came, in minutes, when it is `now` by the clock: [`DAY_MIN`] for a day
+    /// and anything longer. The clock gives the minutes, the time the glasses ran the day.
+    pub fn age_min(&self, now: u16) -> u16 {
+        let by_clock = (now % DAY_MIN + DAY_MIN - self.minute % DAY_MIN) % DAY_MIN;
+        let ran = uptime_ms().wrapping_sub(self.at_ms) / 60_000;
+        // Nearer to a day more than the clock shows than to what it shows.
+        if self.old || ran >= by_clock as u32 + DAY_MIN as u32 / 2 { DAY_MIN } else { by_clock }
+    }
 }
 /// Bytes kept of what a timer is for.
 pub const TIMER_LABEL: usize = 16;
@@ -668,13 +687,22 @@ impl Board {
         if self.notices.is_full() {
             self.notices.pop();
         }
-        let mut notice = Notice { minute, ..Notice::default() };
+        self.age_notices();
+        let mut notice = Notice { minute, at_ms: uptime_ms(), ..Notice::default() };
         set(&mut notice.app, app);
         set(&mut notice.from, from);
         set(&mut notice.body, body);
         let _ = self.notices.insert(0, notice);
         self.unread = (self.unread + 1).min(MAX_NOTICES as u8);
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Note which notifications are a day old: looked at now and then, for `Notice::age_min`.
+    pub(crate) fn age_notices(&mut self) {
+        let now = uptime_ms();
+        for notice in &mut self.notices {
+            notice.old |= now.wrapping_sub(notice.at_ms) >= DAY_MIN as u32 * 60_000;
+        }
     }
 
     /// Add one line to the Live page. Returns false for a repeat or anything unreadable.
@@ -748,7 +776,15 @@ impl Board {
     /// The newest line if it is a card, a task or a reminder, whole: its first line and the
     /// lines that go on from it, with a space between. `None` when the newest line was heard.
     pub fn newest_card(&self) -> Option<(LiveKind, String<CARD_BYTES>)> {
-        let end = self.live.len();
+        self.card_before(self.live.len())
+    }
+
+    /// The last card, task or reminder of the lines kept, whatever was heard since.
+    pub fn last_card(&self) -> Option<(LiveKind, String<CARD_BYTES>)> {
+        self.card_before(self.live.iter().rposition(|line| line.kind != LiveKind::Heard)? + 1)
+    }
+
+    fn card_before(&self, end: usize) -> Option<(LiveKind, String<CARD_BYTES>)> {
         let start = card_start(&self.live, end.checked_sub(1)?);
         let kind = match self.live[start].kind {
             LiveKind::Heard => return None,

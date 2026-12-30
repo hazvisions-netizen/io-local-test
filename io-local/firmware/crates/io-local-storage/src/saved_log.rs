@@ -33,11 +33,14 @@ pub const RESERVE_BLOCKS: usize = 4;
 /// The first and last of them.
 pub const RESERVE_FIRST: u16 = (nand::AUDIO_LAST_BLOCK + 1 - RESERVE_BLOCKS as u32) as u16;
 pub const RESERVE_LAST: u16 = nand::AUDIO_LAST_BLOCK as u16;
+/// The first of the four before them, which hold the dashboards made in Lens
+/// ([`crate::dash_log`]); the audio log is taken out of those too, from here up.
+pub const DASH_FIRST: u16 = RESERVE_FIRST - RESERVE_BLOCKS as u16;
 /// The last block the audio log may still write.
-pub const AUDIO_WRITE_LAST: u16 = RESERVE_FIRST - 1;
+pub const AUDIO_WRITE_LAST: u16 = DASH_FIRST - 1;
 
 // The four are blocks 1000 to 1003, inside the region, with room left below for sound.
-const _: () = assert!(RESERVE_FIRST == 1000 && RESERVE_LAST == 1003 && AUDIO_WRITE_LAST == 999);
+const _: () = assert!(RESERVE_FIRST == 1000 && RESERVE_LAST == 1003 && DASH_FIRST == 996 && AUDIO_WRITE_LAST == 995);
 const _: () = assert!(RESERVE_FIRST as u32 > nand::AUDIO_FIRST_BLOCK + 16 && RESERVE_LAST as u32 <= nand::AUDIO_LAST_BLOCK);
 
 /// Most bytes in a value, and most keys kept at once.
@@ -72,6 +75,14 @@ pub mod key {
     /// "Extra memory" (its clock kept on): one byte, 0 off, 1 on, 2 on and being tried (a start
     /// that finds this switches it off), 3 switched off by such a start. `io_local_hal::psram_keep`.
     pub const EXTRA_MEMORY: u16 = 10;
+    /// The dashboard that is home: two bytes, the slot (0 the built-in one, 1 to 8), and 0 in
+    /// use, 1 in use and being tried (a start that finds this switches it off), 2 switched off
+    /// because of trouble. `io_local_layout::link`.
+    pub const DASHBOARD: u16 = 11;
+    /// What the battery-powered chips held at a good moment (`io_local_sensors::held::Record`), in
+    /// three parts of 64 bytes: this key and the two after it (12, 13, 14). Written on the first
+    /// good run and when the owner asks, never otherwise.
+    pub const HELD: u16 = 12;
 }
 
 const BLOCK_MAGIC: u32 = 0x5641_534F; // "OSAV"
@@ -602,4 +613,4 @@ impl SavedLog {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

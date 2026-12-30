@@ -7,7 +7,7 @@
 //! `BesDisplay.cs` in Renode.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
@@ -171,7 +171,7 @@ pub enum DisplayError {
     CommandTimeout,
 }
 
-/// Hardware probe report captured during [`DisplayController::init`].
+/// Hardware probe report captured during [`DisplayController::start`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayInfo {
     /// I2C bus where MAX77713 (`0x70`) responded, or `None` if unpopulated (e.g., Renode).
@@ -238,18 +238,16 @@ pub struct DisplayController {
     frame_count: u32,
 }
 
+impl Default for DisplayController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DisplayController {
-    /// Probe board revision, safely power on both `IV654DSF` panels, verify silicon ID `0x87`,
-    /// configure mirror/format/offset/current-limit/brightness registers with read-back checks,
-    /// initialize `MAX77713` pixel supply, program LCDC layer + NVIC 27, and send an initial
-    /// black clear frame.
-    ///
-    /// The panels are then switched off again: they are only ever shown a picture after a
-    /// [`Self::power_on`] with the LCDC already running, the way they come back from sleep. After
-    /// a full power loss the left panel stayed blank but for a line at its edge until its first
-    /// sleep and wake. The caller sets brightness, distance and rows, then calls `power_on`.
-    pub fn init() -> Result<Self, DisplayError> {
-        let mut ctrl = Self {
+    /// The controller as it is before anything was done to the hardware: [`Self::start`] does that.
+    pub fn new() -> Self {
+        Self {
             powered: false,
             lcdc_configured: false,
             board: BoardVersion::fallback_default(),
@@ -278,11 +276,30 @@ impl DisplayController {
             has_presented: false,
             force_full_scanout: true,
             frame_count: 0,
-        };
+        }
+    }
 
-        ctrl.power_on()?;
-        ctrl.power_off();
-        Ok(ctrl)
+    /// Probe board revision, safely power on both `IV654DSF` panels, verify silicon ID `0x87`,
+    /// configure mirror/format/offset/current-limit/brightness registers with read-back checks,
+    /// initialize `MAX77713` pixel supply, program LCDC layer + NVIC 27, and send an initial
+    /// black clear frame.
+    ///
+    /// The panels are then switched off again: they are only ever shown a picture after a
+    /// [`Self::power_on`] with the LCDC already running, the way they come back from sleep. After
+    /// a full power loss the left panel stayed blank but for a line at its edge until its first
+    /// sleep and wake. The caller sets brightness, distance and rows, then calls `power_on`.
+    ///
+    /// Fails with the panels switched off, and may then be called again: see [`crate::start`].
+    pub fn start(&mut self) -> Result<(), DisplayError> {
+        // What the supply chips hold is told for the first try that fails.
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        let started = self.power_on();
+        if started.is_err() && !TOLD.swap(true, Ordering::Relaxed) {
+            crate::supplies::tell();
+        }
+        started?;
+        self.power_off();
+        Ok(())
     }
 
     /// Execute the full BEST1700 / `IV654DSF` + `MAX77713` power-on sequence (`display.md` §1–§5).
@@ -337,8 +354,14 @@ impl DisplayController {
         }
 
         // Step 5: Probe left & right panel silicon IDs (0x34 -> 0x87) independently.
-        let left_id = self.read_panel_reg(Eye::Left, PANEL_REG_SILICON_ID);
-        let right_id = self.read_panel_reg(Eye::Right, PANEL_REG_SILICON_ID);
+        let mut left_id = self.read_panel_reg(Eye::Left, PANEL_REG_SILICON_ID);
+        let mut right_id = self.read_panel_reg(Eye::Right, PANEL_REG_SILICON_ID);
+        if left_id != PANEL_SILICON_ID || right_id != PANEL_SILICON_ID {
+            self.tell_no_answer(left_id, right_id);
+            if !self.board.uses_hw_spi_read() {
+                (left_id, right_id) = self.read_ids_as_board_3(left_id, right_id);
+            }
+        }
         self.info.left_panel_id = left_id;
         self.info.right_panel_id = right_id;
 
@@ -425,6 +448,78 @@ impl DisplayController {
         );
 
         Ok(())
+    }
+
+    /// The panels did not answer: say what the board was taken for, and how the pins on their path
+    /// stand while the supplies are still on. Reads only, but for the pull-down lent for a moment
+    /// to the panels' data pins: a line nothing drives then reads low. Once in a start.
+    fn tell_no_answer(&self, left: u8, right: u8) {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if TOLD.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        io_local_hal::log_println!(
+            "[DISP] no answer: L={:02X} R={:02X}, board {} (adc {:?} raw {:?}); 1.8V 1.2V rstL rstR csL csR pixel (set/reads):{}",
+            left,
+            right,
+            self.board.as_i8(),
+            self.board.voltage_mv,
+            self.board.raw_adc,
+            PinLevels(&[
+                pins::PANEL_1V8_EN,
+                pins::PANEL_1V2_EN,
+                pins::PANEL_RST_LEFT,
+                pins::PANEL_RST_RIGHT,
+                pins::PANEL_CS_LEFT,
+                self.right_cs_pin(),
+                pins::PANEL_PIXEL_EN,
+            ]),
+        );
+        const DATA: [u8; 3] = [0x3C, 0x3F, 0x3E];
+        for pin in DATA {
+            silicon::configure_pad(pin, 0, PinPull::Down);
+        }
+        time::delay_ms(1);
+        let pulled = DATA.map(|pin| u8::from(gpio::read_pin(pin)));
+        for pin in DATA {
+            silicon::configure_pad(pin, 0, PinPull::None);
+        }
+        io_local_hal::log_println!(
+            "[DISP] data pins 3C 3F 3E pulled down read {} {} {}; board rails 0D 1A 1B (set/reads):{}",
+            pulled[0],
+            pulled[1],
+            pulled[2],
+            PinLevels(&[0x0D, 0x1A, 0x1B]),
+        );
+    }
+
+    /// A board measured as version 2 or under is read through other pins. The measure rests on the
+    /// PMU, so before the panels are given up they are asked once more the way version 3 is, by the
+    /// same steps. Only if both then answer is the board taken for a 3.
+    fn read_ids_as_board_3(&mut self, left: u8, right: u8) -> (u8, u8) {
+        let measured = self.board;
+        self.board.version = 3;
+        silicon::configure_pad(pins::PANEL_CS_RIGHT, 0, PinPull::Up);
+        gpio::set_output(pins::PANEL_CS_RIGHT, true);
+        silicon::enable_display_spi_controller();
+        silicon::configure_display_qspi_pads(3);
+        let ids = (
+            self.read_panel_reg(Eye::Left, PANEL_REG_SILICON_ID),
+            self.read_panel_reg(Eye::Right, PANEL_REG_SILICON_ID),
+        );
+        io_local_hal::log_println!(
+            "[DISP] asked again as board 3 (measured {}): L={:02X} R={:02X}",
+            measured.as_i8(),
+            ids.0,
+            ids.1
+        );
+        if ids == (PANEL_SILICON_ID, PANEL_SILICON_ID) {
+            self.info.board_version = 3;
+            ids
+        } else {
+            self.board = measured;
+            (left, right)
+        }
     }
 
     /// Safely power down both panels following `display.md` §3 exact shutdown order:
@@ -1523,6 +1618,21 @@ impl DisplayController {
 // ============================================================================
 // Low-Level Bus, LCDC Init, SPI Read, MAX77713, and Factory Geometry Helpers
 // ============================================================================
+
+/// For each pin what it is set to and what it reads, as ` 1/1`; `i` in place of the first if it
+/// is no output.
+struct PinLevels<'a>(&'a [u8]);
+
+impl core::fmt::Display for PinLevels<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for &pin in self.0 {
+            let (out, high) = gpio::read_dir_out(pin);
+            let set = if !out { 'i' } else if high { '1' } else { '0' };
+            write!(f, " {}/{}", set, u8::from(gpio::read_pin(pin)))?;
+        }
+        Ok(())
+    }
+}
 
 /// Which register writes a panel may ever be sent (`display.md` §2).
 fn panel_write_allowed(left: bool, right: bool, reg: u8, value: u8) -> bool {

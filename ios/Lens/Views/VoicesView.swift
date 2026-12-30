@@ -20,7 +20,7 @@ struct VoicesView: View {
                     Panel {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Not set up").font(Theme.label).foregroundStyle(.white)
-                            Text("Voice matching is not set up on your desktop. Install the voice models there and this screen fills in.")
+                            Text("Voice matching is not set up on your relay. Install the voice models there and this screen fills in.")
                                 .font(.footnote).foregroundStyle(Theme.dim)
                         }
                     }
@@ -38,18 +38,18 @@ struct VoicesView: View {
                 Panel {
                     HStack(spacing: 14) {
                         ProgressView().tint(Theme.signal)
-                        Text("Asking your desktop").foregroundStyle(.white)
+                        Text("Asking your relay").foregroundStyle(.white)
                     }
                 }
             }
 
-            Label("Voiceprints stay on your desktop.", systemImage: "lock")
+            Label("Voiceprints stay on your own computer.", systemImage: "lock")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6).padding(.top, 4)
         }
         .navigationTitle("Voices")
         .navigationDestination(item: $opened) { VoiceDetailView(id: $0.id, first: $0) }
         .sheet(item: $teaching) { VoiceSampleSheet(target: $0).environment(\.foldSide, .whole) }
-        .refreshable { await book.load() }
+        .refreshable { await Task { await book.load() }.value }
         .task {
             await book.load()
             #if DEBUG
@@ -374,7 +374,7 @@ struct VoiceDetailView: View {
                 await book.load()
                 if leave { dismiss() }
             } catch {
-                problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+                problem = RelayCall.problem(error)
             }
         }
     }
@@ -446,7 +446,7 @@ struct VoiceSampleSheet: View {
                     }
                     .buttonStyle(SignalButton())
                     .disabled(phase == .starting || typed.isEmpty)
-                    Text("Half a minute, in an ordinary speaking voice, with the phone where it usually is. The audio goes to your desktop and is not kept.")
+                    Text("Half a minute, in an ordinary speaking voice, with the phone where it usually is. The audio goes to your relay and is not kept.")
                         .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
                 case .recording:
                     // The stop is above the passage, so it stays in reach however long the words run.
@@ -461,7 +461,7 @@ struct VoiceSampleSheet: View {
                     Panel {
                         HStack(spacing: 14) {
                             ProgressView().tint(Theme.signal)
-                            Text("Your desktop is learning the voice").foregroundStyle(.white)
+                            Text("Your relay is learning the voice").foregroundStyle(.white)
                         }
                     }
                 case .done(let used):
@@ -610,7 +610,7 @@ struct VoiceSampleSheet: View {
                 phase = .done(result.seconds)
             } catch {
                 guard !Task.isCancelled else { return }
-                phase = .failed((error as? RelayError)?.localizedDescription ?? error.localizedDescription)
+                phase = RelayCall.problem(error).map(Phase.failed) ?? .ready
             }
         }
     }

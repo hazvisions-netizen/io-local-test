@@ -120,6 +120,12 @@ impl Peek for Chip {
     }
 }
 
+/// All that one battery's chip holds, into the log: how many lines.
+#[inline(never)]
+pub fn battery(hub: &mut SensorHub, side: usize, name: &str) -> u32 {
+    hub.with_gauge(side, |gauge| battery_probe::read(name, gauge, |line| log_println!("{}", line)))
+}
+
 /// Each turn of the sensors task, which has the batteries' bus: the reading, if asked for.
 /// Other tasks run between its parts, the one that keeps the batteries charging among them; it
 /// is not called from here, because it writes to their chips and this only reads.
@@ -131,7 +137,7 @@ pub async fn read_if_asked(hub: &mut SensorHub) {
     let mut lines = radio_probe::read(&mut Chip, io_local_bt::hci::controller_may_be_asleep(), say);
     for (side, name) in io_local_sensors::care::SIDES.into_iter().enumerate() {
         Timer::after(Duration::from_millis(5)).await;
-        lines += hub.with_gauge(side, |gauge| battery_probe::read(name, gauge, say));
+        lines += battery(hub, side, name);
     }
     LINES.store(lines, Relaxed);
     PROBE.store(2, Relaxed);

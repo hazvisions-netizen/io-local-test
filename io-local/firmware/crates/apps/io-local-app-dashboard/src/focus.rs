@@ -138,7 +138,7 @@ pub enum Ticked<'a> {
 }
 
 /// The icon for the sky in words, as the phone's weather service says it.
-fn sky_glyph(words: &str, hour: u8) -> Glyph {
+pub(crate) fn sky_glyph(words: &str, hour: u8) -> Glyph {
     match crate::Sky::of(words, hour) {
         crate::Sky::Sun => Glyph::Sun,
         crate::Sky::Moon => Glyph::Moon,
@@ -149,7 +149,7 @@ fn sky_glyph(words: &str, hour: u8) -> Glyph {
     }
 }
 
-fn starts_with(text: &str, part: &str) -> bool {
+pub(crate) fn starts_with(text: &str, part: &str) -> bool {
     text.len() >= part.len() && text.as_bytes()[..part.len()].eq_ignore_ascii_case(part.as_bytes())
 }
 
@@ -172,7 +172,7 @@ fn minute_of(time: &str) -> Option<u16> {
 
 /// A to-do's row. The relay's word for when it is due is "overdue 2h", "3:00 PM" (today),
 /// "tmrw", "Fri" or a date.
-fn todo_row(todo: &Todo, index: usize) -> Row {
+pub(crate) fn todo_row(todo: &Todo, index: usize) -> Row {
     let mut row = Row { kind: RowKind::Todo, title: String::new(), due: String::new(), late: false, todo: Some(index as u8), done: false };
     home::plain(&todo.title, &mut row.title);
     let due = todo.due.as_str();
@@ -189,7 +189,7 @@ fn todo_row(todo: &Todo, index: usize) -> Row {
 
 /// The row for the phone's one line about the next reminder, "Next: Call the dentist \u{b7} Tue,
 /// 1:00 PM (+2)", and how many more reminders there are after it.
-fn reminder_row(line: &str, sys: &SystemSnapshot) -> Option<(Row, u8)> {
+pub(crate) fn reminder_row(line: &str, sys: &SystemSnapshot) -> Option<(Row, u8)> {
     let line = line.strip_prefix("Next: ").unwrap_or(line).trim();
     let (line, extra) = match home::cut_once(line, " (+") {
         Some((first, count)) if count.ends_with(')') => (first, count[..count.len() - 1].parse::<u8>().unwrap_or(0)),
@@ -216,6 +216,30 @@ fn reminder_row(line: &str, sys: &SystemSnapshot) -> Option<(Row, u8)> {
         _ => home::plain(if day.is_empty() { when } else { day }, &mut row.due),
     }
     Some((row, extra))
+}
+
+/// "Tea 5m": the timer that ends first, and how many more there are.
+pub(crate) fn timer_line(board: &Board) -> Option<String<32>> {
+    let (left, label, count) = board.timer(uptime_ms())?;
+    let mut words = String::<32>::new();
+    for c in label.chars().take(14) {
+        let _ = words.push(c);
+    }
+    if !words.is_empty() {
+        let _ = words.push(' ');
+    }
+    // Whole minutes, rounded up, until the last one: the resting dashboard is then drawn
+    // once a minute, timer or no timer, and each second only for the last sixty.
+    let minutes = left.div_ceil(60);
+    let _ = match (left > 60, minutes / 60) {
+        (false, _) => write!(words, "0:{:02}", left),
+        (true, 0) => write!(words, "{}m", minutes),
+        (true, hours) => write!(words, "{}h{:02}", hours, minutes % 60),
+    };
+    if count > 1 {
+        let _ = write!(words, " +{}", count - 1);
+    }
+    Some(words)
 }
 
 impl Focus {
@@ -457,25 +481,7 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
     if needs && out.rule != Rule::Agent {
         let _ = out.live.push(LiveLine { icon: Glyph::Spark, words: needs_words, peak: true });
     }
-    if let Some((left, label, count)) = board.timer(uptime_ms()) {
-        let mut words = String::<32>::new();
-        for c in label.chars().take(14) {
-            let _ = words.push(c);
-        }
-        if !words.is_empty() {
-            let _ = words.push(' ');
-        }
-        // Whole minutes, rounded up, until the last one: the resting dashboard is then drawn
-        // once a minute, timer or no timer, and each second only for the last sixty.
-        let minutes = left.div_ceil(60);
-        let _ = match (left > 60, minutes / 60) {
-            (false, _) => write!(words, "0:{:02}", left),
-            (true, 0) => write!(words, "{}m", minutes),
-            (true, hours) => write!(words, "{}h{:02}", hours, minutes % 60),
-        };
-        if count > 1 {
-            let _ = write!(words, " +{}", count - 1);
-        }
+    if let Some(words) = timer_line(board) {
         let _ = out.live.push(LiveLine { icon: Glyph::Timer, words, peak: false });
     }
     let unread = board.unread();
@@ -948,6 +954,12 @@ impl TickOff {
         self.ticked = Some(TickedOff { title: todo.1.title.clone(), index: todo.0, ms: 0 });
         self.chosen = None;
         Pressed::Ticked
+    }
+
+    /// The to-do at `at` in the phone's list, ticked off from a made page.
+    pub(crate) fn tick_at(&mut self, at: u8, todos: &[Todo]) {
+        self.chosen = None;
+        self.ticked = todos.get(at as usize).map(|todo| TickedOff { title: todo.title.clone(), index: at, ms: 0 });
     }
 
     /// Go on by `dt_s`. True once the to-do that was ticked off can no longer be had back:

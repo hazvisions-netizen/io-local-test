@@ -107,6 +107,8 @@ pub enum Page {
     Answer,
     /// Right: notifications not yet read.
     Notices,
+    /// Either side: a page of the dashboard the wearer made.
+    Made,
 }
 
 impl Page {
@@ -118,6 +120,7 @@ impl Page {
             Self::Card => "Last card",
             Self::Answer => "Answer",
             Self::Notices => "New",
+            Self::Made => "My page",
         }
     }
 }

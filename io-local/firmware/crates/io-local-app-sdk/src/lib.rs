@@ -230,6 +230,19 @@ pub struct SystemSnapshot {
     /// Apps that move with the head hold still: a banner is on the display, or the display is
     /// only now coming on or changing apps. The shell keeps this; apps only read it.
     pub hold_still: bool,
+    /// The dashboard that is home: 0 the built-in one, else the slot of one made in Lens (1 to
+    /// 8); which slots are full, a bit each; and the name of the one that is home.
+    pub dashboard: u8,
+    pub dashboards: u8,
+    pub dashboard_name: String<20>,
+    /// About how many words of the graphics chip's command list what is drawn over the app will
+    /// take: a banner, a panel. The shell keeps this; apps that can leave something out read it.
+    pub words_above: u16,
+    /// How far down from the top a banner covers everything now, in pixels.
+    pub covered_px: u8,
+    /// A copy of the picture is going to the phone (`io_local_protocol::mirror`): the shell puts
+    /// a mark in the top right corner of whatever is shown.
+    pub mirroring: bool,
     /// Milliseconds of the glasses' own clock, right at each input and each tick, however long
     /// the display's loop slept before it. It comes round again after 49 days.
     pub now_ms: u32,
@@ -304,6 +317,12 @@ impl Default for SystemSnapshot {
             compass_set_up: false,
             launch_view: None,
             hold_still: false,
+            dashboard: 0,
+            dashboards: 0,
+            dashboard_name: String::new(),
+            words_above: 0,
+            covered_px: 0,
+            mirroring: false,
             now_ms: 0,
             crown_moved_ms: None,
             handoff_active: false,
@@ -405,6 +424,8 @@ pub enum SettingDelta {
     ToggleFactoryDepth,
     ToggleExtraMemory,
     SetCrownLevel(u8),
+    /// Which dashboard is home, as `SystemSnapshot::dashboard`.
+    SetDashboard(u8),
     ToggleDebugHud,
     SetDebugHud(bool),
     CycleTapSensitivity,

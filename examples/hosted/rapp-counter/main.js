@@ -4,9 +4,10 @@
 // it keeps to the parts of `rapp` that Lens has.
 var __rpkEntry = (() => {
   var r = globalThis.rapp, Column = r.Column, KeyEvent = r.KeyEvent, Space = r.Space, Text = r.Text, UIScene = r.UIScene,
-    state = r.state, timers = r.timers, appContext = r.appContext, ui = r.withUIConfigure;
+    state = r.state, timers = r.timers, storage = r.storage, appContext = r.appContext, ui = r.withUIConfigure;
   class CounterScene extends UIScene {
     count = 0;
+    kept = 0;
     seconds = 0;
     width = state(540);
     title = state("COUNTER");
@@ -14,7 +15,18 @@ var __rpkEntry = (() => {
     detail = state("Turn to count, press for zero.");
     onCreate() {
       super.onCreate();
-      timers.setInterval(() => { this.seconds += 1; this.title.set("COUNTER  " + this.seconds + " s"); }, 1000);
+      storage.get("count").then((saved) => {
+        if (typeof saved !== "number" || this.count !== 0) return;
+        this.count = this.kept = saved;
+        this.main.set(String(saved));
+      }).catch(() => {});
+      timers.setInterval(() => { this.seconds += 1; this.title.set("COUNTER  " + this.seconds + " s"); this.keep(); }, 1000);
+    }
+    // Kept for the next run. Not at every step of the crown: Lens allows 60 changes a minute.
+    keep() {
+      if (this.seconds % 2 !== 0 || this.count === this.kept) return;
+      this.kept = this.count;
+      storage.set("count", this.count).catch(() => {});
     }
     onResize(size) { super.onResize(size); this.width.set(size.width - 24); }
     onInputEvent(event) {

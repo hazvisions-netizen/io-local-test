@@ -4,7 +4,10 @@
 // and a hex digit for each four of them, the earliest in the digit's highest bit, set where it was loud.
 // It is a hint (someone close and loud is marked too), so only a sentence marked plainly one way or the other
 // is taken on it: mostly marked is the wearer's, hardly marked is not, and anything between is left to the
-// voiceprints as before.
+// voiceprints as before. How much is plain (`OWN`, `ownVerdict`) is shared with the phone: ../shared/prompts/rules.mjs.
+import { rules } from "./shared.mjs";
+
+export const { OWN, ownVerdict } = rules;
 
 const FRAME = 0.02;
 // Ten minutes of sound; nothing the phone sends is longer.
@@ -36,24 +39,6 @@ export function ownShare(marks, start = 0, end = Infinity) {
 
 // What is kept with a sentence: the fraction of its frames marked the wearer's, and how many frames that is of.
 export const owned = (share) => (share && share.frames ? { own: Math.round((share.own / share.frames) * 100) / 100, ownOf: share.frames } : {});
-
-// Measured in use: a sentence of somebody else's comes out at 0.00, the wearer's at 0.5 to 0.85 (the pauses in
-// a sentence keep it under 1), and 0.1 to 0.5 is a mix of the two. Frames are 20 ms each.
-export const OWN = {
-  wearer: 0.5,       // this much of a sentence marked, and it is the wearer's
-  other: 0.08,       // no more than this, and it is not
-  frames: 50,        // of at least this many frames (a second) either way
-  teach: 0.6,        // this much marked for the wearer's voiceprint to be learnt from it
-  teachFrames: 150,  // and at least this many frames (three seconds)
-};
-
-// Whose a sentence is by its marks (an `ownShare`): "wearer", "other", or "unsure" when it is too short or
-// neither plainly.
-export function ownVerdict(share) {
-  if (!share || !(share.frames >= OWN.frames)) return "unsure";
-  const part = share.own / share.frames;
-  return part >= OWN.wearer ? "wearer" : part <= OWN.other ? "other" : "unsure";
-}
 
 // Whether the wearer's voiceprint may be learnt from it: the wearer's, by a wider margin and longer.
 export const ownTeaches = (share) =>

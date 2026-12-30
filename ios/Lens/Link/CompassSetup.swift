@@ -207,7 +207,7 @@ enum CompassSetup {
             try await Task.sleep(for: pause)
             now = try await ask(session, nil)
         }
-        throw RNLink.Failure("The glasses did not finish measuring. Try again; if it stays like this, read their log from Maintenance.")
+        throw RNLink.Failure("The glasses did not finish measuring. Try again.")
     }
 
     /// How the turning in the hand went, in plain words.

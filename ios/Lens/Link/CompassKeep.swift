@@ -11,7 +11,7 @@ struct CompassKept: Codable, Equatable, Sendable {
 
     /// Whether these can be a calibration at all: the same limits the glasses check.
     var valid: Bool {
-        guard centre.count == 3, centre.allSatisfy({ abs($0) <= 3000 }), (200...700).contains(radius) else { return false }
+        guard centre.count == 3, centre.allSatisfy({ (-3000...3000).contains($0) }), (200...700).contains(radius) else { return false }
         guard let forward else { return true }
         guard forward.count == 3 else { return false }
         let length = forward.map { Double($0) / 1000 }.map { $0 * $0 }.reduce(0, +).squareRoot()
@@ -64,6 +64,39 @@ struct CompassKept: Codable, Equatable, Sendable {
         case let (mine?, theirs?): return near(mine, theirs)
         default: return false
         }
+    }
+}
+
+/// A `lens://compass-restore` link. Any web page or message can hold one, so nothing is replaced
+/// before the wearer has said so.
+enum CompassLink: Equatable, Sendable {
+    case calibration(CompassKept, error: Double?)
+    /// The numbers are missing, or cannot be a calibration.
+    case nonsense
+
+    /// `nil` for any other link.
+    init?(_ link: URL) {
+        guard link.scheme?.lowercased() == "lens", link.host?.lowercased() == "compass-restore" else { return nil }
+        let error = CompassKept.error(link: link)
+        let saysError = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "e" } ?? false
+        guard let kept = CompassKept(link: link), error != nil || !saysError else {
+            self = .nonsense
+            return
+        }
+        self = .calibration(kept, error: error)
+    }
+
+    static let refused = "The numbers in this link cannot be a compass set-up. Nothing was changed."
+
+    /// What is asked before `new` takes the place of `held`.
+    static func question(new: CompassKept, error: Double?, held: Bool, heldError: Double?) -> String {
+        func tenths(_ value: Int) -> String { String(format: "%.1f", Double(value) / 10) }
+        func about(_ error: Double?) -> String { error.map { String(format: ", error about %.0f\u{b0}", max(1, $0.rounded(.up))) } ?? "" }
+        let now = held
+            ? "The set-up that Lens and the glasses have now\(about(heldError)) is replaced."
+            : "Lens knows of no set-up now. If the glasses have one, it is replaced."
+        return now + " From the link: centre \(new.centre.map(tenths).joined(separator: ", ")), field \(tenths(new.radius)) \u{b5}T\(about(error))."
+            + " Wrong numbers make the compass on the glasses wrong until you set it up again. Replace it only if you know where the link comes from."
     }
 }
 

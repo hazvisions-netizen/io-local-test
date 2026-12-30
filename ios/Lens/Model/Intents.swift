@@ -72,15 +72,15 @@ struct ResumeListeningIntent: AppIntent {
 
 struct AskIntent: AppIntent {
     static let title: LocalizedStringResource = "Ask Lens"
-    static let description = IntentDescription("Asks Claude a question and gives a short answer.")
+    static let description = IntentDescription("Asks your AI provider a question and gives a short answer.")
     static let openAppWhenRun = false
 
     @Parameter(title: "Question")
     var question: String
 
     func perform() async throws -> some IntentResult & ProvidesDialog & ReturnsValue<String> {
-        guard let relay = Relay.current else { throw RelayError.badURL }
-        let answer = try await relay.ask(question)
+        guard let brain = Brain.current else { throw RelayError.badURL }
+        let answer = try await brain.ask(question)
         return .result(value: answer, dialog: "\(answer)")
     }
 }

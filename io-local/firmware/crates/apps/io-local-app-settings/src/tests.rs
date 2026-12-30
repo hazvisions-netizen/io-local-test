@@ -270,7 +270,7 @@ fn every_former_tile_has_a_row_and_there_are_three_new_ones() {
         assert!(labels.contains(&tile), "no row for the old tile {tile:?}");
     }
     let new: Vec<&&str> = labels.iter().filter(|label| !FORMER_TILES.contains(label)).collect();
-    assert_eq!(new, [&"Hold to open", &"Motion", &"Factory depth", &"Crown", &"Extra memory"]);
+    assert_eq!(new, [&"Hold to open", &"Motion", &"Factory depth", &"Crown", &"Extra memory", &"Dashboard"]);
     assert_eq!(labels.len(), SETTINGS_COUNT);
     // The first four are those of the approved mock-up, in its order.
     assert_eq!(labels[..4], ["Brightness", "Focus", "Look Around", "Sensitivity"]);
@@ -350,6 +350,29 @@ fn the_crown_row_sets_how_far_a_step_is() {
     assert_eq!(rig.asked(), None, "already at the end");
     rig.input(AppInput::CrownRotate(-5));
     assert_eq!(rig.asked(), Some(SettingDelta::SetCrownLevel(0)));
+}
+
+#[test]
+fn the_dashboard_row_goes_through_the_built_in_one_and_those_there_are() {
+    let mut rig = Rig::on(SettingRow::Dashboard);
+    assert!(rig.draw().text("Built in").is_some());
+    rig.input(AppInput::CrownPress);
+    rig.input(AppInput::CrownRotate(1));
+    assert_eq!(rig.asked(), None, "none is stored");
+    rig.sys.dashboards = 0b1000_0010;
+    rig.input(AppInput::CrownRotate(1));
+    assert_eq!(rig.asked(), Some(SettingDelta::SetDashboard(2)));
+    rig.sys.dashboard = 2;
+    rig.tick();
+    let before = rig.hash();
+    rig.sys.dashboard_name = "Focus + list".try_into().unwrap();
+    rig.tick();
+    assert_ne!(rig.hash(), before, "its name has come");
+    assert!(rig.draw().text("Focus + list").is_some());
+    rig.input(AppInput::CrownRotate(3));
+    assert_eq!(rig.asked(), Some(SettingDelta::SetDashboard(8)), "the last there is");
+    rig.input(AppInput::CrownRotate(-1));
+    assert_eq!(rig.asked(), Some(SettingDelta::SetDashboard(0)));
 }
 
 /// Was `crown_rotate_adjusts_hovered_brightness_and_parallax`: the value is opened with a
@@ -701,7 +724,7 @@ fn four_large_rows_with_the_chosen_one_in_brackets_and_its_value_at_the_right() 
         frame.text("Press: adjust  \u{b7}  press twice: back").map(|t| (t.0, t.2, t.3)),
         Some((118.0, 16, 187))
     );
-    assert_eq!(frame.text("2 of 15").map(|t| (t.0, t.2)), Some((484.0, 16)));
+    assert_eq!(frame.text("2 of 16").map(|t| (t.0, t.2)), Some((484.0, 16)));
 }
 
 #[test]

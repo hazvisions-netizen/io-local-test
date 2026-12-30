@@ -398,6 +398,19 @@ impl ToastOverlay {
     }
 
     /// Draw the banner over whatever is on the lens.
+    /// How far down from the top the banner covers the page now, with black nothing shows through.
+    pub fn covers<B: RenderBackend>(&self, painter: &StereoPainter<'_, B>) -> f32 {
+        let vis = self.visibility_01();
+        match self.active {
+            Some(ref toast) if vis > 0.005 => {
+                let measure = |text: &str| painter.measure_text(text, TOAST_TEXT_SIZE).0;
+                let lines = wrap_toast_text(toast_source(toast).2, TOAST_TEXT_W, &measure).len();
+                toast_height(lines).max(TOAST_BAND_MIN_H) * vis
+            }
+            _ => 0.0,
+        }
+    }
+
     pub fn render<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
         let Some(ref toast) = self.active else {
             return;

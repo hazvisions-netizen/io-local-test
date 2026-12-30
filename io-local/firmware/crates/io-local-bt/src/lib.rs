@@ -4,6 +4,7 @@
 //! read-only OTA preflight (`0x09`).
 
 pub mod black_box;
+pub mod ams;
 pub mod ancs;
 pub mod ble;
 pub mod bulk;

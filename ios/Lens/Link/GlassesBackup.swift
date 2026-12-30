@@ -56,9 +56,8 @@ enum GlassesBackup {
         var waiting = false
     }
 
-    /// The answer in a diagnostics frame, if it is one of the storage kinds, or the
-    /// bone-conduction microphone's test, which is asked the same way (`BoneMicTest`). The JSON
-    /// is kept as sent, so the desktop reads exactly what the glasses wrote.
+    /// The answer in a diagnostics frame, if it is one of the storage kinds, or one asked the
+    /// same way (`CompassSetup`, `ExtraMemory`). The JSON is kept as sent, so the desktop reads exactly what the glasses wrote.
     static func answer(in payload: Data) -> Answer? {
         let bytes = [UInt8](payload)
         var at = 0
@@ -86,7 +85,7 @@ enum GlassesBackup {
             default: return nil
             }
         }
-        guard let kind, (20...29).contains(kind) || kind == BoneMicTest.kind || kind == BoneMicCompare.kind || kind == CompassSetup.kind || kind == RadioCheck.kind || kind == ExtraMemory.kind else { return nil }
+        guard let kind, (20...29).contains(kind) || kind == CompassSetup.kind || kind == ExtraMemory.kind else { return nil }
         return Answer(kind: kind, json: json, data: data)
     }
 
@@ -134,7 +133,7 @@ enum GlassesBackup {
                 throw CancellationError()
             } catch {
                 // The desktop is away. What was gathered is kept and offered again.
-                if waited() { throw RNLink.Failure("Your desktop could not be reached. What was copied is kept; start again to carry on.") }
+                if waited() { throw RNLink.Failure("Your relay could not be reached. What was copied is kept; start again to carry on.") }
                 try await Task.sleep(for: pause)
                 continue
             }
@@ -211,17 +210,17 @@ struct HTTPBackupDesk: BackupDesk {
     }()
 
     func next(id: String?, answers: Data) async throws -> GlassesBackup.Step {
-        guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw RNLink.Failure("The desktop's address is not usable.") }
+        guard var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { throw RNLink.Failure("Your relay's address is not usable.") }
         parts.path = "/api/glasses-backup/next"
         parts.queryItems = [URLQueryItem(name: "n", value: String(batch))] + (id.map { [URLQueryItem(name: "id", value: $0)] } ?? [])
-        guard let url = parts.url else { throw RNLink.Failure("The desktop's address is not usable.") }
+        guard let url = parts.url else { throw RNLink.Failure("Your relay's address is not usable.") }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await Self.session.upload(for: request, from: answers)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw RNLink.Failure("The desktop did not take the backup.")
+            throw RNLink.Failure("Your relay did not take the backup.")
         }
         return try JSONDecoder().decode(GlassesBackup.Step.self, from: data)
     }

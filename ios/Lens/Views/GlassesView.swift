@@ -1,7 +1,8 @@
 import SwiftUI
+import WeatherKit
 
 /// The glasses, day to day: whether they are connected, what reaches them, and how the picture
-/// sits. Installing firmware and reading their log are under Maintenance.
+/// sits. Installing firmware and backing them up are under Maintenance.
 struct GlassesView: View {
     @Environment(GlassesLink.self) private var link
     @State private var settings = GlassesSettings()
@@ -18,7 +19,7 @@ struct GlassesView: View {
 
     /// The pages reached from here. They are named so the one that is open stays open, with
     /// whatever it is in the middle of, when the phone is folded or unfolded.
-    enum Page: Hashable { case notifications, apps, dashboards, maintenance }
+    enum Page: Hashable { case notifications, apps, dashboards, mirror, maintenance }
     @State private var path: [Page] = []
     @State private var hosted = HostedApps.shared
     @State private var dashboards = DashboardLibrary.shared
@@ -38,11 +39,13 @@ struct GlassesView: View {
                         Rule()
                         pick(.dashboards, symbol: "rectangle.3.group", title: "Dashboards", detail: dashboards.line)
                         Rule()
-                        pick(.maintenance, symbol: "wrench.and.screwdriver", title: "Maintenance", detail: "Firmware and the glasses' log")
+                        pick(.mirror, symbol: "rectangle.on.rectangle", title: "Mirror", detail: GlassesMirror.shared.on ? "On" : "Off")
+                        Rule()
+                        pick(.maintenance, symbol: "wrench.and.screwdriver", title: "Maintenance", detail: "Firmware, backup and battery")
                     }
                 }
                 .navigationTitle("Glasses")
-                .refreshable { await load() }
+                .refreshable { await Task { await load() }.value }
             }
         } main: { open in
             NavigationStack(path: $path) {
@@ -67,6 +70,11 @@ struct GlassesView: View {
                             }
                             .buttonStyle(.plain)
                             Rule()
+                            NavigationLink(value: Page.mirror) {
+                                RowLabel(symbol: "rectangle.on.rectangle", title: "Mirror", detail: GlassesMirror.shared.on ? "On" : "Off")
+                            }
+                            .buttonStyle(.plain)
+                            Rule()
                         }
                         Toggle(isOn: Binding(get: { link.confirmBeforeSending }, set: { link.confirmBeforeSending = $0 })) {
                             RowLabel(symbol: "hand.tap", title: "Press to send what I say",
@@ -79,7 +87,7 @@ struct GlassesView: View {
 
                     if !open {
                         NavigationLink(value: Page.maintenance) {
-                            Panel { RowLabel(symbol: "wrench.and.screwdriver", title: "Maintenance", detail: "Firmware and the glasses' log") }
+                            Panel { RowLabel(symbol: "wrench.and.screwdriver", title: "Maintenance", detail: "Firmware, backup and battery") }
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 10)
@@ -92,6 +100,7 @@ struct GlassesView: View {
                         case .notifications: NotificationsView()
                         case .apps: HostedAppsView()
                         case .dashboards: DashboardCreatorView()
+                        case .mirror: MirrorView()
                         case .maintenance: MaintenanceView()
                         }
                     }
@@ -111,7 +120,7 @@ struct GlassesView: View {
                     path = [.dashboards]
                 }
                 .onChange(of: link.connected) { _, _ in Task { await load() } }
-                .refreshable { await load() }
+                .refreshable { await Task { await load() }.value }
             }
         }
     }
@@ -146,6 +155,7 @@ struct GlassesView: View {
         }
 
         LensDisplay(live: link.connected, weather: weather, next: next, foot: foot)
+        if !weather.isEmpty { WeatherCredit() }
 
         Panel {
             HStack(spacing: 12) {
@@ -167,7 +177,7 @@ struct GlassesView: View {
             Rule()
             Toggle("Connect from this phone", isOn: Binding(get: { link.enabled }, set: { link.enabled = $0 }))
             if !link.enabled {
-                Text("Off: your desktop keeps the connection, and Lens changes settings through it.")
+                Text("Off: your computer keeps the connection, and Lens changes settings through it.")
                     .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 8)
             }
         }
@@ -190,7 +200,7 @@ struct GlassesView: View {
                 }
             }
             .onChange(of: spoken) { _, now in PhoneMicrophone.spokenLanguage = now }
-            Text("Any language works the pair out by itself: it learns the other person's language from what they say, or say \"in German\" to name it, and what you then say in English comes back in it. Choose a language only to always translate that one. It applies the next time you start Translate on the glasses.")
+            Text(BrainMode.isPhone ? "Pick the language the other person speaks. With \u{201C}both ways\u{201D}, what you then say in English comes back in it. What each language needs is in Settings, This phone. It applies the next time you start Translate on the glasses." : "Any language works the pair out by itself: it learns the other person's language from what they say, or say \"in German\" to name it, and what you then say in English comes back in it. Choose a language only to always translate that one. It applies the next time you start Translate on the glasses.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 8)
             Toggle("Show how to say it", isOn: $sayIt)
                 .onChange(of: sayIt) { _, now in TranslateSaid.wanted = now }
@@ -225,7 +235,7 @@ struct GlassesView: View {
 
     private var translatePicker: some View {
         Picker("Always translate", selection: $spoken) {
-            Text("Any language, both ways").tag("auto")
+            Text(BrainMode.isPhone ? "Pick a language" : "Any language, both ways").tag("auto")
             Text("English (captions)").tag("en")
             Text("German").tag("de")
             Text("German and English, both ways").tag("de-en")
@@ -316,7 +326,7 @@ struct GlassesView: View {
             .buttonStyle(SignalButton())
             .disabled(saving || settingsState == nil)
             .padding(.top, 18)
-            Text("Your desktop passes these on the next time it reaches the glasses.")
+            Text("Your computer passes these on the next time it reaches the glasses.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 10)
         }
     }
@@ -345,7 +355,7 @@ struct GlassesView: View {
             settings = state.settings
             settingsState = state
         } catch {
-            problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            problem = RelayCall.problem(error)
         }
     }
 
@@ -375,7 +385,40 @@ struct GlassesView: View {
             settings = state.settings
             settingsState = state
         } catch {
-            problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            problem = RelayCall.problem(error)
+        }
+    }
+}
+
+/// The Apple Weather mark and the link to its sources, which Apple asks for wherever its weather
+/// is shown. The glasses cannot show a mark or a link, so this stands for their dashboard too.
+private struct WeatherCredit: View {
+    @Environment(\.colorScheme) private var scheme
+    @State private var credit: WeatherAttribution?
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if let credit {
+                AsyncImage(url: scheme == .dark ? credit.combinedMarkDarkURL : credit.combinedMarkLightURL) { image in
+                    image.resizable().scaledToFit()
+                } placeholder: {
+                    Text(credit.serviceName).font(.footnote)
+                }
+                .frame(height: 14)
+                .accessibilityLabel(credit.serviceName)
+                Link("Other data sources", destination: credit.legalPageURL)
+                    .font(.footnote).underline()
+                    .frame(minHeight: 44)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .task {
+            // With no network the first time, again until it is there.
+            while credit == nil, !Task.isCancelled {
+                credit = try? await WeatherService.shared.attribution
+                if credit == nil { try? await Task.sleep(for: .seconds(30)) }
+            }
         }
     }
 }

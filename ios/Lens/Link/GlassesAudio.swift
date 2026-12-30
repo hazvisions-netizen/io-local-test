@@ -487,10 +487,10 @@ enum GlassesAudio {
     struct Listener: Sendable {
         /// Whether the glasses should be capturing now: listening is on and not paused.
         var wanted: @Sendable () async -> Bool = { true }
-        /// The battery trials the glasses are asked to run; nil says nothing about them.
-        var power: @Sendable () async -> (slowClock: Bool, radioSleep: Bool)? = { nil }
-        /// The trials for folded glasses; nil says nothing about them.
-        var folded: @Sendable () async -> (deeper: Bool, deepMinutes: Int, depth: Int, shipTest: Bool)? = { nil }
+        /// Whether the glasses' processor may go at half pace; nil says nothing about it.
+        var slowClock: @Sendable () async -> Bool? = { nil }
+        /// How folded glasses may rest; nil says nothing about it.
+        var folded: @Sendable () async -> (deeper: Bool, deepMinutes: Int, shipTest: Bool)? = { nil }
         /// Each answer about the stream.
         var status: @Sendable (Status) async -> Void = { _ in }
         /// A whole block, already on the phone's disk. `live` blocks were finished after this
@@ -539,7 +539,7 @@ enum GlassesAudio {
                 let have = boot.map { (boot: $0, below: min(memory.have.firstMissing(from: tail), live)) }
                 answer = try await session.audioStatus(
                     on: told == want ? nil : want, push: push, have: have,
-                    power: await listener.power(), folded: await listener.folded())
+                    slowClock: await listener.slowClock(), folded: await listener.folded())
                 untold = 0
             } catch let failure as RNLink.Failure where failure.message == "The glasses did not answer." && boot == nil {
                 // Never an answer about the stream: a firmware from before there was one.

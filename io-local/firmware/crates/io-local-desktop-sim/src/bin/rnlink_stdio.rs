@@ -19,6 +19,8 @@
 //! - `C <0|1>`  the phone link goes down or comes up
 //! - `S`        read the words on the lens: the open app and view, then top line, body, bottom line
 //! - `V <name>` save a picture of the lens as `$IO_LOCAL_SIM_SHOTS/<name>.png`, if that is set
+//! - `M <what>` about the mirror: `folded`, `low` (the battery), `hot`, `early` (just started) or
+//!   `fine` (none of them), and always the picture the glasses show now, two pixels to a byte
 //! - `O <0|1>`  the microphone's sound is made again: `1` as Opus, which glasses with an older
 //!   build could be asked for; `0` as ADPCM, which is all the glasses make now
 //!
@@ -750,12 +752,17 @@ impl Provider {
         let passed = self.audio_test.as_ref().is_some_and(|test| test.phase() == TestPhase::Passed);
         let (log, cache) = self.audio_log.get_or_insert_with(|| {
             let mut log = AudioLog::new(&ring);
+            // As on the glasses: the last eight blocks are the dashboards' and the settings'.
+            log.retire_from(io_local_storage::saved_log::DASH_FIRST);
             log.scan(store);
             (log, PageCache::new())
         });
         let _ = match kind {
             24 => {
-                let test = self.audio_test.get_or_insert_with(|| BlockTest::new(&ring));
+                let test = self.audio_test.get_or_insert_with(|| {
+                    let below: Vec<u16> = ring.iter().copied().filter(|&block| block < io_local_storage::saved_log::DASH_FIRST).collect();
+                    BlockTest::new(&below)
+                });
                 let mut clock = 0u64;
                 match test.step(store, &mut || {
                     clock += 400;
@@ -872,6 +879,206 @@ fn send_outbound(shell: &mut IoLocalShell, link: &mut LinkService, out: &mut imp
     }
 }
 
+/// Dashboards made in Lens, as the firmware's `dash.rs` joins them: the desk, its store in
+/// blocks 996 to 999 of the pretend chip, and the choice as saved.
+struct Dashboards {
+    desk: io_local_layout::link::Desk,
+    log: io_local_storage::dash_log::DashLog,
+    /// The chip, when the pretend one with the audio store is not there.
+    spare: SimStore,
+    saved: [u8; 2],
+    seen: u8,
+    /// The chip may not be written yet, as in the first 75 seconds.
+    early: bool,
+}
+
+impl Dashboards {
+    fn new() -> Self {
+        Self {
+            desk: io_local_layout::link::Desk::new(),
+            log: io_local_storage::dash_log::DashLog::new(),
+            spare: SimStore { nor: Vec::new(), pages: Default::default() },
+            saved: [0; 2],
+            seen: 0,
+            early: false,
+        }
+    }
+
+    fn with<R>(&mut self, store: Option<&mut SimStore>, work: impl FnOnce(&mut io_local_layout::link::Desk, &mut io_local_storage::dash_log::Shelf<'_>) -> R) -> R {
+        let reserve = io_local_storage::saved_log::Reserve { usable: [true; 4], held: [false; 4] };
+        let chip = store.unwrap_or(&mut self.spare);
+        work(&mut self.desk, &mut io_local_storage::dash_log::Shelf { log: &mut self.log, chip, reserve, scratch: &mut [0; 2048] })
+    }
+
+    /// The glasses start. `hung`: the last run ended while a made dashboard was drawn.
+    fn start(&mut self, mut store: Option<&mut SimStore>, hung: bool) -> [io_local_layout::link::Turn; 2] {
+        let _ = (io_local_app_dashboard::made::choose(None), io_local_app_dashboard::made::preview(None, 0));
+        (self.desk, self.log) = (io_local_layout::link::Desk::new(), io_local_storage::dash_log::DashLog::new());
+        let saved = self.saved;
+        let first = self.with(store.as_deref_mut(), |desk, shelf| {
+            shelf.log.mount(shelf.chip, shelf.reserve);
+            desk.start(shelf, saved, hung)
+        });
+        [first, self.with(store, |desk, shelf| desk.work(shelf).unwrap_or_default())]
+    }
+
+    fn act(&mut self, turn: io_local_layout::link::Turn, shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, link: &mut LinkService, out: &mut impl Write) {
+        use io_local_app_dashboard::made;
+        use io_local_layout::link::Show;
+        if let Some(choice) = turn.save {
+            self.saved = choice;
+        }
+        match turn.show {
+            Show::AsItIs => Ok(()),
+            Show::Preview(page) => {
+                shell.show_home(!made::previewing(), apps);
+                made::preview(Some(self.desk.held()), page)
+            }
+            Show::PreviewOver => made::preview(None, 0),
+            Show::Chosen => made::choose(Some(self.desk.held())),
+            Show::BuiltIn => made::preview(None, 0).and(made::choose(None)),
+        }
+        .expect("the desk checked it");
+        if let Some(say) = turn.say {
+            shell.on_notify_message(io_local_protocol::notify::NotifyMessage::Toast(io_local_shell::own_card_toast("Dashboard", say.words(), 8_000)));
+        }
+        if turn.tell {
+            for part in 0..2 {
+                send_dashboards(&self.desk.state(part), link, out);
+            }
+        }
+        let sys = shell.system_mut();
+        sys.dashboard = self.desk.home();
+        sys.dashboards = self.desk.state(0)[9];
+        sys.dashboard_name.clear();
+        let _ = sys.dashboard_name.push_str(self.desk.info(sys.dashboard).map_or("", |info| info.name()));
+        self.seen = sys.dashboard;
+    }
+
+    /// Everything that is to be stored or fetched, and what was chosen in the settings.
+    fn settle(&mut self, mut store: Option<&mut SimStore>, now_ms: u32, shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, link: &mut LinkService, out: &mut impl Write) {
+        if shell.system().dashboard != self.seen {
+            let turn = self.desk.choose(shell.system().dashboard).unwrap_or_default();
+            self.act(turn, shell, apps, link, out);
+        }
+        let turn = self.desk.tick(now_ms);
+        if turn != Default::default() {
+            self.act(turn, shell, apps, link, out);
+        }
+        while self.desk.waits() && !(self.early && self.desk.writes()) {
+            let turn = self.with(store.as_deref_mut(), |desk, shelf| desk.work(shelf)).unwrap_or_default();
+            self.act(turn, shell, apps, link, out);
+        }
+    }
+}
+
+/// The firmware's own mirror, fed with the pictures the shell draws. Its clock is the stand-in's,
+/// so frames are made only as `T` lets time pass, and one after a command that changed something.
+struct SimMirror {
+    mirror: Box<io_local_protocol::mirror::Mirror>,
+    picture: Vec<u8>,
+    trouble: std::string::String,
+    connected: bool,
+}
+
+impl SimMirror {
+    fn around(&self, ms: u32, shell: &IoLocalShell) -> io_local_protocol::mirror::Around {
+        io_local_protocol::mirror::Around {
+            ms,
+            settled: self.trouble != "early",
+            link: self.connected.then_some(1),
+            update: false,
+            folded: self.trouble == "folded",
+            battery: Some(if self.trouble == "low" { 14 } else { 80 }),
+            heat: self.trouble == "hot",
+            dark: !shell.should_power_display(),
+        }
+    }
+
+    fn say(&mut self, body: &[u8], link: &mut LinkService, out: &mut impl Write) {
+        let mut frame = [0u8; MAX_LINK_REPLY_BYTES];
+        let sequence = link.next_sequence();
+        if let Ok(n) = rnlink::encode_data_frame(sequence, Business::NativeAppData, false, body, &mut frame) {
+            writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+        }
+    }
+
+    /// As `message` in the firmware's `mirror.rs`.
+    fn message(&mut self, payload: &[u8], ms: u32, shell: &mut IoLocalShell, link: &mut LinkService, out: &mut impl Write) {
+        use io_local_protocol::mirror::{Ask, Why};
+        let around = self.around(ms, shell);
+        let why = match Ask::read(payload) {
+            Some(Ask::Start { minutes, fps }) => self.mirror.start(minutes, fps, &around).err(),
+            Some(Ask::Stop) => Some(Why::Asked),
+            Some(ask) => {
+                self.mirror.heard(ms);
+                if ask == Ask::Key {
+                    self.mirror.key();
+                }
+                return;
+            }
+            None => return,
+        };
+        if why.is_some() {
+            self.mirror.stop();
+        }
+        shell.system_mut().mirroring = self.mirror.is_on();
+        let state = self.mirror.state(ms, why);
+        self.say(&state, link, out);
+    }
+
+    fn draw(&mut self, shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, backend: &mut Option<io_local_desktop_sim::SoftBackend>) {
+        let backend = backend.get_or_insert_with(drawing);
+        io_local_desktop_sim::scenes::render_mono(shell, apps, backend);
+        let level = |light: u8| ((light as u16 + 8) / 17) as u8;
+        self.picture = backend.pixels().chunks_exact(2).map(|two| level(two[0]) << 4 | level(two[1])).collect();
+    }
+
+    fn step(&mut self, ms: u32, shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, backend: &mut Option<io_local_desktop_sim::SoftBackend>, link: &mut LinkService, out: &mut impl Write) {
+        use io_local_protocol::mirror::{Picture, ROW};
+        if !self.mirror.is_on() {
+            return;
+        }
+        let state = match self.mirror.look(&self.around(ms, shell)) {
+            Ok(tell) => tell.then(|| self.mirror.state(ms, None)),
+            Err(why) => Some(self.mirror.state(ms, Some(why))),
+        };
+        shell.system_mut().mirroring = self.mirror.is_on();
+        if let Some(state) = state {
+            self.say(&state, link, out);
+        }
+        if shell.should_power_display() && (shell.needs_render(apps) || self.picture.is_empty()) {
+            self.draw(shell, apps, backend);
+            self.mirror.drew();
+        }
+        if !self.picture.is_empty() && shell.should_power_display() {
+            self.mirror.make(ms, Picture { bytes: &self.picture, first: 0, stride: ROW }, || false);
+        }
+        let mut piece = [0u8; 234];
+        loop {
+            let len = self.mirror.piece(&mut piece);
+            if len == 0 {
+                break;
+            }
+            self.mirror.sent(len);
+            self.say(&piece[..len], link, out);
+        }
+    }
+}
+
+fn drawing() -> io_local_desktop_sim::SoftBackend {
+    let font = std::env::var_os("IO_LOCAL_TEST_FONT").unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into());
+    io_local_desktop_sim::SoftBackend::with_font_path(Some(std::path::Path::new(&font))).unwrap_or_else(|_| io_local_desktop_sim::SoftBackend::without_font())
+}
+
+fn send_dashboards(body: &[u8], link: &mut LinkService, out: &mut impl Write) {
+    let mut frame = [0u8; MAX_LINK_REPLY_BYTES];
+    let sequence = link.next_sequence();
+    if let Ok(n) = rnlink::encode_data_frame(sequence, Business::NativeAppData, false, body, &mut frame) {
+        writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+    }
+}
+
 /// The hosted app's screen in words: the list of apps with the chosen one marked, or the open
 /// app's texts in the order they are drawn.
 fn hosted_words(shell: &IoLocalShell, apps: &IoLocalAppSet) -> std::string::String {
@@ -940,6 +1147,9 @@ fn main() {
     // How long the glasses have been running: it moves only when `T` says time passes.
     let mut uptime_ms = 0u32;
     let mut backend = None;
+    let mut mirror = SimMirror { mirror: Box::default(), picture: Vec::new(), trouble: "fine".into(), connected: true };
+    let mut dashboards = Dashboards::new();
+    dashboards.start(provider.store.as_mut(), false);
 
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
@@ -996,6 +1206,21 @@ fn main() {
                             if let Ok(message) = SystemMessage::decode(payload.as_slice()) {
                                 shell.on_system_message(message, &mut apps);
                             }
+                        }
+                        Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) if payload.as_slice().starts_with(&io_local_layout::link::HEAD) => {
+                            if let [_, _, io_local_layout::link::LIST, part, ..] = *payload.as_slice() {
+                                send_dashboards(&dashboards.desk.state(part), &mut link, &mut out);
+                            } else {
+                                let (answer, turn) = dashboards.desk.take(payload.as_slice(), uptime_ms);
+                                if let Some(answer) = answer {
+                                    send_dashboards(&answer.encode(), &mut link, &mut out);
+                                }
+                                dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
+                                dashboards.settle(provider.store.as_mut(), uptime_ms, &mut shell, &mut apps, &mut link, &mut out);
+                            }
+                        }
+                        Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) if payload.as_slice().starts_with(&io_local_protocol::mirror::HEAD) => {
+                            mirror.message(payload.as_slice(), uptime_ms.wrapping_add(100_000), &mut shell, &mut link, &mut out);
                         }
                         Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) => {
                             if let Ok(message) = io_local_protocol::AppPayload::decode(payload.as_slice()) {
@@ -1124,12 +1349,58 @@ fn main() {
                         }));
                     }
                     shell.tick(step as f32 / 1000.0, &mut apps);
+                    mirror.step(uptime_ms.wrapping_add(100_000), &mut shell, &mut apps, &mut backend, &mut link, &mut out);
                     left -= step;
                 }
+                dashboards.settle(provider.store.as_mut(), uptime_ms, &mut shell, &mut apps, &mut link, &mut out);
                 send_outbound(&mut shell, &mut link, &mut out);
             }
             "C" => {
                 shell.system_mut().ble_connected = rest.trim() == "1";
+                mirror.connected = rest.trim() == "1";
+                if rest.trim() != "1" {
+                    let turn = dashboards.desk.link_lost();
+                    dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
+                }
+            }
+            // About dashboards made in Lens: the glasses start again ("start"; "hung", the last run
+            // ended while one was drawn), the crown is held as the temples open ("held"), frames
+            // take too long ("slow") or no time ("drawn"), the chip may not be written yet ("early") or may
+            // again ("late"), the next in the settings ("next"); and always, how things stand.
+            "D" => {
+                use io_local_app_dashboard::made;
+                match rest.trim() {
+                    word @ ("start" | "hung") => {
+                        for turn in dashboards.start(provider.store.as_mut(), word == "hung") {
+                            dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
+                        }
+                    }
+                    "held" => {
+                        let turn = dashboards.desk.built_in_for_now();
+                        dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
+                    }
+                    word @ ("slow" | "drawn") => {
+                        for _ in 0..5 {
+                            let turn = dashboards.desk.drew(if word == "slow" { 90 } else { 10 }, uptime_ms);
+                            dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
+                        }
+                    }
+                    "early" => dashboards.early = true,
+                    "late" => dashboards.early = false,
+                    "next" => shell.system_mut().dashboard = dashboards.desk.next(),
+                    _ => {}
+                }
+                dashboards.settle(provider.store.as_mut(), uptime_ms, &mut shell, &mut apps, &mut link, &mut out);
+                let text = format!(
+                    "home={} name={} preview={} saved={},{} banner={}",
+                    if made::chosen() { "made" } else { "built in" },
+                    made::name(),
+                    made::previewing() as u8,
+                    dashboards.saved[0],
+                    dashboards.saved[1],
+                    shell.toast().active_toast().filter(|_| shell.toast().is_presenting()).map_or("", |toast| toast.preview.as_str()),
+                );
+                writeln!(out, "D {}", hex(text.as_bytes())).unwrap();
             }
             "S" => {
                 let app = shell.active_app();
@@ -1192,15 +1463,19 @@ fn main() {
                 text.push_str(&screen.footer);
                 writeln!(out, "S {}", hex(text.as_bytes())).unwrap();
             }
+            "M" => {
+                if !rest.trim().is_empty() {
+                    mirror.trouble = rest.trim().into();
+                }
+                mirror.draw(&mut shell, &mut apps, &mut backend);
+                // Drawn here, so it is not drawn again: the mirror has to be told.
+                mirror.mirror.drew();
+                writeln!(out, "M {}", hex(&mirror.picture)).unwrap();
+            }
             "V" => {
                 if let Some(folder) = std::env::var_os("IO_LOCAL_SIM_SHOTS") {
                     use io_local_desktop_sim::png_out::{WAVEGUIDE_H, WAVEGUIDE_W, write_waveguide_png};
-                    let font = std::env::var_os("IO_LOCAL_TEST_FONT")
-                        .unwrap_or_else(|| "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc".into());
-                    let backend = backend.get_or_insert_with(|| {
-                        io_local_desktop_sim::soft_backend::SoftBackend::with_font_path(Some(std::path::Path::new(&font)))
-                            .unwrap_or_else(|_| io_local_desktop_sim::soft_backend::SoftBackend::without_font())
-                    });
+                    let backend = backend.get_or_insert_with(drawing);
                     io_local_desktop_sim::scenes::render_mono(&mut shell, &mut apps, backend);
                     let name: std::string::String = rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
                     let path = std::path::Path::new(&folder).join(format!("{name}.png"));

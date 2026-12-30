@@ -2,8 +2,14 @@ import CryptoKit
 import SwiftUI
 import UIKit
 
-/// The desktop relay, as the glasses bridge needs it.
+/// What thinks for Lens, as the glasses bridge needs it: the desktop relay, or this phone, which has no agents.
 struct RelayBackend: GlassesBackend {
+    private var brain: any LensBrain {
+        get throws {
+            guard let brain = Brain.current else { throw RelayError.badURL }
+            return brain
+        }
+    }
     private var relay: Relay {
         get throws {
             guard let relay = Relay.current else { throw RelayError.badURL }
@@ -12,21 +18,24 @@ struct RelayBackend: GlassesBackend {
     }
 
     func glance() async throws -> GlanceFeed {
-        let feed = try await relay.glance()
+        let feed = try await brain.glance()
         // Asked for from the desktop, so a fault can be looked into without a tap on the phone.
         if feed.wantLog == true { await GlassesLink.shared.sendLogWhenAsked() }
         return feed
     }
-    func agents() async throws -> [AgentInfo] { try await relay.agents() }
-    func recent() async throws -> [RecentMeeting] { try await relay.recent() }
-    func todoDone(title: String) async throws { try await relay.todoDone(title) }
+    func agents() async throws -> [AgentInfo] { try await brain.agents() }
+    func recent() async throws -> [RecentMeeting] { try await brain.recent() }
+    func todoDone(title: String) async throws { try await brain.todoDone(title) }
     func agentSummary(pane: String) async throws -> AgentSummary { try await relay.agentSummary(pane) }
     func agentAnswer(pane: String, choice: String, mark: String) async throws {
         try await relay.agentAnswer(pane, choice: choice, mark: mark)
     }
     func agentOutput(pane: String) async throws -> String { try await relay.agentOutput(pane) }
     func agentPrompt(pane: String, text: String) async throws { try await relay.agentPrompt(pane, text) }
-    func ask(_ question: String) async throws -> String { try await relay.ask(question) }
+    func ask(_ question: String) async throws -> String {
+        // On the lens there is room for a few words of what went wrong.
+        do { return try await brain.ask(question) } catch let error as AIError { throw RNLink.Failure(error.lens) }
+    }
 }
 
 /// Keeps Lens connected to the glasses over Bluetooth and feeds their dashboard, with no other app
@@ -101,7 +110,7 @@ final class GlassesLink {
         Task {
             defer { sendingLog = false }
             LinkJournal.note("the desktop asked for the glasses' log")
-            _ = try? await sendLog()
+            try? await sendLog()
         }
     }
 
@@ -131,16 +140,21 @@ final class GlassesLink {
     }
 
     /// After each connection: the glasses keep sound unless that was switched off in
-    /// Maintenance. They refuse in their first 75 seconds and during an update, so it is
+    /// Maintenance. Glasses that never did are not touched before the question was answered. They refuse in their first 75 seconds and during an update, so it is
     /// tried a few times while this connection lasts.
+    /// Only once listening has been agreed to; `listeningAgreed` comes back here then.
     private func keepSoundByDefault(_ session: GlassesSession) {
         keepDefault?.cancel()
+        guard ListeningConsent.agreed() else { return }
         keepDefault = Task { [weak self] in
             for attempt in 0..<5 {
                 if attempt > 0 { try? await Task.sleep(for: .seconds(45)) }
                 guard !Task.isCancelled, let self, self.session === session else { return }
                 switch await GlassesStorage.keepByDefault(session) {
                 case .alreadyOn, .leftOff:
+                    return
+                case .notAgreed:
+                    if !UserDefaults.standard.bool(forKey: GlassesStorage.areaAskedKey) { FirstQuestions.shared.askArea() }
                     return
                 case .switchedOn:
                     LinkJournal.note("the glasses now keep sound on their own storage (switched on by default)")
@@ -152,39 +166,19 @@ final class GlassesLink {
         }
     }
 
+    /// Listening was agreed to just now: what waited for that at the connection.
+    func listeningAgreed() {
+        if let session { keepSoundByDefault(session) }
+    }
+
+    /// Agreed just now that the glasses may take the maker's data area.
+    func areaAgreed() {
+        if let session { keepSoundByDefault(session) }
+    }
+
     /// Erase the sound the glasses are holding for when the phone comes back.
     func forgetStoredSound() async throws {
         try await GlassesStorage.forget(live())
-    }
-
-    /// The ten-second test of the glasses' bone-conduction microphone (`BoneMicTest`).
-    /// `progress` gets each step as the glasses report it. Normal listening stops on the
-    /// glasses for those seconds and starts again by itself.
-    func testBoneMic(progress: @escaping @Sendable (BoneMicTest.State) -> Void) async throws -> BoneMicTest.State {
-        try await BoneMicTest.run(live(), progress: progress)
-    }
-
-    /// The ten-second test of the bone-conduction and left microphones together (`BoneMicCompare`).
-    func compareBoneMic(progress: @escaping @Sendable (BoneMicCompare.State) -> Void) async throws -> BoneMicCompare.State {
-        try await BoneMicCompare.run(live(), progress: progress)
-    }
-
-    /// How the glasses' radio trials stand (`RadioCheck`); choosing one; restarting to use it.
-    func radioState() async throws -> RadioCheck.State {
-        try await RadioCheck.ask(live())
-    }
-
-    func chooseRadio(_ trial: RadioCheck.Trials, _ on: Bool) async throws -> RadioCheck.State {
-        try await RadioCheck.choose(live(), trial, on)
-    }
-
-    func restartForRadio() async throws {
-        _ = try await RadioCheck.restart(live())
-    }
-
-    /// Have the glasses read their radio and battery values into their own log (`RadioCheck`).
-    func readRadioAndBattery() async throws -> RadioCheck.State {
-        try await RadioCheck.read(live())
     }
 
     /// The trial of the glasses' extra memory (`ExtraMemory`): how it stands; one step of it, to
@@ -216,16 +210,9 @@ final class GlassesLink {
     }
 
     /// Fetch the glasses' own log and hand it to the desktop, for working out what went wrong.
-    /// Returns how many bytes were sent.
-    func sendLog() async throws -> (sent: Bool, bluetooth: String) {
+    func sendLog() async throws {
         let log = try await live().log()
-        // The Bluetooth lines are shown here as well, newest last, in case the desktop is not reachable.
-        let lines = String(decoding: log, as: UTF8.self).split(separator: "\n")
-            // Reading the log writes a line to it for every piece read; those are left out.
-            .filter { ($0.contains("[BT]") || $0.contains("[BLE]")) && !$0.contains("diag served") }.suffix(60)
-        let sent = (try? await Relay.current?.saveGlassesLog(log)) != nil
-        let phone = LinkJournal.text
-        return (sent, lines.joined(separator: "\n") + (phone.isEmpty ? "" : "\n\nThis phone's side:\n" + phone))
+        _ = try? await Relay.current?.saveGlassesLog(log)
     }
 
     /// Which apps' phone notifications the glasses show. Kept here; the glasses are told again
@@ -358,6 +345,7 @@ final class GlassesLink {
                 self.bridge = nil
                 GlassesEars.shared.disconnected()
                 HostedApps.shared.disconnected()
+                GlassesMirror.shared.disconnected()
             }
             let level = UIDevice.current.batteryLevel
             let charging = [.charging, .full].contains(UIDevice.current.batteryState)
@@ -393,19 +381,29 @@ final class GlassesLink {
         keepSoundByDefault(session)
         CompassKeeper.shared.glassesConnected()
         HostedApps.shared.connected(session)
+        GlassesDashboards.shared.connected(session)
+        GlassesMirror.shared.connected(session)
     }
 
     // MARK: Settings, straight to the glasses
 
-    /// Send the desktop's io-local build to the glasses over this connection. They check it, write
-    /// it and restart; the connection ends there and Lens finds them again by itself.
-    func install(_ offer: Relay.IoLocalUpdate, progress: @escaping @Sendable (Double) -> Void) async throws {
-        guard let relay = Relay.current else { throw RelayError.badURL }
+    /// Send an io-local build to the glasses over this connection: the desktop's, or with `published` that
+    /// release from GitHub. They check it, write it and restart; the connection ends there and Lens
+    /// finds them again by itself.
+    func install(_ offer: Relay.IoLocalUpdate, published: PublishedRelease? = nil, progress: @escaping @Sendable (Double) -> Void) async throws {
+        let relay = Relay.current
+        guard published != nil || relay != nil else { throw RelayError.badURL }
         let session = try live()
-        let payload = try await relay.ioLocalPayload()
+        let payload: Data
+        if let published {
+            payload = try await PublishedReleases().piece(.payload, of: published)
+        } else {
+            guard let relay else { throw RelayError.badURL }
+            payload = try await relay.ioLocalPayload()
+        }
         let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         guard payload.count == offer.size, hash == offer.sha256 else {
-            throw RNLink.Failure("The update changed on the desktop while it was being fetched. Check again.")
+            throw RNLink.Failure("The update changed on your relay while it was being fetched. Check again.")
         }
         LinkJournal.note("sending \(offer.version) to the glasses")
         try await session.install(payload, crc32: offer.crc32, sha256: offer.sha256, progress: progress)

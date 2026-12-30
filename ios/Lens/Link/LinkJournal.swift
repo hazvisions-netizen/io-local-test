@@ -49,7 +49,4 @@ enum LinkJournal {
         defer { lock.unlock() }
         return lines.suffix(count).joined(separator: "\n")
     }
-
-    /// The last few lines, for showing on the phone.
-    static var text: String { recent(20) }
 }

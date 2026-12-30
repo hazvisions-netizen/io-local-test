@@ -25,11 +25,14 @@
 //! - [`APP_TAG_MUSIC`] = `0x02` (`music::MusicMessage`: `0x01` Meta, `0x02` LyricLine, `0x03` ClearLyrics, `0x04` Control, `0x05` StyleConfig)
 //! - [`APP_TAG_READER`] = `0x03` (`reader::ReaderMessage`: `0x01` Meta, `0x02` Chunk, `0x03` Progress, `0x04` RequestChunk)
 //! - [`APP_TAG_HOSTED`] = `0x04` (`hosted::HostedMessage` in, `hosted::HostedReply` out: apps that run on the phone)
+//! - `0x05`: dashboards made in Lens (`io_local_layout::link`)
+//! - `0x06`: a copy of the picture for the phone ([`mirror`])
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 pub mod hosted;
+pub mod mirror;
 pub mod music;
 pub mod nav;
 pub mod notify;

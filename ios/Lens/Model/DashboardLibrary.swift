@@ -19,8 +19,7 @@ final class DashboardLibrary {
     /// The page asked for a file to be chosen.
     var choosing = false
 
-    /// The link to the glasses goes here once the firmware can show a dashboard.
-    @ObservationIgnored var glasses: any DashboardGlasses = NoCustomDashboards()
+    @ObservationIgnored private let glasses = GlassesDashboards.shared
     @ObservationIgnored private var chosen: CheckedContinuation<String?, any Error>?
     @ObservationIgnored private let files = Result { try DashboardFiles(folder: URL.applicationSupportDirectory.appending(path: "Dashboards", directoryHint: .isDirectory)) }
 
@@ -58,7 +57,7 @@ final class DashboardLibrary {
             return value
         }
         switch try text("do") {
-        case "ready": return ["preview": await glasses.canPreview()]
+        case "ready": return ["preview": glasses.canPreview]
         case "list": return files.list().map { ["id": $0.id, "name": $0.name, "text": $0.text] }
         case "load": return try files.load(text("id"))
         case "save": return try files.save(ask["id"] as? String, text: text("text"))
@@ -82,11 +81,11 @@ final class DashboardLibrary {
             sharing = file
         case "send":
             let layout = try DashboardFiles.layout(text("bytes"))
-            do { try await glasses.use(layout, name: text("name")) } catch { return ["shown": false, "message": error.localizedDescription] }
-            return ["shown": true, "message": ""]
+            // A place is chosen in a sheet, which also says how it went; without a word it was closed.
+            do { return ["shown": try await glasses.send(layout, name: text("name")), "message": ""] } catch { return ["shown": false, "message": error.localizedDescription] }
         case "preview":
             let layout = try DashboardFiles.layout(text("bytes"))
-            do { try await glasses.preview(layout) } catch { return ["shown": false, "message": error.localizedDescription] }
+            do { try await glasses.preview(layout, page: ask["page"] as? Int ?? 0) } catch { return ["shown": false, "message": error.localizedDescription] }
             return ["shown": true, "message": ""]
         default: throw DashboardFiles.Problem(words: "The page asked for something Lens does not know.")
         }
@@ -120,9 +119,9 @@ final class DashboardLibrary {
             return ["t": minute(start), "end": calendar.isDate(end, inSameDayAs: now) ? minute(end) : 1439, "title": event.title]
         }
 
-        guard let relay = Relay.current else { return day }
-        async let glance = try? relay.glance()
-        async let agents = try? relay.agents()
+        guard let brain = Brain.current else { return day }
+        async let glance = try? brain.glance()
+        async let agents = try? brain.agents()
         if let glance = await glance {
             day["todos"] = (glance.todos ?? []).map { ["title": $0.title, "due": ($0.dueShort ?? "").replacingOccurrences(of: "overdue", with: "late"), "late": $0.dueShort?.hasPrefix("overdue") == true] as [String: Any] }
             if let title = glance.nextReminder, !title.isEmpty { day["rem"] = ["title": title] }

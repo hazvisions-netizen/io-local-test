@@ -25,7 +25,7 @@ final class VoiceBook {
     /// Why only named voices cannot be asked for, or nil when it can or nobody knows yet.
     var cannotFilter: String? {
         guard let list else { return nil }
-        if !list.ready { return "Voice matching is not set up on your desktop." }
+        if !list.ready { return "Voice matching is not set up on your relay." }
         if !list.voices.contains(where: \.known) { return "No voice has a name yet. Teach yours under Voices first." }
         return nil
     }
@@ -38,14 +38,14 @@ final class VoiceBook {
             return
         }
         #endif
+        problem = nil
         do {
             guard let relay = Relay.current else { throw RelayError.badURL }
             list = try await relay.voices()
-            problem = nil
         } catch RelayError.server(404, _) {
-            problem = "The relay on your desktop does not do voices yet. Update it, then try again."
+            problem = "Your relay does not do voices yet. Update it, then try again."
         } catch {
-            problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            problem = RelayCall.problem(error)
         }
     }
 

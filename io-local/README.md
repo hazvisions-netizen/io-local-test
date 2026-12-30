@@ -19,7 +19,7 @@ another pair or on another stock version.
   again.
 - Do not let RayNeo's app update or downgrade the stock firmware while io-local is installed. The
   switcher and the package are made for 1.0.8.22 only. A stock update can write over them.
-- Lens switches on sound-keeping the first time it connects. This erases the start of the file
+- When Lens connects, it asks if the glasses may keep sound. A yes erases the start of the file
   system that the stock firmware uses for its data. You cannot undo this. The stock code shows that
   stock makes a new, empty file system if it runs again. See "Sound and settings on the storage
   chip".
@@ -60,6 +60,26 @@ While a route runs, the dashboard shows the next turn, a small map and the time 
 walk, and the compass is set up, an arrow shows the way to walk and turns with your head. Lens plans
 routes for cars only, so the route can be wrong for a walk.
 
+### Your own dashboards
+
+Design a dashboard in Lens and send it to the glasses. The glasses keep up to eight, in blocks 996 to
+999 of the storage chip. They draw them themselves, so they work without the phone. Choose one in
+Settings, Dashboard, or in Lens. The built-in dashboard is always there and you cannot delete it.
+
+While you design, the glasses show what you make and store nothing. The preview ends when you leave
+the page, when the link drops, or after a minute without a message from Lens.
+
+The glasses go back to the built-in dashboard, and say so, in these cases:
+
+- The stored dashboard is damaged or does not pass the check.
+- Putting its picture together takes over 60 ms, five times running.
+- The glasses restarted while they drew it, or restarted before it had been in use for 30 seconds.
+- You hold the crown while you open the temples. This lasts until the next start.
+
+The microphone, pause and battery signs are drawn last on every page. A dashboard cannot cover them.
+The format is in [creator/FORMAT.md](../creator/FORMAT.md). The parser is in
+`firmware/crates/io-local-layout`, and the drawing is in `io-local-app-dashboard/src/made`.
+
 ### Settings on the glasses
 
 | Setting | What it does | As it comes |
@@ -73,6 +93,7 @@ routes for cars only, so the route can be wrong for a walk.
 | Factory depth | Uses the picture position that the factory stored for each eye. On my pair the picture then looks farther away. | Off |
 | Crown | Light, Medium or Firm. A firmer crown needs a larger turn for each step. | Medium |
 | Extra memory | Keeps the clock of the extra memory on while the glasses are open. It costs about 2 mA. | On |
+| Dashboard | The built-in dashboard, or one that you made in Lens. | Built in |
 | About | The battery, the version and the state of the compass. | |
 | Roll Back | Goes back to the stock firmware. Press, turn to "Roll back", and press again. | |
 
@@ -186,6 +207,25 @@ on the storage chip, not more than once a minute. The next start writes them in 
 lines. To read the log, use "Read the glasses' log" in Maintenance. The recovery and the record are
 new, and I have no proof yet that they work on the glasses.
 
+## Mirror
+
+The glasses can send a copy of what they show, so that you can watch it on your iPhone or computer and
+make a video of it. It is off. You switch it on in Lens for 2, 5 or 15 minutes. Nothing on the glasses
+can start it. While it is on, a ring with a dot is in the top right corner.
+
+It ends by itself when the time is up, when you fold the glasses, when the phone is gone, when Lens does
+not answer for 16 seconds, under 15 percent battery, and when the glasses get too warm or too cold. It
+does not start in the first 75 seconds or during an update.
+
+The picture is one eye, 540 x 220 with 16 levels. Only rows that changed are sent, and all of them every
+five seconds. Sound from the microphone always goes first. If the link is slow you get fewer pictures,
+not late ones. Lens asks for 5 pictures a second at most. I expect that for the menu and for small
+changes, and about 3 a second when a full home page changes all at once. That is an estimate from the
+sizes. The log has the real numbers in its `[MIRROR]` lines.
+
+It costs battery, because the radio is busy. I have not measured how much. It has run only in the
+simulator so far, not on the glasses.
+
 ## Hosted apps
 
 A hosted app is a script in an `.rpk` file. It runs on the phone, inside Lens. The glasses draw what
@@ -263,7 +303,7 @@ export IO_LOCAL_TEST_FONT=/usr/share/fonts/noto/NotoSans-Regular.ttf
 cargo test --target x86_64-unknown-linux-gnu -p io-local-ui -p io-local-protocol -p io-local-shell \
   -p io-local-desktop-sim -p io-local-bt -p io-local-app-dashboard -p io-local-app-hub -p io-local-app-sdk \
   -p io-local-app-nav -p io-local-app-reader -p io-local-app-settings -p io-local-sensors -p io-local-hal \
-  -p io-local-celt -p io-local-imu -p io-local-app-hosted
+  -p io-local-celt -p io-local-imu -p io-local-app-hosted -p io-local-layout
 
 # Run this one alone. Its features clash with the others in one command.
 cargo test --target x86_64-unknown-linux-gnu -p io-local-storage
@@ -290,7 +330,8 @@ the real microphone.
 
 `cargo run --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin dashboard_png -- <dir>`
 draws the views of the dashboard to PNG files with the simulator's renderer. `--bin menu_png --
-<dir>` draws the menu and the settings.
+<dir>` draws the menu and the settings. `--bin made_png -- <dir> creator/test/golden.json --font
+<file.ttf>` draws the nine templates of the dashboard creator.
 
 `test_mux_10822.py` checks every boot decision (pending install, confirmed install, spent latch,
 crash marker, missing or damaged payload, latch that does not stick, stuck flash controller) and
@@ -300,8 +341,12 @@ the switcher agrees with itself. They do not show that the real chip agrees.
 
 ## First install
 
-There are two ways. Both send the same package to glasses that run stock 1.0.8.22, and in both you
-type the start of the package hash to confirm.
+**Do not let RayNeo's app update the glasses before you install.** io-local is made for RayNeo's version
+1.0.8.22. If the app offers a newer version, do not take it. From a newer version the install is only a
+trial, and there may be no way back if it goes wrong.
+
+There are three ways. All send the same files to glasses that run stock 1.0.8.22, and in all of them you
+type the start of a hash to confirm.
 
 Before you install, make sure of these things:
 
@@ -310,9 +355,17 @@ Before you install, make sure of these things:
 - The battery is at 50% or more.
 - The RayNeo app is closed on the phone. Keep it installed for recovery.
 
-From Lens: open Glasses, turn on "Connect from this phone", then open Maintenance, "Install from the
-stock firmware". "Download and check" writes nothing. The relay must have the candidate that you
-built.
+From the iPhone alone, with no relay address in Lens: open Glasses, Maintenance, "Install from the stock
+firmware". Lens asks the glasses what they run, gets io-local from the releases on GitHub and checks its
+signature. RayNeo's own file for 1.0.8.22 is not part of a release. Lens says how it gets it, or asks you
+to choose your copy, and takes only the original. Then it makes the package on the phone and audits it
+as the script above does. Nothing is written before you confirm, and Lens keeps none of these files. I
+have not yet seen this way work on real glasses. On glasses with a newer 1.0 version Lens offers it as a
+trial, after a warning. It refuses older and unknown versions.
+
+From Lens with a relay: open Glasses, turn on "Connect from this phone", then open Maintenance, "Install
+from the stock firmware". "Download and check" writes nothing. The relay must have the candidate that
+you built.
 
 From a Linux desktop with Bluetooth: turn off "Connect from this phone" in Lens first.
 
@@ -364,6 +417,8 @@ Built and tested on a computer, but not proven on the glasses:
 - The answers to the charging case.
 - The recovery of the link and the record of the last events.
 - The levels of the crown and the stop at the end of a page. They are new.
+- Dashboards made in Lens: the preview, the store in blocks 996 to 999, and every way back to the
+  built-in one.
 - Hosted apps on the real glasses, and their effect on the battery.
 - The setting Extra memory, and step 5 of its trial.
 - Deep sleep with the clock stopped, and ship mode.

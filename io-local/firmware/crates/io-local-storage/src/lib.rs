@@ -19,6 +19,7 @@
 pub mod audio_log;
 pub mod backup;
 pub mod bbt;
+pub mod dash_log;
 pub mod factory;
 pub mod guard;
 pub mod lfs_ro;

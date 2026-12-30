@@ -40,18 +40,14 @@ final class MeetingRecorder {
     /// Seconds of audio per piece. Shorter means the transcript appears sooner; longer transcribes better.
     static let pieceSeconds: UInt64 = 15
 
-    private struct Piece {
-        let url: URL
-        let seq: Int
-        var tries = 0
-    }
-
     /// The piece being gathered: what the glasses heard since the last one ended, at
     /// `GlassesAudio.rate`, and whether any of it is sound and not only the quiet between.
     private var gathered: [Int16] = []
     private var spoken = false
     private var seq = 0
-    private var queue: [Piece] = []
+    private let queue = PieceQueue()
+    /// What `problem` says while pieces wait for the relay; it goes when one has got through.
+    private var waitingProblem: String?
     private var rotation: Task<Void, Never>?
     private var pump: Task<Void, Never>?
     private var meter: Task<Void, Never>?
@@ -95,11 +91,17 @@ final class MeetingRecorder {
     /// what is heard is kept for the day. Called when Lens opens, when the switch goes on, when a
     /// meeting ends, and again a minute after a start that failed, so it never stays off by accident.
     func keepListening() {
-        guard ProactiveCards.shared.on, phase == .idle else { return }
+        // Without a relay there is nowhere to keep it; saving an address calls this again.
+        guard ProactiveCards.shared.on, phase == .idle, Relay.current != nil else { return }
         Task { await start(ambient: true) }
     }
 
     func start(title: String = "", ambient: Bool = false) async {
+        // Nothing is listened to before that was agreed to once.
+        if !ListeningConsent.agreed() {
+            ListeningAsk.shared.ask()
+            return
+        }
         // A meeting is recorded through the glasses or not at all. Said before anything is
         // changed, so that all-day listening carries on.
         if !ambient, !GlassesLink.shared.connected {
@@ -117,8 +119,7 @@ final class MeetingRecorder {
         heard = []
         notes = []
         seq = 0
-        queue = []
-        waitingUploads = 0
+        discardQueue()
         gathered = []
         spoken = false
 
@@ -131,7 +132,8 @@ final class MeetingRecorder {
             meetingID = meeting.id
             startedAt = Date()
         } catch {
-            fail((error as? RelayError)?.localizedDescription ?? "Could not start recording: \(error.localizedDescription)")
+            // All-day listening tries again by itself; a meeting was asked for, so it says why not.
+            fail(ambient ? RelayCall.problem(error) : RelayCall.words(error))
             return
         }
         if notifyNotes || ambient {
@@ -177,7 +179,7 @@ final class MeetingRecorder {
             let ended = try await relay.finish(id)
             finished = ambient ? nil : ended
         } catch {
-            problem = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            if let words = RelayCall.problem(error) { problem = words }
         }
         if waitingUploads > 0 {
             problem = "\(waitingUploads) piece(s) of audio could not be sent and are missing from the transcript."
@@ -189,7 +191,7 @@ final class MeetingRecorder {
         if !ambient { keepListening() }
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String?) {
         problem = message
         gathered = []
         meetingID = nil
@@ -254,9 +256,9 @@ final class MeetingRecorder {
             LinkJournal.note("a piece of the meeting could not be written down: \(Self.reason(error))")
             return
         }
-        queue.append(Piece(url: url, seq: seq))
+        queue.add(url, seq: seq)
         seq += 1
-        waitingUploads = queue.count
+        waitingUploads = queue.pieces.count
     }
 
     /// Ends this piece and starts the next.
@@ -283,15 +285,15 @@ final class MeetingRecorder {
 
     private func drain() async {
         guard let relay = Relay.current, let id = meetingID else { return }
-        while var piece = queue.first {
-            guard let audio = try? Data(contentsOf: piece.url) else {
-                queue.removeFirst()
-                continue
-            }
-            do {
-                let result = try await relay.upload(audio, to: id, seq: piece.seq, notes: liveNotes)
-                try? FileManager.default.removeItem(at: piece.url)
-                queue.removeFirst()
+        await queue.send(
+            finishing: { phase == .finishing },
+            upload: { try await relay.upload($0, to: id, seq: $1, notes: liveNotes) },
+            pause: { try? await Task.sleep(for: .seconds(5)) },
+            taken: { result in
+                if let words = waitingProblem {
+                    if problem == words { problem = nil }
+                    waitingProblem = nil
+                }
                 if !result.text.isEmpty { heard = Array((heard + [result.text]).suffix(40)) }
                 for line in result.pushes ?? [] { post(line) }
                 for timer in result.timers ?? [] { _ = Timers.shared.take(timer) }
@@ -303,30 +305,16 @@ final class MeetingRecorder {
                     notes.append(note)
                     show(note)
                 }
-                if problem?.hasPrefix("Can't reach") == true { problem = nil }
-            } catch {
-                let relayError = error as? RelayError
-                piece.tries += 1
-                if relayError?.isTemporary == true, piece.tries < 6 {
-                    queue[0] = piece
-                    problem = relayError?.localizedDescription
-                    // While recording, wait and try again; when finishing, do not hold the summary up for long.
-                    if phase == .finishing, piece.tries >= 2 { break }
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                } else {
-                    try? FileManager.default.removeItem(at: piece.url)
-                    queue.removeFirst()
-                    problem = relayError?.localizedDescription ?? error.localizedDescription
-                }
-            }
-            waitingUploads = queue.count
-        }
-        waitingUploads = queue.count
+            },
+            failed: { words, kept in
+                problem = words
+                waitingProblem = kept ? words : nil
+            },
+            counted: { waitingUploads = $0 })
     }
 
     private func discardQueue() {
-        for piece in queue { try? FileManager.default.removeItem(at: piece.url) }
-        queue = []
+        queue.discard()
         waitingUploads = 0
     }
 

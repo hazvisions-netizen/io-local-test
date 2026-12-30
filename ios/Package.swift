@@ -16,6 +16,8 @@ let package = Package(
                 .headerSearchPath("opus/include"), .unsafeFlags(["-w"]),
             ]
         ),
-        .executableTarget(name: "LinkHarness", dependencies: ["IoLocalCelt"], path: ".", sources: ["Lens/Link", "LinkHarness"]),
+        .executableTarget(name: "LinkHarness", dependencies: ["IoLocalCelt"], path: ".", exclude: ["Lens/Resources", "LensShare"],
+                          // The first install is tried here whole, with the made-up stock file of the install tests.
+                          sources: ["Lens/Link", "LinkHarness", "Lens/OnPhone/Install", "InstallHarness/MadeUp.swift", "InstallHarness/StandIn.swift"]),
     ]
 )

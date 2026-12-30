@@ -1,95 +1,16 @@
 // Looking back through what was heard, for a question the wearer asks about their own past. Nothing here reads
 // a file or calls anyone: it is given days, lines and words and says what to hand Claude, so it can be tested
-// with made-up days.
+// with made-up days. What the phone does too (times in words, what is to be kept, an answer that fits) is in
+// ../shared/prompts/rules.mjs.
+import { rules } from "./shared.mjs";
 
-export const ANSWER_MAX = 240; // bytes: the glasses' lastAnswer field holds this many
+export const { ANSWER_MAX, fitAnswer, isCapture, withoutAsides } = rules;
+const { stamp } = rules;
 
-const time = (date) => date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-const midnight = (value) => new Date(value).setHours(0, 0, 0, 0);
-const daysApart = (a, b) => Math.round((midnight(a) - midnight(b)) / 86400000);
-
-// When something was said, short enough to end an answer with: "Tue 2:14 PM" within the last week, and
-// "Dec 12 2:14 PM" before that, where a weekday alone would no longer say which.
-export function shortWhen(iso, now = Date.now()) {
-  const at = new Date(iso);
-  const ago = daysApart(now, at);
-  const day = ago >= 0 && ago < 7
-    ? at.toLocaleDateString("en-US", { weekday: "short" })
-    : at.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-  return `${day} ${time(at)}`;
-}
-
-// When something falls due, as the confirmation says it: "today 4:00 PM", "tomorrow 9:00 AM", "Fri 9:00 AM".
-export function dueSaid(iso, now = Date.now()) {
-  const at = new Date(iso);
-  const ahead = daysApart(at, now);
-  const day = ahead === 0 ? "today" : ahead === 1 ? "tomorrow"
-    : ahead > 1 && ahead < 7 ? at.toLocaleDateString("en-US", { weekday: "short" })
-    : at.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-  return `${day} ${time(at)}`;
-}
-
-// The time and the days around it, written out, so nobody has to work out which date "Tuesday" was.
-export function nowWords(now = new Date()) {
-  const day = (offset) => {
-    const d = new Date(now);
-    d.setDate(d.getDate() + offset);
-    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    return `${d.toLocaleDateString("en-US", { weekday: "short" })} ${iso}`;
-  };
-  const days = (offsets) => offsets.map(day).join(", ");
-  return `It is ${time(now)} on ${day(0)}, local time. The days before: ${days([-1, -2, -3, -4, -5, -6, -7])}. ` +
-    `The days ahead: ${days([1, 2, 3, 4, 5, 6, 7])}.`;
-}
-
-// Whether the wearer plainly told it to keep something, as against asking something. Only these openings
-// count, so a question is never put on the list by accident: "remember when we ...?" is a question.
-export function isCapture(said) {
-  let text = String(said ?? "").trim().toLowerCase().replace(/[’`]/g, "'");
-  const polite = /^(?:(?:hey|ok|okay|so|and|um|uh|please)[,.]?\s+)*(?:(?:can|could|would|will) you\s+(?:please\s+)?|i need you to\s+|i want you to\s+)?(?:please\s+)?/.exec(text)[0];
-  const asked = /\b(?:can|could|would|will) you\b/.test(polite);
-  text = text.slice(polite.length);
-  if (text.endsWith("?") && !asked) return false;
-  if (/^remember\b/.test(text)) {
-    return !/^remember[,:]?\s+(?:when|what|who|whom|whose|where|why|how|if|whether|which|the time|that time|the day|that day|the last time)\b/.test(text) &&
-      /^remember[,:]?\s+\S/.test(text);
-  }
-  return /^(?:note|make a note|take a note|note down|jot down|write down)\b[,:]?\s+\S/.test(text) ||
-    /^remind me\b/.test(text) ||
-    /^don't let me forget\b/.test(text) ||
-    /^(?:set|create|make|add) (?:a |an |me a )?(?:reminder|to-?do|to do|task)\b/.test(text) ||
-    /^(?:add|put)\b.+\b(?:to|on|onto) (?:my|the) (?:to-?do |to do |task )?list\b/.test(text) ||
-    /^(?:to-?do|to do|new to-?do|new task)\b[,:]?\s+\S/.test(text);
-}
-
-// Claude now and then thinks aloud inside a pair of tags before it answers. That is not for the lens: what is
-// between a pair of tags goes, and so does a tag left standing alone at the start.
-export function withoutAsides(text) {
-  return String(text ?? "")
-    .replace(/<([a-z][\w-]*)>[\s\S]*?<\/\1>/gi, " ")
-    .replace(/^\s*<\/?[a-z][\w-]*>/i, "")
-    .trim();
-}
-
-// An answer that fits the glasses: at most `max` bytes, cut at a word, keeping the "(Tue 2:14 PM)" it ends with.
-export function fitAnswer(text, max = ANSWER_MAX) {
-  const whole = String(text ?? "").replace(/\s+/g, " ").trim();
-  if (Buffer.byteLength(whole) <= max) return whole;
-  const tail = /\s*(\([^()]{3,24}\))$/.exec(whole);
-  const end = tail ? " " + tail[1] : "";
-  const body = tail ? whole.slice(0, tail.index) : whole;
-  const room = max - Buffer.byteLength(end) - 3;
-  let kept = "";
-  let size = 0;
-  for (const character of body) {
-    const next = Buffer.byteLength(character);
-    if (size + next > room) break;
-    kept += character;
-    size += next;
-  }
-  const word = kept.lastIndexOf(" ");
-  return (word > room / 2 ? kept.slice(0, word) : kept).replace(/[\s,;:.]+$/, "") + "…" + end;
-}
+// When something was said, when something falls due, and the time and the days around it, in words.
+export const shortWhen = (iso, now = Date.now()) => rules.shortWhen(iso, now);
+export const dueSaid = (iso, now = Date.now()) => rules.dueSaid(iso, now);
+export const nowWords = (now = new Date()) => rules.nowWords(now);
 
 const STOP = new Set(("a an and are as at be but by did do does for from had has have he her him his how i if in is it its me my " +
   "of on or our she so than that the their them then there they this to us was we were what when where which who whom why " +
@@ -111,8 +32,6 @@ function clip(words) {
   return [...seen];
 }
 
-// A moment as the phone reads it: ISO 8601 in UTC, without the thousandths.
-const stamp = (value) => new Date(value).toISOString().replace(/\.\d{3}Z$/, "Z");
 const escaped = (word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // One day's write-up as a few lines of text. `label` is the day as the wearer would say it; `whens` collects

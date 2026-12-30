@@ -9,7 +9,7 @@ use io_local_pac::{mem, read32, write32};
 
 /// One word of retained RAM that nothing else uses (the audio store's are at +0x1800, the
 /// backup's at +0x180C, the folded trial's at +0x1810, the radio's at +0x1860, the last run's from
-/// +0x1900 to +0x1993, and +0x1840 the first memory trial's, free now).
+/// +0x1900 to +0x1993, and at +0x1840 the made dashboard's, `dash.rs`).
 const WORD: u32 = mem::BOOT_RECORD_ADDR + 0x1850;
 /// "KPT" above the switches: any other word there counts as none switched on.
 const MAGIC: u32 = 0x4B50_5400;

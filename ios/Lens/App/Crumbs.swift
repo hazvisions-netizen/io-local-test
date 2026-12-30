@@ -1,6 +1,7 @@
 import Foundation
 import MachO
 import SwiftUI
+import UIKit
 
 /// A trail of what Lens was doing as it opened, written straight to a file so it survives the
 /// app ending, and what ended it if that can be caught. If Lens ended within moments of opening,
@@ -11,6 +12,7 @@ enum Crumbs {
     /// What the last opening wrote, when it ended before it had settled.
     nonisolated(unsafe) private(set) static var lastRun = ""
     nonisolated(unsafe) private(set) static var endedWhileOpening = false
+    nonisolated(unsafe) private static var hasSettled = false
 
     private static var folder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -18,16 +20,13 @@ enum Crumbs {
 
     /// Call first thing, once.
     static func begin() {
-        let files = FileManager.default
-        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let trail = folder.appendingPathComponent("opening-trail.txt")
-        let opening = folder.appendingPathComponent("opening")
-        if files.fileExists(atPath: opening.path) {
+        if OpeningMarker(folder: folder).begin() {
             lastRun = (try? String(contentsOf: trail, encoding: .utf8)) ?? "Nothing was written."
             endedWhileOpening = true
         }
         file = open(trail.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
-        files.createFile(atPath: opening.path, contents: nil)
         began = Date()
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         mark("build \(build), iOS \(ProcessInfo.processInfo.operatingSystemVersionString), slide \(String(_dyld_get_image_vmaddr_slide(0), radix: 16))")
@@ -45,17 +44,20 @@ enum Crumbs {
             }
         }
         // Still here after this long: it opened.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
-            try? FileManager.default.removeItem(at: opening)
-            mark("stayed open")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { settled("stayed open") }
+        // Put away, or swiped away, before that: it had opened, and may end at any moment now.
+        for (name, words) in [(UIApplication.didEnterBackgroundNotification, "put away"), (UIApplication.willTerminateNotification, "closed")] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in settled(words) }
         }
     }
 
-    /// Lens has opened without a screen, started by iOS in the background, where it may be put
-    /// to sleep and ended within moments: that is not an opening gone wrong.
-    static func settled() {
-        try? FileManager.default.removeItem(at: folder.appendingPathComponent("opening"))
-        mark("opened in the background")
+    /// Lens has opened, or was put away by hand, or was started by iOS in the background, where it
+    /// may be put to sleep and ended within moments: what ends it now is no opening gone wrong.
+    static func settled(_ how: String) {
+        guard !hasSettled else { return }
+        hasSettled = true
+        OpeningMarker(folder: folder).settled()
+        mark(how)
     }
 
     static func mark(_ text: String) {
@@ -76,7 +78,7 @@ struct OpeningTroubleView: View {
                 Text("Lens closed while opening").font(.title2.bold())
                 Text("This is what it was doing. Nothing has been started this time, so it stays open.")
                     .foregroundStyle(.secondary)
-                Button("Send this to the desktop") {
+                Button("Send this to your relay") {
                     sent = "Sending"
                     Task {
                         do {
@@ -85,7 +87,7 @@ struct OpeningTroubleView: View {
                             _ = try await relay.saveGlassesLog(Data(("LENS CLOSED WHILE OPENING\n" + Crumbs.lastRun).utf8))
                             sent = "Sent"
                         } catch {
-                            sent = "Could not reach the desktop. Is Tailscale on? A screenshot of this page works too."
+                            sent = Relay.current == nil ? "There is no relay address yet. A screenshot of this page works too." : "Could not reach your relay. A screenshot of this page works too."
                         }
                     }
                 }

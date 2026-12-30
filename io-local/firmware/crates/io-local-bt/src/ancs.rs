@@ -9,6 +9,7 @@
 //! makes ATT requests. It keeps to one request at a time and does no I/O: [`crate::ble`] passes
 //! in what arrives and sends what [`Ancs::next_request`] returns.
 
+use heapless::string::StringView;
 use heapless::{Deque, String, Vec};
 
 /// `7905F431-B5CE-4E99-A40F-4B1E122D00D0`, as it is on the air.
@@ -144,6 +145,19 @@ impl Ancs {
     /// Forget everything: the link went away.
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Let go of it all while the link stands. An answer still on its way is still waited for:
+    /// the link has room for one request, and [`crate::ams`] asks on it too.
+    pub fn stop(&mut self) {
+        let awaiting = self.awaiting;
+        self.reset();
+        self.awaiting = awaiting;
+    }
+
+    /// Whether a request has gone out and its answer has not come.
+    pub fn is_waiting(&self) -> bool {
+        self.awaiting.is_some()
     }
 
     /// Look for the service, unless that is under way or done. Call once the link is encrypted,
@@ -339,6 +353,8 @@ impl Ancs {
             (Stage::SubscribeSource, ATT_WRITE_RSP) => self.stage = Stage::Ready,
             // The phone took the question; its answer comes on the data source.
             (Stage::Ready, ATT_WRITE_RSP) => {}
+            // Let go of meanwhile.
+            (Stage::Idle, _) => {}
             _ => self.stage = Stage::Unavailable,
         }
     }
@@ -450,7 +466,7 @@ fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
 }
 
 /// As much of `text` as is valid UTF-8 and fits, cut between characters, on one line.
-fn put<const N: usize>(out: &mut String<N>, text: &[u8]) {
+pub(crate) fn put(out: &mut StringView, text: &[u8]) {
     let text = match core::str::from_utf8(text) {
         Ok(text) => text,
         Err(error) => core::str::from_utf8(&text[..error.valid_up_to()]).unwrap_or(""),

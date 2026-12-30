@@ -127,6 +127,8 @@ pub(crate) fn screen(page: Page, sys: &SystemSnapshot, measure: &dyn Fn(&str) ->
             }
             push_clipped(&mut screen.footer, "Press: open");
         }
+        // Drawn from its own layout, not from lines of words.
+        Page::Made => {}
     }
     screen
 }
@@ -182,6 +184,7 @@ fn page_glyph(page: Page) -> Glyph {
         Page::Todos => Glyph::Todo,
         Page::Card | Page::Answer => Glyph::Spark,
         Page::Notices => Glyph::Bell,
+        Page::Made => Glyph::Todo,
     }
 }
 

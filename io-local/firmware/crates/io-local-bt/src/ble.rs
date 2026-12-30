@@ -39,6 +39,7 @@ use crate::hci::{
     BtError, BtTransport, H4Packet, H4PacketType, MAX_H4_PACKET_SIZE, count_completed_acl_packets,
 };
 use crate::link_service::{BleAppEvent, DiagProvider, LinkService, MAX_LINK_REPLY_BYTES};
+use crate::ams::{Ams, Command, NowPlaying};
 use crate::ancs::{self, Ancs};
 use crate::radio::{self, RadioMode};
 use crate::rnlink;
@@ -329,8 +330,12 @@ pub struct BtController {
     /// Pairing with the phone, and reading its notifications once paired.
     smp: Smp,
     ancs: Ancs,
+    /// What the phone plays, on the same terms (see [`crate::ams`]).
+    ams: Ams,
     /// Whether the wearer asked for phone notifications. Nothing pairs until they have.
     notifications_wanted: bool,
+    /// The dashboard in use shows what plays, which a phone tells only glasses it has a bond with.
+    music_bond: bool,
     /// The phone is to be asked to secure the link once the random numbers have arrived.
     security_request_due: bool,
     /// The phone has been asked to secure this connection.
@@ -406,7 +411,9 @@ impl BtController {
             pending_events: Deque::new(),
             smp: Smp::new(),
             ancs: Ancs::new(),
+            ams: Ams::new(),
             notifications_wanted: false,
+            music_bond: false,
             security_request_due: false,
             security_asked: false,
             can_long_packets: false,
@@ -1233,11 +1240,12 @@ impl BtController {
                 self.conn_disconnect_seq = self.transport.disconnect_event_seq();
                 self.pending_events.clear();
                 self.ancs.reset();
+                self.ams.reset();
                 log_println!("[BT] LE connected | handle=0x{:04X}", handle);
                 self.begin_link_facts();
                 self.security_request_due = false;
                 self.security_asked = false;
-                if self.notifications_wanted {
+                if self.wants_bond() {
                     self.secure_link(handle).await;
                 }
                 Some(BleAppEvent::Connected { handle })
@@ -1304,6 +1312,7 @@ impl BtController {
         self.security_request_due = false;
         self.security_asked = false;
         self.ancs.reset();
+        self.ams.reset();
         self.tune_todo = 0;
         self.tune_inflight = 0;
         self.tune_started = false;
@@ -1692,7 +1701,7 @@ impl BtController {
         }
         self.notifications_wanted = wanted;
         if !wanted {
-            self.ancs.reset();
+            self.ancs.stop();
             return;
         }
         if let Some(handle) = self.conn_handle {
@@ -1703,6 +1712,51 @@ impl BtController {
                 self.secure_link(handle).await;
             }
         }
+    }
+
+    /// Ask to be told what the phone plays, or stop. `keep` is for something chosen to stay: it
+    /// has the phone pair if it never has, as notifications do. Without it (a dashboard being
+    /// tried out) only a link that is encrypted already is used.
+    pub async fn set_now_playing(&mut self, wanted: bool, keep: bool) {
+        if self.ams.is_wanted() == wanted && self.music_bond == keep {
+            return;
+        }
+        self.music_bond = keep;
+        self.ams.want(wanted);
+        let Some(handle) = self.conn_handle else { return };
+        if self.smp.is_encrypted() {
+            self.ams.start();
+            self.pump_ancs(handle).await;
+        } else if keep {
+            self.secure_link(handle).await;
+        }
+    }
+
+    /// What the phone plays, if that has changed since this was last asked and no more is
+    /// waiting to be read: a new track comes as several reports, and is shown once.
+    pub fn take_now_playing(&mut self) -> Option<&NowPlaying> {
+        if self.transport.has_rx() { None } else { self.ams.take_changed() }
+    }
+
+    /// Whether the phone reports what it plays.
+    pub fn now_playing_ready(&self) -> bool {
+        self.ams.is_ready()
+    }
+
+    /// Send a command to what the phone plays, some times over. One the player does not know
+    /// goes nowhere.
+    pub async fn command_music(&mut self, command: Command, times: u8) {
+        for _ in 0..times {
+            self.ams.command(command);
+        }
+        if let Some(handle) = self.conn_handle {
+            self.pump_ancs(handle).await;
+        }
+    }
+
+    /// Whether anything is wanted that a phone gives only to glasses it has a bond with.
+    fn wants_bond(&self) -> bool {
+        self.notifications_wanted || self.music_bond
     }
 
     /// Whether the phone's notifications are arriving.
@@ -1737,10 +1791,17 @@ impl BtController {
         log_println!("[BT] asked the phone to secure the link");
     }
 
-    /// Send the notification client's next request, if it has one.
+    /// Send the next request of the two clients, if one has any. The link has room for one
+    /// request at a time, whoever asks: neither asks while the other awaits an answer.
     async fn pump_ancs(&mut self, handle: u16) {
         let mut request = [0u8; 32];
-        let len = self.ancs.next_request(&mut request);
+        if self.ancs.is_waiting() || self.ams.is_waiting() {
+            return;
+        }
+        let mut len = self.ancs.next_request(&mut request);
+        if len == 0 {
+            len = self.ams.next_request(&mut request);
+        }
         if len > 0 {
             let sent = self.send_l2cap_pdu(handle, L2CAP_CID_ATT, &request[..len]).await.is_ok();
             log_println!("[BT] notifications: asked the phone 0x{:02X} ({} bytes) {}", request[0], len, if sent { "sent" } else { "NOT sent" });
@@ -1807,8 +1868,12 @@ impl BtController {
                 if keys == 0 {
                     log_println!("[BT] pairing: no key to hand over");
                 }
-                if on && self.notifications_wanted {
-                    self.ancs.start();
+                if on {
+                    if self.notifications_wanted {
+                        self.ancs.start();
+                    }
+                    // Only if it is wanted.
+                    self.ams.start();
                     self.pump_ancs(handle).await;
                 }
                 if on && self.smp.wants_random() && !self.security_request_due {
@@ -1929,6 +1994,7 @@ impl BtController {
                 }
                 let (reply_len, notification) = {
                     let payload = self.l2cap.payload(pdu);
+                    self.ams.on_pdu(payload, uptime_ms() as u32);
                     self.ancs.on_pdu(payload, &mut reply)
                 };
                 if reply_len > 0 {
@@ -1980,8 +2046,8 @@ impl BtController {
             }
             L2CAP_CID_SMP => {
                 let is_pairing_req = self.l2cap.payload(pdu).first().copied() == Some(0x01);
-                if is_pairing_req && !self.notifications_wanted {
-                    // Nobody asked for notifications: stay unpaired ("Pairing Not Supported").
+                if is_pairing_req && !self.wants_bond() {
+                    // Nobody asked for notifications or music: stay unpaired ("Pairing Not Supported").
                     let _ = self
                         .send_l2cap_pdu(pdu.conn_handle, L2CAP_CID_SMP, &[0x05, 0x05])
                         .await;

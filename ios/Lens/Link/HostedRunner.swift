@@ -24,11 +24,14 @@ actor HostedRunner {
     private let note: @Sendable (String) -> Void
     private let changed: @Sendable (State) -> Void
     private let keep: Duration
-    private let classes: [AnyClass]?
+    private let wires: HostedWires
+    /// What an app that holds a secret prints, by package; kept out of the log.
+    private let console: @Sendable (String, String) -> Void
     private var apps: [App] = []
 
     private var sandbox: HostedSandbox?
     private var running: HostedPackage?
+    private var holdsSecret = false
     /// Counts sandboxes, so that words of one that is over are not taken for the next one's.
     private var life = 0
     /// The glasses' number for this opening; `nil` while the app is not on the display.
@@ -44,9 +47,9 @@ actor HostedRunner {
     private var turn: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
 
-    init(session: GlassesSession, keep: Duration = .seconds(600), classes: [AnyClass]? = nil,
-         note: @escaping @Sendable (String) -> Void, changed: @escaping @Sendable (State) -> Void = { _ in }) {
-        (self.session, self.keep, self.classes, self.note, self.changed) = (session, keep, classes, note, changed)
+    init(session: GlassesSession, keep: Duration = .seconds(600), wires: HostedWires = .init(), note: @escaping @Sendable (String) -> Void,
+         console: @escaping @Sendable (String, String) -> Void = { _, _ in }, changed: @escaping @Sendable (State) -> Void = { _ in }) {
+        (self.session, self.keep, self.wires, self.note, self.console, self.changed) = (session, keep, wires, note, console, changed)
     }
 
     /// Take these as the apps on offer, and tell the glasses. An app that is no longer offered,
@@ -56,8 +59,12 @@ actor HostedRunner {
         self.apps = Array(apps.prefix(HostedWire.maxApps))
         if let running {
             let still = self.apps.first { $0.package.id == running.id }
-            if still?.package != running || still?.grants.hosts != was?.grants.hosts || (still?.grants.calendar == nil) != (was?.grants.calendar == nil) {
+            if still?.package != running || still?.grants.hosts != was?.grants.hosts || still?.grants.homes != was?.grants.homes
+                || (still?.grants.calendar == nil) != (was?.grants.calendar == nil) {
                 await stop(nil)
+            } else if let new = still?.grants.settings, new != was?.grants.settings {
+                holdsSecret = holdsSecret || new.holdsSecret
+                sandbox?.settings(new)
             }
         }
         try? await session.postHosted([HostedWire.catalog(self.apps.map(\.offer))])
@@ -119,10 +126,15 @@ actor HostedRunner {
         note("app \(app.package.id) \(app.package.version): opened")
         changed(.running(app.package.id))
         running = app.package
+        holdsSecret = app.grants.settings.holdsSecret
         let (events, sink) = AsyncStream.makeStream(of: HostedSandbox.Event.self, bufferingPolicy: .bufferingNewest(64))
-        let sandbox = HostedSandbox(app.package, grants: app.grants, classes: classes) { [note] event in
+        let sandbox = HostedSandbox(app.package, grants: app.grants, wires: wires) { [note, console, id = app.package.id] event in
             // Straight to the log: a flood of screens must not push a line about a request out.
-            if case .log(let words) = event { note(words) } else { sink.yield(event) }
+            switch event {
+            case .log(let words): note(words)
+            case .console(let words): console(id, words)
+            default: sink.yield(event)
+            }
         }
         self.sandbox = sandbox
         Task { [weak self] in
@@ -142,7 +154,7 @@ actor HostedRunner {
             guard data != frame else { return }
             (frame, unsent) = (data, true)
             await send()
-        case .log: break
+        case .log, .console: break
         case .ended(let why): await stop(why)
         }
     }
@@ -197,7 +209,8 @@ actor HostedRunner {
         sandbox?.stop()
         (sandbox, self.running, frame, unsent) = (nil, nil, nil, false)
         expiry?.cancel()
-        note("app \(running.id): \(why ?? "closed")")
+        // The words an app fails with are its own, and could be a secret it was handed.
+        note("app \(running.id): \(holdsSecret && why?.hasPrefix(HostedSandbox.failed) == true ? "it failed; why is said only on the phone" : why ?? "closed")")
         changed(why.map { .stopped(running.id, $0) } ?? .none)
         guard tell, let opening else { return }
         if let why {

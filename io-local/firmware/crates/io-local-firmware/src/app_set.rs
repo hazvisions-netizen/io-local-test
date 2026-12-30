@@ -121,6 +121,7 @@ impl AppRegistry for IoLocalAppSet {
         match id {
             AppId::Hosted => self.hosted.look_in_ms(),
             AppId::Dashboard => self.dashboard.look_in_ms(),
+            AppId::Music => self.music.look_in_ms(),
             _ => None,
         }
     }

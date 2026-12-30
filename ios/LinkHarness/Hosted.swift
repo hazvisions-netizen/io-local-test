@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import WebKit
 
 /// Hosted apps: what keeps an app in, reading an app's file, and the sample apps run here with
 /// the firmware's own code drawing them on the other end of the pipe.
@@ -53,6 +54,11 @@ final class FakeInternet: URLProtocol, @unchecked Sendable {
     }
 }
 
+extension HostedWires {
+    /// Nothing real is asked: names are out on the internet, and `FakeInternet` answers for them.
+    static let fake = HostedWires(classes: [FakeInternet.self], resolve: { _ in [HostedIP("203.0.113.7")!] }, dial: { _, _ in .hostPort(host: "127.0.0.1", port: 9) })
+}
+
 /// Builds ZIP files by hand, good ones and bad.
 struct ZipMaker {
     struct File {
@@ -99,13 +105,21 @@ struct ZipMaker {
 }
 
 /// Start an app made of this script.
-@MainActor func app(_ script: String, _ more: String = "", grants: HostedSandbox.Grants = .init()) throws -> (HostedSandbox, Said) {
+@MainActor func app(_ script: String, _ more: String = "", grants: HostedSandbox.Grants = .init(), wires: HostedWires = .fake) throws -> (HostedSandbox, Said) {
     let said = Said()
-    let sandbox = HostedSandbox(try ZipMaker.app(script, more), grants: grants, classes: [FakeInternet.self]) { said.note($0) }
+    let sandbox = HostedSandbox(try ZipMaker.app(script, more), grants: grants, wires: wires) { said.note($0) }
     said.sandbox = sandbox
     sandbox.start()
     return (sandbox, said)
 }
+
+/// The process an app runs in. WebKit has no public name for it: this is for the tests alone, and
+/// nothing in Lens asks.
+@MainActor func process(of sandbox: HostedSandbox) -> pid_t? {
+    (sandbox.web?.value(forKey: "_webProcessIdentifier") as? NSNumber)?.int32Value
+}
+
+func runs(_ process: pid_t) -> Bool { kill(process, 0) == 0 }
 
 @MainActor func hostedTests() async {
     await test("hosted apps: no host in China or of RayNeo or TCL is ever allowed, whatever was approved") {
@@ -142,7 +156,7 @@ struct ZipMaker {
     await test("hosted apps: every step of a redirect is judged, and the log names hosts only") {
         let log = Lines()
         let hosts: Set<String> = ["one.example", "two.example", "three.example"]
-        let net = HostedFetch(app: "t", manifest: hosts, approved: ["one.example", "two.example"], classes: [FakeInternet.self]) { log.note($0) }
+        let net = HostedFetch(app: "t", leave: .init(manifest: hosts, approved: ["one.example", "two.example"]), wires: .fake) { log.note($0) }
         FakeInternet.redirects = [
             "/two": "https://two.example/end", "/china": "https://files.example.com.cn/x", "/maker": "https://api.rayneo.com/x", "/unapproved": "https://three.example/",
             "/plain": "http://two.example/", "/far": "https://two.example/china", "/number": "https://8.8.8.8/",
@@ -181,7 +195,9 @@ struct ZipMaker {
     await test("hosted apps: an app has no network, no page, no files and no way to make code from text") {
         let names = """
         ['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'Worker', 'navigator', 'document', 'window', 'location', 'indexedDB', 'localStorage',
-         'require', 'process', 'importScripts', 'load', 'readFile', 'eval', 'Function', 'WebAssembly', 'SharedArrayBuffer', 'Atomics', 'ShadowRealm', '$vm', 'native', 'call']
+         'require', 'process', 'importScripts', 'load', 'readFile', 'eval', 'Function', 'WebAssembly', 'SharedArrayBuffer', 'Atomics', 'ShadowRealm', '$vm', 'native', 'call',
+         'self', 'postMessage', 'addEventListener', 'onmessage', 'close', 'caches', 'crypto', 'performance', 'BroadcastChannel', 'MessageChannel', 'EventTarget', 'Blob', 'URL', 'Request',
+         'WebTransport', 'RTCPeerConnection', 'OffscreenCanvas', 'FileReader', 'Notification', 'queueMicrotask', 'requestAnimationFrame', 'FinalizationRegistry', 'WorkerGlobalScope']
         """
         // The manifest names a host; nobody has approved it, so it is as if it had none.
         let (_, said) = try app("""
@@ -225,7 +241,6 @@ struct ZipMaker {
     }
 
     await test("hosted apps: an app that never comes to an end is stopped, however it goes about it") {
-        try expect(HostedSandbox.canStopRunaways, "this system has the call that breaks a script off")
         let scripts = [
             "a loop": "for (;;) {}",
             "a loop that catches": "for (;;) { try { for (;;) {} } catch (_) {} }",
@@ -237,14 +252,21 @@ struct ZipMaker {
             "a slow sort": "for (;;) Array.from({ length: 200000 }, Math.random).sort();",
             "drawing without end": "for (;;) iolocal.draw((c) => c.text('x', 1, 1));",
             "memory": "const kept = []; for (;;) kept.push(new Uint8Array(1 << 22).fill(1));",
+            // One step of the engine's own that has no end, and one that all but has none.
+            "a search without end": "Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1);",
+            "a search without end that catches": "for (;;) { try { Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1); } catch (_) {} }",
             "strings": "let s = 'abc'; const kept = []; for (;;) { kept.push(Array.from({ length: 1000 }, (_, i) => s + i)); }",
         ]
         for (name, script) in scripts.sorted(by: { $0.key < $1.key }) {
             let start = Date()
-            let (_, said) = try app(script)
-            try await until(name, seconds: 8) { said.ended != nil }
+            let (sandbox, said) = try app(script)
+            var its: pid_t?
+            try await until(name, seconds: 15) { its = process(of: sandbox) ?? its; return said.ended != nil }
             try expect((said.ended ?? nil)?.hasPrefix("The app was stopped") == true, "\(name): \(String(describing: said.ended))")
-            log("     \(name): stopped after \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+            let stopped = Date()
+            guard let its, its > 0 else { throw Failed(message: "\(name): it never had a process") }
+            try await until("\(name): its process \(its) is gone") { !runs(its) }
+            log("     \(name): stopped after \(Int(stopped.timeIntervalSince(start) * 1000)) ms, its process gone \(Int(Date().timeIntervalSince(stopped) * 1000)) ms later")
         }
         // In the middle of its life, and then nothing more of it runs.
         let (sandbox, said) = try app("let n = 0; setInterval(() => console.log('tick'), 100); iolocal.on('press', () => { for (;;) n++; });")
@@ -260,6 +282,89 @@ struct ZipMaker {
         let (_, busy) = try app("setInterval(() => { const end = Date.now() + 180; while (Date.now() < end) {} }, 100);")
         try await until("stopped for its share", seconds: 12) { busy.ended != nil }
         try expect((busy.ended ?? nil)?.contains("too busy") == true, "\(String(describing: busy.ended))")
+    }
+
+    await test("hosted apps: each app has a process of its own, which is gone when the app is closed, let go, or ended by iOS") {
+        let (one, first) = try app("let n = 0; iolocal.on('press', () => console.log('one', ++n)); iolocal.on('stop', () => console.log('bye'));")
+        let (two, second) = try app("setInterval(() => console.log('two'), 200);")
+        try await until("both run") { process(of: one) ?? 0 > 0 && !second.logs.isEmpty }
+        guard let its = process(of: one), let other = process(of: two) else { throw Failed(message: "no process") }
+        try expect(its != other && its != getpid() && runs(its) && runs(other), "\(its), \(other)")
+        one.press()
+        one.press()
+        one.stop()
+        try await until("closed") { first.ended != nil }
+        try expect(first.logs.map { $0.suffix(5) } == ["one 1", "one 2", ": bye"] && first.ended == .some(nil), "in order, and a word at the end: \(first.all)")
+        try await until("its process is gone") { !runs(its) }
+        try expect(runs(other), "the other goes on")
+        // Killed from outside, as iOS does for memory: the app is over, in words.
+        kill(other, SIGKILL)
+        try await until("told") { second.ended != nil }
+        try expect((second.ended ?? nil)?.hasPrefix("The app was stopped: iOS ended it") == true, "\(second.all)")
+        // Let go without a word.
+        var held: HostedSandbox? = HostedSandbox(try ZipMaker.app("setInterval(() => {}, 100);"), report: { _ in })
+        held?.start()
+        var third: pid_t = 0
+        try await until("a third runs") { third = held.flatMap { process(of: $0) } ?? 0; return third > 0 }
+        held = nil
+        try await until("the third is gone") { !runs(third) }
+    }
+
+    await test("hosted apps: the place an app runs in reaches nothing by itself, even with everything a worker has") {
+        let door = try Doorbell()
+        defer { door.stop() }
+        try await until("the doorbell is up") { door.port != 0 }
+        let at = "127.0.0.1:\(door.port)"
+        // Not an app: the worker as it is, with nothing taken out.
+        let tries = """
+        onmessage = async (event) => {
+          if (event.data === 0) return;
+          const got = [], keep = async (name, work) => { try { await work(); got.push(name); } catch (_) {} };
+          const wait = (thing, good) => new Promise((yes, no) => { thing['on' + good] = yes; thing.onerror = no; thing.onclose = no; setTimeout(no, 700); });
+          await keep('fetch', () => fetch('http://\(at)/fetch', { mode: 'no-cors' }));
+          await keep('xhr', () => { const x = new XMLHttpRequest(); x.open('GET', 'http://\(at)/xhr', false); x.send(); });
+          await keep('socket', () => wait(new WebSocket('ws://\(at)/socket'), 'open'));
+          await keep('events', () => wait(new EventSource('http://\(at)/events'), 'open'));
+          await keep('script', () => importScripts('http://\(at)/script'));
+          await keep('import', () => import('http://\(at)/import'));
+          await keep('worker', () => wait(new Worker('http://\(at)/worker'), 'message'));
+          await keep('blob', () => wait(new Worker(URL.createObjectURL(new Blob(['postMessage(1)']))), 'message'));
+          await keep('eval', () => (0, eval)('1'));
+          await keep('function', () => new Function('return 1')());
+          await keep('other file', async () => { if (!(await fetch('secret')).ok) throw 0; });
+          await keep('own', async () => { if (!(await fetch('main.js')).ok) throw 0; });
+          postMessage([0, 0, got.join()]);
+        };
+        """
+        var there = false, got: String?
+        let room = HostedRoom(files: ["/worker.js": tries, "/main.js": "1"], rules: try await HostedRoom.rules(), opened: { there = true }, gone: {}) { _, _, _, reply in reply("") }
+        try await until("the page") { there }
+        room.work("try", 0, "") { got = $0?.trouble ?? "nothing came back" }
+        try await until("its tries", seconds: 20) { got != nil }
+        try await Task.sleep(for: .milliseconds(500))
+        try expect(got == "own" && door.rung.all.isEmpty, "through: \(got ?? ""); heard: \(door.rung.all)")
+        room.close()
+    }
+
+    await test("hosted apps: import is out of use however it is written, and nothing of an app's runs unasked") {
+        let ways = ["import('x')", "import ('x')", "import/* a */('x')", "import/*(*/ // b\n ('x')", "import\u{A0}\u{2028}('x')", "import<!-- c\n('x')", "import.meta", "[...import('x')]", "import\n--> d\n('x')"]
+        for way in ways { try expect(!HostedPrelude.withoutImports("a; " + way).contains("import(") && HostedPrelude.withoutImports("a; " + way).contains(HostedPrelude.noImport), way) }
+        for fine in ["important(1)", "reimport(1)", "$import(1)", "const s = 'import this'", "imports.x", "export default 1"] {
+            try expect(HostedPrelude.withoutImports(fine) == fine, "\(fine) became \(HostedPrelude.withoutImports(fine))")
+        }
+        let (sandbox, said) = try app("""
+        const names = new Set();
+        for (let o = globalThis; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const name of Reflect.ownKeys(o)) if (globalThis[name] !== undefined) names.add(String(name));
+        const language = ['Object','Array','Number','String','Symbol','Date','Promise','Error','JSON','Math','Map','Set','Proxy','Reflect','Intl','RegExp','BigInt','Boolean','WeakMap','WeakSet','WeakRef','DataView','Iterator','Temporal'];
+        console.log([...names].filter((n) => !language.includes(n) && !/Error$|Array$|ArrayBuffer$|^(is|parse|encode|decode)[A-Z]|scape$/.test(n)).sort().join());
+        """)
+        try await until("the names") { said.logs.count == 1 || said.ended != nil }
+        try expect(said.logs.first?.hasSuffix(": Infinity,NaN,__appRuntimeMeta,clearInterval,clearTimeout,console,globalThis,importIsNotAllowed,iolocal,rapp,setInterval,setTimeout") == true, "\(said.all)")
+        sandbox.stop()
+        // One that would go on from one import to the next, unasked, is one that has no end.
+        let (_, chain) = try app("const again = () => import('main.js').then(again, again); again();")
+        try await until("stopped") { chain.ended != nil }
+        try expect((chain.ended ?? nil)?.hasPrefix("The app was stopped") == true, "\(chain.all)")
     }
 
     await test("hosted apps: timers have a floor and a limit, and stand still off the display") {
@@ -383,7 +488,11 @@ struct ZipMaker {
         try expect([UInt8](data) == wanted, "\([UInt8](data))")
     }
 
+    await hostedSettingsTests()
+    await hostedHomeTests()
+    await hostedStorageTests()
     await hostedOnTheGlasses()
+    await hostedHomeControl()
 }
 
 /// The sample apps, run here and drawn by the firmware's code on the other end of the pipe.
@@ -400,11 +509,10 @@ struct ZipMaker {
     func pass(_ ms: Int) async { await responder.command("T \(ms)") }
     let journal = Lines()
     let states = Lines()
-    let runner = HostedRunner(session: session, keep: .seconds(2), note: { journal.note($0) }, changed: { states.note("\($0)") })
-    let serving = Task { await runner.run() }
+    let runner = Stage.shared.play(journal: journal, states: states)
     // Time passes on the glasses only when it is told to; and what they send comes with it.
     let clock = Task { while !Task.isCancelled { await pass(50); try? await Task.sleep(for: .milliseconds(50)) } }
-    defer { clock.cancel(); serving.cancel() }
+    defer { clock.cancel() }
 
     let day = 86400.0, noon = Date().timeIntervalSince1970
     let entries = [
@@ -537,20 +645,16 @@ struct ZipMaker {
         await wearer("home")
     }
 
-    await test("hosted apps: one stuck where the engine cannot stop it is given up, and no other is started beside it") {
-        // Every script tried was broken off by the engine in time, so a call of ours stands in.
+    await test("hosted apps: one kept waiting without end by Lens itself is ended too, and another starts beside it") {
         let gate = DispatchSemaphore(value: 0)
-        let (_, said) = try app("iolocal.calendar.next(1); console.log('went on');", grants: .init(calendar: { _ in gate.wait(); return [] }))
-        try await until("given up", seconds: 8) { said.ended != nil }
-        try expect((said.ended ?? nil)?.hasPrefix("The app was given up") == true, "\(said.all)")
-        let (_, next) = try app("console.log('here');")
-        try await until("refused") { next.ended != nil }
-        try expect(next.logs.isEmpty && (next.ended ?? nil)?.contains("still busy") == true, "\(next.all)")
-        // It comes to its end after all: apps run again, and it is not heard of a second time.
+        let (_, said) = try app("iolocal.calendar.next(1); console.log('went on');", ",\"permissions\":[\"iolocal.calendar\"]", grants: .init(calendar: { _ in gate.wait(); return [] }))
+        try await until("ended", seconds: 12) { said.ended != nil }
+        try expect((said.ended ?? nil)?.hasPrefix("The app was stopped") == true, "\(said.all)")
+        let (next, last) = try app("console.log('here');")
+        try await until("another runs") { last.logs.count == 1 }
         gate.signal()
         try await Task.sleep(for: .milliseconds(200))
-        let (_, last) = try app("console.log('here');")
-        try await until("runs again") { last.logs.count == 1 }
-        try expect(said.all.count { if case .ended = $0 { true } else { false } } == 1, "\(said.all)")
+        try expect(said.logs.isEmpty && said.all.count { if case .ended = $0 { true } else { false } } == 1, "\(said.all)")
+        next.stop()
     }
 }

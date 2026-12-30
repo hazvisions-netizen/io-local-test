@@ -24,7 +24,7 @@ final class BackupRun {
     func start(link: GlassesLink) {
         guard task == nil else { return }
         guard let relay = Relay.current else {
-            state = .failed("Set your desktop's address in Settings first.")
+            state = .failed(RelayAddress.missing)
             return
         }
         state = .running(GlassesBackup.Progress(line: "Asking the glasses what they are", fraction: 0))

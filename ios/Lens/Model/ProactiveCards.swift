@@ -21,8 +21,9 @@ final class ProactiveCards {
 
     private static let key = LensDefaults.listenAllDay.key
 
-    /// "Listen all day". On as it comes (`LensDefaults`): it is what the glasses are for.
-    var on: Bool = LensDefaults.listenAllDay.value() {
+    /// "Listen all day". On as it comes (`LensDefaults`): it is what the glasses are for. Off
+    /// until listening has been agreed to once; switch it on with `switchOn`.
+    var on: Bool = ListeningConsent.listens() {
         didSet {
             guard on != oldValue else { return }
             UserDefaults.standard.set(on, forKey: Self.key)
@@ -40,6 +41,23 @@ final class ProactiveCards {
                 Task { await MeetingRecorder.shared.stop() }
             }
         }
+    }
+
+    /// Switch listening on, or, if it was never agreed to, ask that first. Returns whether it is on.
+    @discardableResult
+    func switchOn() -> Bool {
+        guard ListeningConsent.agreed() else {
+            ListeningAsk.shared.ask()
+            return false
+        }
+        on = true
+        return true
+    }
+
+    /// Take up the switch as it is stored, for when it could not be read as Lens started.
+    func follow() {
+        ListeningConsent.settle()
+        if !on, ListeningConsent.listens() { on = true }
     }
 
     private static let namedKey = "namedVoicesOnly"
@@ -65,9 +83,9 @@ final class ProactiveCards {
         }
     }
 
-    /// Whether what is heard now may leave the phone: not while the wearer has paused listening,
-    /// and with "Only with the glasses" not while they are away.
-    var mayKeep: Bool { !ListeningPause.shared.isPaused && (!withGlassesOnly || GlassesLink.shared.withWearer) }
+    /// Whether what is heard now may leave the phone: not before it was agreed to, not while the wearer has paused listening,
+    /// with "Only with the glasses" not while they are away, and not without a relay to send it to.
+    var mayKeep: Bool { ListeningConsent.agreed() && Brain.current != nil && !ListeningPause.shared.isPaused && (!withGlassesOnly || GlassesLink.shared.withWearer) }
 
     /// The wearer paused listening: sentences heard but not yet sent stay on the phone.
     func pauseBegan() {
@@ -147,8 +165,10 @@ final class ProactiveCards {
             Task {
                 let outcome: Outcome
                 do {
-                    guard let relay = Relay.current else { throw RelayError.badURL }
-                    outcome = .reply(try await relay.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own), meeting: sentence.meeting)
+                    guard let brain = Brain.current else { throw RelayError.badURL }
+                    outcome = .reply(try await brain.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own), meeting: sentence.meeting)
+                } catch where RelayCall.calledOff(error) {
+                    outcome = .leftOut
                 } catch {
                     outcome = .failed(error as? RelayError ?? .unreachable)
                 }
@@ -215,7 +235,7 @@ final class ProactiveCards {
         // and does not hold up the sentences after it.
         if let pending = reply.pending {
             Task {
-                guard let more = try? await Relay.current?.proactiveLater(pending) else { return }
+                guard let more = try? await Brain.current?.proactiveLater(pending) else { return }
                 self.show(more)
             }
         }

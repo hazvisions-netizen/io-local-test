@@ -29,7 +29,7 @@ use io_local_ui::{
 };
 
 /// How many rows the list has.
-pub const SETTINGS_COUNT: usize = 15;
+pub const SETTINGS_COUNT: usize = 16;
 /// How many of them are in view at once.
 pub const ROWS_IN_VIEW: usize = 4;
 
@@ -88,10 +88,12 @@ pub enum SettingRow {
     CrownFeel = 11,
     /// "Extra memory": its clock is kept on, at a small cost.
     ExtraMemory = 12,
+    /// Which dashboard is home: the built-in one, or one of those made in Lens.
+    Dashboard = 13,
     /// Batteries and link.
-    AboutSystem = 13,
+    AboutSystem = 14,
     /// Back to the stock firmware, after a second press.
-    StockRollback = 14,
+    StockRollback = 15,
 }
 
 /// Alias for [`SettingRow`].
@@ -123,6 +125,7 @@ impl SettingRow {
         Self::FactoryDepth,
         Self::CrownFeel,
         Self::ExtraMemory,
+        Self::Dashboard,
         Self::AboutSystem,
         Self::StockRollback,
     ];
@@ -153,6 +156,7 @@ impl SettingRow {
             Self::FactoryDepth => "Factory depth",
             Self::CrownFeel => "Crown",
             Self::ExtraMemory => "Extra memory",
+            Self::Dashboard => "Dashboard",
             Self::AboutSystem => "About",
             Self::StockRollback => "Roll Back",
         }
@@ -174,6 +178,7 @@ impl SettingRow {
             Self::FactoryDepth => MenuIcon::Focus,
             Self::CrownFeel => MenuIcon::RollBack,
             Self::ExtraMemory => MenuIcon::Apps,
+            Self::Dashboard => MenuIcon::Quiet,
             Self::AboutSystem => MenuIcon::About,
             Self::StockRollback => MenuIcon::RollBack,
         }
@@ -194,7 +199,8 @@ impl SettingRow {
             | Self::TapSensitivity
             | Self::WakeMode
             | Self::Parallax
-            | Self::CrownFeel => RowKind::Value,
+            | Self::CrownFeel
+            | Self::Dashboard => RowKind::Value,
             Self::AboutSystem | Self::StockRollback => RowKind::Other,
         }
     }
@@ -225,6 +231,10 @@ struct Shown {
     crown_level: u8,
     extra_memory: bool,
     extra_memory_note: u8,
+    dashboard: u8,
+    dashboards: u8,
+    /// Of the name of the one that is home, which comes a moment after its number.
+    dashboard_name: u32,
     debug_hud: bool,
     ble_connected: bool,
     font_ready: bool,
@@ -235,7 +245,7 @@ struct Shown {
 }
 
 impl Shown {
-    const fn of(sys: &SystemSnapshot) -> Self {
+    fn of(sys: &SystemSnapshot) -> Self {
         Self {
             wake_mode: sys.wake_mode,
             distance_preset: sys.distance_preset,
@@ -250,6 +260,9 @@ impl Shown {
             crown_level: sys.crown_level,
             extra_memory: sys.extra_memory,
             extra_memory_note: sys.extra_memory_note,
+            dashboard: sys.dashboard,
+            dashboards: sys.dashboards,
+            dashboard_name: sys.dashboard_name.bytes().fold(5381, |sum: u32, byte| sum.wrapping_mul(33) ^ byte as u32),
             debug_hud: sys.debug_hud,
             ble_connected: sys.ble_connected,
             font_ready: sys.font_ready,
@@ -443,6 +456,22 @@ impl SettingsApp {
                 let next = (sys.crown_level as i16).saturating_add(delta).clamp(0, 2) as u8;
                 (next != sys.crown_level).then_some(SettingDelta::SetCrownLevel(next))
             }
+            SettingRow::Dashboard => {
+                // The built-in one and the full slots, in their order; it stops at both ends.
+                let there = |slot: i16| slot == 0 || sys.dashboards & 1 << (slot - 1) != 0;
+                let step = delta.signum();
+                let mut at = sys.dashboard as i16;
+                for _ in 0..delta.unsigned_abs().min(8) {
+                    let mut next = at + step;
+                    while (0..=8).contains(&next) && !there(next) {
+                        next += step;
+                    }
+                    if (0..=8).contains(&next) {
+                        at = next;
+                    }
+                }
+                (at as u8 != sys.dashboard).then_some(SettingDelta::SetDashboard(at as u8))
+            }
             SettingRow::WakeMode => {
                 let now = match sys.wake_mode {
                     WakeMode::Off => 0i32,
@@ -498,7 +527,8 @@ impl SettingsApp {
             | SettingRow::TapSensitivity
             | SettingRow::WakeMode
             | SettingRow::Parallax
-            | SettingRow::CrownFeel => {
+            | SettingRow::CrownFeel
+            | SettingRow::Dashboard => {
                 self.editing = !self.editing;
                 // The head was free to move while the value was open: start from where it is.
                 self.tilt.let_go();
@@ -526,6 +556,8 @@ impl SettingsApp {
                 let _ = write!(out, "L{} R{}", sys.battery_left_pct.min(100), sys.battery_right_pct.min(100));
                 return;
             }
+            SettingRow::Dashboard if sys.dashboard == 0 => "Built in",
+            SettingRow::Dashboard => sys.dashboard_name.as_str(),
             SettingRow::AboutSystem => {
                 if sys.ble_connected { "Linked" } else { "Offline" }
             }
@@ -720,6 +752,9 @@ impl IoLocalApp for SettingsApp {
             hasher.write_u8(shown.crown_level);
             hasher.write_bool(shown.extra_memory);
             hasher.write_u8(shown.extra_memory_note);
+            hasher.write_u8(shown.dashboard);
+            hasher.write_u8(shown.dashboards);
+            hasher.write_u32(shown.dashboard_name);
             hasher.write_bool(shown.debug_hud);
             hasher.write_bool(shown.ble_connected);
             hasher.write_bool(shown.font_ready);

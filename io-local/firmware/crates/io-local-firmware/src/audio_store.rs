@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use io_local_pac::{mem, read32, write32};
 use io_local_storage::audio_log::{self, AudioChip, AudioLog, BlockTest, ChipFault, LogError, PageCache, TestPhase, MAX_BLOCKS, PAGE};
 use io_local_storage::nand::{self, EccClass};
-use io_local_storage::saved_log::{Reserve, RESERVE_BLOCKS, RESERVE_FIRST};
+use io_local_storage::saved_log::{DASH_FIRST, Reserve, RESERVE_BLOCKS, RESERVE_FIRST};
 use io_local_storage::NandFlash;
 
 pub const KIND_TEST: u32 = 24;
@@ -196,8 +196,10 @@ struct State {
     cache: PageCache,
     /// The microphone block on its way from the ring in memory to the chip.
     spill: [u8; PAGE],
-    /// Which of the four blocks set aside for saved settings the block map has not replaced.
+    /// Which of the four blocks set aside for saved settings, and of the four before them set
+    /// aside for dashboards, the block map has not replaced.
     reserve: [bool; RESERVE_BLOCKS],
+    dash_reserve: [bool; RESERVE_BLOCKS],
 }
 
 struct Shared(UnsafeCell<State>);
@@ -218,7 +220,7 @@ impl State {
 // SAFETY: only ever entered through `with`, which lets one caller in at a time.
 unsafe impl Sync for Shared {}
 
-static STATE: Shared = Shared(UnsafeCell::new(State { log: AudioLog::empty(), has_log: false, test: BlockTest::idle(), has_test: false, taken: false, found: false, cache: PageCache::new(), spill: [0; PAGE], reserve: [false; RESERVE_BLOCKS] }));
+static STATE: Shared = Shared(UnsafeCell::new(State { log: AudioLog::empty(), has_log: false, test: BlockTest::idle(), has_test: false, taken: false, found: false, cache: PageCache::new(), spill: [0; PAGE], reserve: [false; RESERVE_BLOCKS], dash_reserve: [false; RESERVE_BLOCKS] }));
 static BUSY: AtomicBool = AtomicBool::new(false);
 static PASSED: AtomicBool = AtomicBool::new(false);
 /// 0 not looked at, 1 can be read, 2 not usable (no chip, no block map, or no error correction).
@@ -307,9 +309,13 @@ fn look(state: &mut State) -> bool {
         WHY_NOT.store(4, Ordering::Relaxed);
         let (blocks, count) = ring()?;
         state.log.reset(&blocks[..count]);
-        // The last four blocks are the saved settings' (`crate::saved`): the log writes none
-        // of them from here on, and only finishes with sound an earlier firmware left there.
-        state.log.retire_from(RESERVE_FIRST);
+        // The last four blocks are the saved settings' (`crate::saved`) and the four before them
+        // the dashboards' (`crate::dash`): the log writes none of them from here on, and only
+        // finishes with sound an earlier firmware left there.
+        state.log.retire_from(DASH_FIRST);
+        for (at, usable) in state.dash_reserve.iter_mut().enumerate() {
+            *usable = blocks[..count].contains(&(DASH_FIRST + at as u16));
+        }
         for (at, usable) in state.reserve.iter_mut().enumerate() {
             *usable = blocks[..count].contains(&(RESERVE_FIRST + at as u16));
         }
@@ -453,6 +459,18 @@ fn store_block(state: &State) -> bool {
 /// off afterwards does not stop settings being saved. Until the first time, the area is still
 /// stock's filesystem and nothing is written.
 pub(crate) fn saved_access<R>(writing: bool, work: impl FnOnce(&mut dyn AudioChip, Reserve, &mut [u8; PAGE]) -> R) -> Result<R, &'static str> {
+    access(RESERVE_FIRST, writing, work)
+}
+
+/// The same for the dashboards made in Lens (`crate::dash`), in the four blocks before those.
+pub(crate) fn dash_access<R>(writing: bool, work: impl FnOnce(&mut dyn AudioChip, Reserve, &mut [u8; PAGE]) -> R) -> Result<R, &'static str> {
+    access(DASH_FIRST, writing, work)
+}
+
+/// Another has the chip: it is free again in a moment.
+pub(crate) const IN_USE: &str = "the storage chip is in use";
+
+fn access<R>(first: u16, writing: bool, work: impl FnOnce(&mut dyn AudioChip, Reserve, &mut [u8; PAGE]) -> R) -> Result<R, &'static str> {
     with(|state| {
         if !look(state) {
             return Err(why_not_usable());
@@ -470,11 +488,12 @@ pub(crate) fn saved_access<R>(writing: bool, work: impl FnOnce(&mut dyn AudioChi
         }
         let mut held = [false; RESERVE_BLOCKS];
         for (at, held) in held.iter_mut().enumerate() {
-            *held = state.log.holds(RESERVE_FIRST + at as u16);
+            *held = state.log.holds(first + at as u16);
         }
-        Ok(work(&mut Chip, Reserve { usable: state.reserve, held }, &mut state.spill))
+        let usable = if first == DASH_FIRST { state.dash_reserve } else { state.reserve };
+        Ok(work(&mut Chip, Reserve { usable, held }, &mut state.spill))
     })
-    .unwrap_or(Err("the storage chip is in use"))
+    .unwrap_or(Err(IN_USE))
 }
 
 /// Whether the phone has said to keep sound on the glasses (and they can).
@@ -669,8 +688,9 @@ fn test_step(state: &mut State, again: bool) {
         return;
     }
     if let Some((blocks, count)) = ring() {
-        // Never one of the four blocks set aside for saved settings (they are the list's last).
-        let count = blocks[..count].iter().filter(|&&block| block < RESERVE_FIRST).count();
+        // Never one of the eight blocks set aside for dashboards and saved settings (they are
+        // the list's last).
+        let count = blocks[..count].iter().filter(|&&block| block < DASH_FIRST).count();
         state.test.reset(&blocks[..count]);
         state.has_test = true;
     }

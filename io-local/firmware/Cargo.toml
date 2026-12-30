@@ -27,6 +27,7 @@ members = [
     "crates/io-local-sensors",
     "crates/io-local-storage",
     "crates/io-local-celt",
+    "crates/io-local-layout",
     "crates/io-local-firmware",
     "crates/io-local-mux",
 ]
@@ -76,6 +77,7 @@ io-local-imu = { path = "crates/io-local-imu" }
 io-local-sensors = { path = "crates/io-local-sensors" }
 io-local-storage = { path = "crates/io-local-storage" }
 io-local-celt = { path = "crates/io-local-celt" }
+io-local-layout = { path = "crates/io-local-layout" }
 
 [profile.dev]
 opt-level = "s"

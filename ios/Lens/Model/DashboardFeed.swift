@@ -215,6 +215,14 @@ final class DashboardFeed {
     private func sendOnce(force: Bool) async {
         // Kept on the phone, so whether or not there is a desktop.
         HostedApps.shared.keep(entriesForApps())
+        if BrainMode.isPhone {
+            await refreshWeather()
+            shown = DashboardFeedBody(events: await withTravel(upcomingEvents()), weather: weather, phoneBattery: batteryPercent(), phoneCharging: charging())
+            let missing = weatherEnabled && weather == nil ? " The weather is not there: \(weatherProblem.isEmpty ? "location access is off" : weatherProblem)." : ""
+            status = "Brought up to date at \(Date().formatted(date: .omitted, time: .shortened)), on this phone.\(missing)"
+            lastBody = nil
+            return
+        }
         guard let relay = Relay.current else {
             status = RelayError.badURL.localizedDescription
             return
@@ -236,7 +244,7 @@ final class DashboardFeed {
             status = "Sent at \(time): \(calendarPart), \(weatherPart)."
             await RemindersBridge.shared.sync()
         } catch {
-            status = (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            if let words = RelayCall.problem(error) { status = words }
         }
     }
 

@@ -25,15 +25,25 @@ enum LensDefaults {
     /// "Only with the glasses": nothing heard is kept or sent while the glasses are away.
     static let onlyWithGlasses = LensDefault(key: "listenWithGlassesOnly", comes: true)
 
-    // Trials, each of which costs battery or can make the glasses restart: off as they come,
-    // and switched off again by Lens when the glasses restart (`GlassesEars.trials`).
+    // Ways to spare the glasses' battery, each of which can go wrong: off as they come, and
+    // switched off again by Lens when the glasses restart (`GlassesEars.trials`).
 
     static let slowClock = LensDefault(key: "glassesSlowClock", comes: false)
-    static let radioSleep = LensDefault(key: "glassesRadioSleep", comes: false)
     static let deeperRest = LensDefault(key: "glassesDeeperRest", comes: false)
     static let deepSleep = LensDefault(key: "glassesDeepSleep", comes: false)
-    static let deepSleepClock = LensDefault(key: "glassesDeepSleepClock", comes: false)
+    /// How long the glasses are folded before their deep sleep.
+    static let deepSleepMinutes = 10
 
     static let everyday = [listenAllDay, onlyWithGlasses]
-    static let trials = [slowClock, radioSleep, deeperRest, deepSleep, deepSleepClock]
+    static let trials = [slowClock, deeperRest, deepSleep]
+
+    /// Switches Lens no longer has: the radio asleep between its events, and deep sleep with the
+    /// processor's clock stopped. The glasses are always told both are off
+    /// (`GlassesSession.audioStatus`).
+    static let retired = ["glassesRadioSleep", "glassesDeepSleepClock"]
+
+    /// Forget what an earlier Lens stored for them.
+    static func clearRetired(in defaults: UserDefaults = .standard) {
+        for key in retired { defaults.removeObject(forKey: key) }
+    }
 }

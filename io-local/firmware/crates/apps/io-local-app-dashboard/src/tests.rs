@@ -6,10 +6,10 @@ use io_local_app_sdk::DashboardActionKind as Kind;
 // The board is one static, as on the glasses, so these tests take turns.
 static TURN: Mutex<()> = Mutex::new(());
 
-struct Glasses {
-    app: DashboardApp,
-    sys: SystemSnapshot,
-    anim: DefaultAnimBank,
+pub(crate) struct Glasses {
+    pub app: DashboardApp,
+    pub sys: SystemSnapshot,
+    pub anim: DefaultAnimBank,
     _turn: MutexGuard<'static, ()>,
 }
 
@@ -19,7 +19,7 @@ fn measure(text: &str) -> f32 {
 }
 
 impl Glasses {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         reset();
         let mut sys = SystemSnapshot::default();
@@ -34,7 +34,7 @@ impl Glasses {
         }
     }
 
-    fn input(&mut self, input: AppInput) -> std::vec::Vec<DashboardAction> {
+    pub(crate) fn input(&mut self, input: AppInput) -> std::vec::Vec<DashboardAction> {
         let mut cmds = ShellCmdQueue::new();
         self.app.on_input(input, &self.sys, &mut self.anim, &mut cmds);
         cmds.iter()
@@ -45,18 +45,18 @@ impl Glasses {
             .collect()
     }
 
-    fn press(&mut self) -> std::vec::Vec<DashboardAction> {
+    pub(crate) fn press(&mut self) -> std::vec::Vec<DashboardAction> {
         self.input(AppInput::CrownPress)
     }
 
     /// One click down, as a turn of its own: the crown had stopped.
-    fn down(&mut self) -> std::vec::Vec<DashboardAction> {
+    pub(crate) fn down(&mut self) -> std::vec::Vec<DashboardAction> {
         self.rest(500);
         self.input(AppInput::CrownRotate(1))
     }
 
     /// `ms` go by, and the dashboard is looked in on.
-    fn rest(&mut self, ms: u32) {
+    pub(crate) fn rest(&mut self, ms: u32) {
         self.sys.now_ms = self.sys.now_ms.wrapping_add(ms);
         self.app.tick(0.0, &self.sys, &mut self.anim, &mut ShellCmdQueue::new());
     }
@@ -69,7 +69,7 @@ impl Glasses {
         }
     }
 
-    fn up(&mut self) -> std::vec::Vec<DashboardAction> {
+    pub(crate) fn up(&mut self) -> std::vec::Vec<DashboardAction> {
         self.rest(500);
         self.input(AppInput::CrownRotate(-1))
     }
@@ -122,7 +122,7 @@ impl Glasses {
     }
 }
 
-fn rows(field: u8, rev: u8, rows: &[&str]) {
+pub(crate) fn rows(field: u8, rev: u8, rows: &[&str]) {
     if rows.is_empty() {
         update(field, 0, 0, rev, b"");
     }

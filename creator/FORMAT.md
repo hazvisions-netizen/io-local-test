@@ -1,10 +1,11 @@
 # Dashboards for the glasses: the format
 
-Version 1, 29 December 2026. A dashboard is a home page and, if wanted, a left and a right page. A person makes it with
+Versions 1 and 2, 29 December 2026. A dashboard is a home page and, if wanted, a left and a right page. A person makes it with
 `creator.html`, in Lens or in a browser. The glasses draw it from a few hundred bytes.
 
-**State: the firmware does not read this format yet.** The packer, the check, the page and the Lens side exist and are
-tested. What the firmware must do and decide is in section 9.
+**State.** The firmware reads versions 1 and 2 (`io-local-layout`). Version 2 adds what the phone plays (section 3, "Music").
+**Lens takes only version 1 so far** (`ios/Lens/Link/DashboardFiles.swift`): until it takes 2 as well, a dashboard with
+music on it cannot be sent.
 
 `layout.mjs` is the reference. If this text and that file disagree, the file is right and this text has a mistake.
 
@@ -14,7 +15,7 @@ tested. What the firmware must do and decide is in section 9.
 | `src/` | The page: `page.html`, `style.css`, `glass.js` (the picture), `editor.js`, `font.mjs` (made, see section 5) |
 | `templates/` | The nine templates, as files a person could open |
 | `build.mjs` | Puts `creator.html` together, and the same file into `ios/Lens/Resources/`. Never edit those two |
-| `test/` | `node --test creator/test/`. `golden.json` has the bytes and checksum of each template |
+| `test/` | `node --test creator/test/`. `golden.json` has the bytes and checksum of each template, and of `music-parts`, a layout with music in every way |
 | `tools/browser.mjs` | Uses the page in a headless Chromium and takes pictures |
 | `tools/glyphs/` | Makes `src/font.mjs` from the glasses' font with the firmware's own rasteriser |
 
@@ -87,6 +88,7 @@ Every widget is clipped to its box. "Line" is 20, 24 or 28 pixels for size 16, 1
 | `weather` | 15 | 64 | 24 | `words`, `tier`, `align` | Icon and temperature; words if there is room for all of them |
 | `notes` | 16 | 160 | line x (`rows` + 1 with `show_text`) | `rows` 1-5 (3), `size` 19, `show_text`, `skip_next`, `within` 0-255 (0), `tier`, `press` item | Notifications, a row each |
 | `note` | 17 | 160 | 52 | `show_text`, `within` 0-255 (0), `tier`, `press` item | The newest notification, large |
+| `music` | 18 | 160 | line x `lines` | `size` 19, `lines` 1-2 (2), `player`, `tier`, `press` item | Version 2. What the phone plays |
 
 - Size 16 and `live` cannot be `quiet`: small quiet words vanish in daylight.
 - `style: times`, `skip_next` on a `list`: only for `today` and `agenda`. `press: tick`: only for `today` and `todos`.
@@ -109,6 +111,21 @@ Every widget is clipped to its box. "Line" is 20, 24 or 28 pixels for size 16, 1
   when only the newest is left out.
 - `press: item` opens the Notifications page at that item.
 
+### Music
+
+- Version 2. The iPhone itself tells the glasses what plays, in any app (`io-local-bt/src/ams.rs`). Lens has no part in it, so
+  Lens cannot show the real song in "My day right now".
+- `lines: 2`: a sign and the title, and the artist at size 16 under it. `lines: 1`: `Title - Artist`. The sign says what it
+  does now: a triangle while it plays, two bars while it is paused.
+- `player`: the name of the app at the right, size 16. It is left out if it needs more than a third of the width.
+- Never a hole: "Nothing playing" when nothing does. Nothing at all is drawn while the phone is not linked. To hide the
+  widget, use the condition `music.title present`.
+- A song without a title has the name of its app as its title.
+- `press: item` opens the Music page.
+- The glasses keep 64 bytes of the title, 48 of the artist and the album, 24 of the app. A longer one ends in `...`.
+- The place in the song is not a field: it would mean a new picture every second.
+- **The glasses ask the phone for music only while a dashboard in use has something of it.** One without it costs nothing.
+
 ## 4. Fields and conditions
 
 Text may mix words and `{field}`. **If one field in a text is not known, the whole text is not drawn.** Times are written
@@ -130,10 +147,12 @@ as `9:41`.
 | notification.app 93, notification.from 94, notification.age 95, notification.age_min 96 | text, text, text, number | The newest one. Age: "now", "2 min" |
 | today 100, agenda 101, todos 102, agents 103 | list | Only for `list` |
 | live.all 110, live.agents 111 | live | Only for `live` |
+| music.title 120, music.artist 121, music.state 122, music.app 123, music.playing 124, music.album 125 | text, text, text, text, flag, text | Version 2. Missing when nothing plays. `music.state`: "Playing", "Paused". `music.playing` is 1 while it plays, and 0 while paused |
 
 A condition is one test, or two joined by `and`: `field <= n`, `> n`, `>= n`, `== n`, `field missing`, `field present`.
 `n` is 0 to 65535. A time is in minutes after midnight. A comparison with a value that is not known is false. Examples:
-`notifications.count > 0`, and `notification.age_min <= 30` for "the newest is at most 30 minutes old".
+`notifications.count > 0`, `notification.age_min <= 30` for "the newest is at most 30 minutes old", `music.playing == 1` for
+"music is playing" and `music.title present` for "music is playing or paused".
 
 ## 5. Sharp text
 
@@ -171,7 +190,7 @@ Open Font License 1.1.
 
 Little-endian. In this order: header, pages, widgets, conditions, strings. The length must fit exactly.
 
-**Header, 32 bytes:** `44 4C` ("DL"); version 1; 0; number of pages, widgets, conditions, strings (1 byte each); bytes of
+**Header, 32 bytes:** `44 4C` ("DL"); version 1 or 2; 0; number of pages, widgets, conditions, strings (1 byte each); bytes of
 all strings (u16); 0 (u16); name, 20 bytes, filled with 0.
 
 **Page, 4 bytes:** which (home 0, left 1, right 2), first widget, number of widgets (not 0), 0. Pages come in that order and
@@ -189,7 +208,7 @@ cover all widgets without gaps.
 | 10 | Condition, 255 for always |
 | 11 | Press, 0 for none |
 | 12 | Icon, 0 for none |
-| 13 | Flags: 1 `date`, 2 `words`, 4 `skip_next`, 8 `show_text` |
+| 13 | Flags: 1 `date`, 2 `words`, 4 `skip_next`, 8 `show_text`, 16 `player` |
 | 14 | `rows` or `lines`, else 0 |
 | 15 | `max`; or `within`; or the field id of `far`; or 1 for `style: times`; else 0 |
 
@@ -202,7 +221,8 @@ Every byte a kind does not use has the value above for "none". Anything else is 
 bytes over the link and into storage; it is not part of the layout.
 
 **Versions.** An id is never used again for something else. A new id, or a new meaning, is a new version. The glasses refuse
-a version they do not know. A packer writes the lowest version that can hold the layout.
+a version they do not know. A packer writes the lowest version that can hold the layout. Bytes that say version 1 and hold
+an id of version 2 (kind 18, fields 120 to 125) are refused.
 
 ## 7. The check
 
@@ -239,22 +259,24 @@ Everything else keeps its tier.
 
 ### To the glasses
 
-Proposed; Lens sends nothing yet. App tag `0x05`, parts of at most 440 bytes as for hosted apps: list, put a part, preview
-(shown, not kept), use, delete. The answer is accepted, or refused with a reason and the widget's number. The checksum goes
-with the last part. All nine templates fit one part. In Lens, make a type that follows `DashboardGlasses`
-(`ios/Lens/Link/DashboardFiles.swift`) and give it to `DashboardLibrary.shared.glasses`. Nothing else in Lens changes.
+App tag `0x05` on the application channel, parts of at most 440 bytes: list, part, preview (shown, not kept), going (still
+wanted), over, store, delete, rename, use. The messages and their answers are in `io-local-layout/src/link.rs`; Lens's side is
+`ios/Lens/Link/DashboardWire.swift`. An answer says done, busy, send again, or refused with a reason and the widget's number.
 
-### To decide
+### Decided
 
-1. Storage: the study proposes blocks 996-999, eight layouts, and settings key 11 for the one in use.
-2. Which view each `open:` press leads to, and whether each exists. `item` on a notification needs the page to open at an item.
-3. The age of a notification. `Notice.minute` has no day, so after 24 hours it starts again at 0. It needs a day or a running count.
-4. When notifications stop being new: only when their page is opened, as now, or also after some time on a created home.
-5. A 12-hour or 24-hour clock. The preview has the hour from 1 to 12.
-6. `focus` during an event and for all-day events. The preview shows only the next event to begin.
-7. Letters outside ASCII in data. The preview folds them to plain ones.
-8. Which part of a frame has to be drawn again when one field changes, and what happens if a page is too slow.
-9. How a preview is marked on the glasses, and when it ends by itself.
+1. Storage: blocks 996-999, eight layouts, settings key 11 for the one in use (the slot, and whether it is trusted).
+2. Presses open the agents or one agent, Live for a card, the to-dos, the day, the notifications, and the driving screen or the
+   Nav app for a route.
+3. The age of a notification is counted from when the glasses are on. After a day it says `1 d+`.
+4. Notifications stop being new only when their page is opened.
+5. A 12-hour clock without AM or PM, as on the built-in home.
+6. `focus` shows only the next event to begin.
+7. Accented Latin letters are drawn plain. Other letters outside ASCII are left out.
+8. Each widget is laid out again only when what it shows changes; a frame is sent whole. Over 60 ms for one eye, five times
+   running, switches the dashboard off.
+9. A preview is marked by a short dim line at the bottom. It ends when Lens says so, when the link drops, or after 60 s without
+   a word from Lens.
 
 ## 10. Lens and the page
 
@@ -269,10 +291,11 @@ through the message `lens`, and each message has an answer:
 | rename / delete | id, name / id | |
 | draft / getDraft | text / - | - / text |
 | share / import | name, text / - | - / text, or null |
-| send / preview | name, bytes / bytes (base64) | `{shown, message}` |
+| send | name, bytes (base64) | `{shown, message}`; both empty when the sheet was closed |
+| preview | bytes (base64), page (0 home, 1 left, 2 right) | `{shown, message}` |
 | tap | | A small tap in the hand |
 
-Lens calls `lensOpen(text)` for a file opened from outside, and `lensDay(day)` with today's data. The day stays in the page's
+Lens calls `lensOpen(text)` for a file opened from outside, `lensLive(on)` when a preview can begin or is to stop, and `lensDay(day)` with today's data. The day stays in the page's
 memory and is checked there like any other input.
 
 ## 11. What changed from the three studies

@@ -366,6 +366,7 @@ dependencies = [
  "io-local-font",
  "io-local-gpu",
  "io-local-gpu-backend",
+ "io-local-layout",
  "io-local-ui",
  "libm",
 ]
@@ -401,6 +402,7 @@ dependencies = [
  "heapless",
  "io-local-anim",
  "io-local-app-sdk",
+ "io-local-bt",
  "io-local-icons",
  "io-local-protocol",
  "io-local-ui",
@@ -501,12 +503,18 @@ dependencies = [
  "io-local-app-settings",
  "io-local-bt",
  "io-local-celt",
+ "io-local-display",
  "io-local-font",
+ "io-local-gpu",
+ "io-local-gpu-backend",
  "io-local-hal",
  "io-local-icons",
  "io-local-imu",
+ "io-local-layout",
  "io-local-protocol",
+ "io-local-sensors",
  "io-local-shell",
+ "io-local-storage",
  "io-local-ui",
  "libm",
 ]
@@ -553,6 +561,7 @@ dependencies = [
  "io-local-hal",
  "io-local-icons",
  "io-local-imu",
+ "io-local-layout",
  "io-local-pac",
  "io-local-protocol",
  "io-local-sensors",
@@ -629,6 +638,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-local-layout"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+]
+
+[[package]]
 name = "io-local-mux"
 version = "0.1.0"
 
@@ -677,6 +693,7 @@ dependencies = [
  "heapless",
  "io-local-boot",
  "io-local-hal",
+ "io-local-layout",
  "io-local-pac",
 ]
 

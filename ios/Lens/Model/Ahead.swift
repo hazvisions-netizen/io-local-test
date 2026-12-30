@@ -225,7 +225,7 @@ final class Ahead {
             nudges = try await relay.answerNudge(nudge.id, answer.rawValue)
             return nil
         } catch {
-            return (error as? RelayError)?.localizedDescription ?? error.localizedDescription
+            return RelayCall.problem(error)
         }
     }
 

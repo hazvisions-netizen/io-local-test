@@ -38,6 +38,10 @@ struct HostedPackage: Sendable, Equatable {
     let hosts: [String]
     /// Hosts it names that are always refused, to show.
     let refusedHosts: [String]
+    /// Addresses on the home network the manifest names. Others come from its settings.
+    let homes: [HostedHome]
+    /// What the owner fills in for it on the phone.
+    let fields: [HostedField]
     let permissions: [String]
     /// The icon on the glasses, by the glasses' own name for it.
     let icon: String
@@ -47,6 +51,8 @@ struct HostedPackage: Sendable, Equatable {
     /// The one permission there is to give so far: the next calendar entries.
     static let calendar = "iolocal.calendar"
     var wantsCalendar: Bool { permissions.contains(Self.calendar) }
+    /// Every address at home the owner may let it reach: the manifest's, and those filled in.
+    func named(_ settings: HostedSettings) -> Set<HostedHome> { settings.homes.union(homes) }
     /// Permissions asked for that Lens does not offer: the app runs without them.
     var notOffered: [String] { permissions.filter { $0 != Self.calendar } }
 
@@ -74,16 +80,25 @@ struct HostedPackage: Sendable, Equatable {
         name = GlassesWire.text(name, bytes: HostedWire.maxNameBytes)
         self.name = name.isEmpty ? String(id.split(separator: ".").last ?? "App").prefix(HostedWire.maxNameBytes).description : name
 
-        var hosts: [String] = [], refused: [String] = []
+        var hosts: [String] = [], refused: [String] = [], homes: [HostedHome] = []
         for raw in ((manifest["networkHosts"] as? [Any]) ?? []).prefix(16) {
             guard let raw = raw as? String else { continue }
-            if let host = HostedNet.plainHost(raw), !HostedNet.isDenied(host) {
+            if let host = HostedNet.plainHost(raw), !HostedNet.isDenied(host), !HostedHome.isHomeName(host) {
                 if !hosts.contains(host) { hosts.append(host) }
             } else {
                 refused.append(String(raw.prefix(80)))
             }
         }
-        (self.hosts, refusedHosts) = (hosts, refused)
+        for raw in ((manifest["homeHosts"] as? [Any]) ?? []).prefix(16) {
+            guard let raw = raw as? String else { continue }
+            if let home = try? HostedHome.read(raw) {
+                if !homes.contains(home) { homes.append(home) }
+            } else {
+                refused.append(String(raw.prefix(80)))
+            }
+        }
+        (self.hosts, self.homes, refusedHosts) = (hosts, homes, refused)
+        fields = try HostedField.list(manifest["settings"])
         permissions = ((manifest["permissions"] as? [Any]) ?? []).compactMap { ($0 as? String).map { String($0.prefix(64)) } }.prefix(32).map { $0 }
         // Our own word in the manifest; RayNeo's `icon` names a picture, which is not drawn.
         let icon = manifest["iolocalIcon"] as? String ?? "apps"

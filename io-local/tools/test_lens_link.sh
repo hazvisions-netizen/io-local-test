@@ -10,6 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ -f local.env ] && . ./local.env
 MAC="${LENS_MAC_HOST:-mac}"
+# The app shows its own copy of the privacy statement; both have to say the same.
+cmp PRIVACY.md ios/Lens/Resources/PRIVACY.md
 RESPONDER=io-local/firmware/target/x86_64-unknown-linux-gnu/debug/rnlink_stdio
 (cd io-local/firmware && cargo build -q --offline --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin rnlink_stdio)
 rsync -a --delete --exclude build --exclude DerivedData --exclude .build --exclude '*.xcodeproj' ios/ "$MAC":Developer/lens-link/

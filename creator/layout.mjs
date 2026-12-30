@@ -2,7 +2,10 @@
 // and the one check both go through. FORMAT.md says the same in words. No dependencies: the creator
 // page has this file inside it, and the tests run it in Node.
 
-export const VERSION = 1;
+export const VERSION = 2;
+/// What version 2 brought: the music widget and the fields about music. Without them a layout is
+/// written as version 1, which older glasses take as well.
+const newer = (id, kind) => (kind ? id >= 18 : id >= 120);
 export const SCREEN = { w: 540, h: 220 };
 /// Where a widget may be. The display is dim and soft outside it.
 export const SAFE = { l: 56, t: 12, r: 484, b: 212 };
@@ -35,6 +38,7 @@ export const FIELDS = {
   "notifications.count": [90, "number"], "notifications.new": [91, "number"], "notifications.line": [92, "text"],
   "notification.app": [93, "text"], "notification.from": [94, "text"], "notification.age": [95, "text"], "notification.age_min": [96, "number"],
   "live.all": [110, "live"], "live.agents": [111, "live"],
+  "music.title": [120, "text"], "music.artist": [121, "text"], "music.state": [122, "text"], "music.app": [123, "text"], "music.playing": [124, "flag"], "music.album": [125, "text"],
 };
 /// The icons, by the glasses' own numbers plus one. `sky` is the weather's icon, whatever it is.
 export const ICONS = { sun: 1, moon: 2, partly: 3, cloud: 4, rain: 5, snow: 6, calendar: 7, timer: 8, bell: 9, mic: 10, pause: 11, battery: 12, linklost: 13, todo: 14, spark: 15, left: 16, right: 17, sky: 64 };
@@ -66,16 +70,17 @@ export const KINDS = {
   focus: { id: 14, w: 160, h: 52, props: { words: yes, tier } },
   weather: { id: 15, w: 64, h: 24, props: { words: yes, tier, align } },
   notes: { id: 16, w: 160, h: (w) => LINE[w.size] * (w.rows + (w.show_text ? 1 : 0)), props: { ...rows(3, 5), size, show_text: yes, skip_next: yes, within: { int: [0, 255], default: 0 }, tier, press: { oneOf: ["item"], default: null } } },
+  music: { id: 18, w: 160, h: (w) => LINE[w.size] * w.lines, props: { size, lines: { int: [1, 2], default: 2 }, player: yes, tier, press: { oneOf: ["item"], default: null } } },
   note: { id: 17, w: 160, h: 52, props: { show_text: yes, within: { int: [0, 255], default: 0 }, tier, press: { oneOf: ["item"], default: null } } },
 };
-const FLAGS = { date: 1, words: 2, skip_next: 4, show_text: 8 };
+const FLAGS = { date: 1, words: 2, skip_next: 4, show_text: 8, player: 16 };
 const OPS = { "<=": 1, ">": 2, ">=": 3, "==": 4, missing: 5, present: 6 };
 
 /// The conditions the creator offers. A file may name others in the same form.
 export const PRESETS = {
   soon: "next.in_min <= 10", far: "next.in_min > 10", event: "next.in_min present", noevent: "next.in_min missing and linked == 1",
   todo: "todos.count >= 1", agent: "agents.waiting >= 1", noagent: "agents.waiting == 0", late: "reminder.late == 1", route: "nav.road present",
-  morning: "time <= 719", evening: "time >= 1080", noroute: "nav.road missing", notes: "notifications.count > 0", nonotes: "notifications.count == 0", newnotes: "notifications.new > 0", fresh: "notification.age_min <= 30", lowbat: "battery <= 19",
+  morning: "time <= 719", evening: "time >= 1080", noroute: "nav.road missing", notes: "notifications.count > 0", nonotes: "notifications.count == 0", newnotes: "notifications.new > 0", fresh: "notification.age_min <= 30", music: "music.playing == 1", track: "music.title present", nomusic: "music.title missing", lowbat: "battery <= 19",
 };
 
 const own = (o, k) => typeof k === "string" && Object.hasOwn(o, k);
@@ -158,7 +163,7 @@ export function holds(text, get) {
 export function validate(doc) {
   const errors = [], say = (code, message, page = null, index = null) => errors.push({ page, index, code, message });
   if (!plain(doc)) return say("not-a-layout", "This is not a dashboard."), errors;
-  if (doc.format !== VERSION) return say("version", Number.isInteger(doc.format) && doc.format > VERSION ? "This dashboard is from a newer version of Lens." : "This is not a dashboard."), errors;
+  if (!Number.isInteger(doc.format) || doc.format < 1 || doc.format > VERSION) return say("version", Number.isInteger(doc.format) && doc.format > VERSION ? "This dashboard is from a newer version of Lens." : "This is not a dashboard."), errors;
   for (const k of Object.keys(doc)) if (!["format", "name", "pages", "when"].includes(k)) say("unknown-key", `"${k.slice(0, 24)}" is not part of a dashboard.`);
   if (typeof doc.name !== "string" || !doc.name.trim() || doc.name.length > LIMITS.name || /[^ -~]/.test(doc.name)) say("name", `The name must have 1 to ${LIMITS.name} plain letters.`);
   const when = doc.when === undefined ? {} : doc.when, known = new Set();
@@ -247,13 +252,16 @@ export function normalize(doc) {
       return out;
     });
   }
-  return { format: VERSION, name: doc.name, pages, when };
+  const fields = (text) => parseTemplate(text).flatMap((p) => p.field ?? []);
+  const asks = [...Object.values(pages).flat().flatMap((w) => (w.text ? fields(w.text) : [])), ...Object.values(when).flatMap((c) => parseCondition(c).map((t) => t.field))];
+  const isNew = Object.values(pages).flat().some((w) => newer(KINDS[w.kind].id, true)) || asks.some((f) => newer(FIELDS[f][0]));
+  return { format: isNew ? VERSION : 1, name: doc.name, pages, when };
 }
 
 /// The file's text: a widget a line, so two versions can be compared by eye.
 export function fileText(doc) {
   const f = normalize(doc), J = JSON.stringify;
-  return `{\n "format": ${VERSION},\n "name": ${J(f.name)},\n "pages": {\n${Object.entries(f.pages).map(([p, l]) => `  ${J(p)}: [${l.map((w) => "\n   " + J(w)).join(",")}]`).join(",\n")}\n },\n "when": ${J(f.when)}\n}\n`;
+  return `{\n "format": ${f.format},\n "name": ${J(f.name)},\n "pages": {\n${Object.entries(f.pages).map(([p, l]) => `  ${J(p)}: [${l.map((w) => "\n   " + J(w)).join(",")}]`).join(",\n")}\n },\n "when": ${J(f.when)}\n}\n`;
 }
 
 /// A file from somebody else. Known parts are taken with every value held to its limits, and the
@@ -266,7 +274,7 @@ export function openFile(text) {
   if (!plain(f) || !Number.isInteger(f.format) || !plain(f.pages)) throw Error("This is not a dashboard file.");
   if (f.format > VERSION) throw Error("This file is from a newer version. Update Lens to open it.");
   if (f.format < 1) throw Error("This is not a dashboard file.");
-  const when = plain(f.when) ? f.when : {}, out = { format: VERSION, name: fold(f.name ?? "").trim().slice(0, LIMITS.name).trim() || "My dashboard", pages: { home: [] }, when: {} };
+  const when = plain(f.when) ? f.when : {}, out = { format: 1, name: fold(f.name ?? "").trim().slice(0, LIMITS.name).trim() || "My dashboard", pages: { home: [] }, when: {} };
   let lost = 0, moved = 0, total = 0;
   for (const page of PAGE_NAMES) {
     const list = own(f.pages, page) && Array.isArray(f.pages[page]) ? f.pages[page] : [], kept = [];
@@ -351,7 +359,7 @@ function encode(doc) {
   const tests = conds.flatMap((c) => { const t = parseCondition(f.when[c]); return [0, 1].flatMap((i) => (t[i] ? [FIELDS[t[i].field][0], OPS[t[i].op], t[i].value & 255, t[i].value >> 8] : [0, 0, 0, 0])); });
   const text = strings.flatMap((s) => [s.length, ...s]);
   const name = Array.from({ length: LIMITS.name }, (_, i) => f.name.charCodeAt(i) || 0);
-  return Uint8Array.from([0x44, 0x4c, VERSION, 0, pages.length / 4, widgets.length, conds.length, strings.length, text.length & 255, text.length >> 8, 0, 0, ...name, ...pages, ...widgets.flat(), ...tests, ...text]);
+  return Uint8Array.from([0x44, 0x4c, f.format, 0, pages.length / 4, widgets.length, conds.length, strings.length, text.length & 255, text.length >> 8, 0, 0, ...name, ...pages, ...widgets.flat(), ...tests, ...text]);
 }
 
 /// The bytes for the glasses. Throws the first thing wrong with a layout that has something wrong.
@@ -367,7 +375,8 @@ export function unpack(bytes) {
   if (!(bytes instanceof Uint8Array)) no("not bytes");
   if (bytes.length > LIMITS.bytes) no("too large");
   if (bytes.length < 32 || bytes[0] !== 0x44 || bytes[1] !== 0x4c) no("not a layout");
-  if (bytes[2] !== VERSION) no("another version");
+  if (bytes[2] < 1 || bytes[2] > VERSION) no("another version");
+  const known = (id, kind) => { if (bytes[2] < 2 && newer(id, kind)) no("something of a later version"); };
   const u16 = (at) => bytes[at] | bytes[at + 1] << 8, [pages, widgets, conds, strings] = bytes.subarray(4, 8), textBytes = u16(8);
   if (bytes[3] || bytes[10] || bytes[11]) no("a spare byte is set");
   if (pages < 1 || pages > 3 || widgets > LIMITS.widgets || conds > LIMITS.conditions || strings > LIMITS.strings) no("too many parts");
@@ -383,7 +392,7 @@ export function unpack(bytes) {
     let t = "";
     for (let j = at + 1; j <= at + n; j++) {
       const c = bytes[j];
-      if (c === 1) { const f = j < at + n ? FIELD_OF.get(bytes[++j]) : undefined; if (!f) no("a bad field in a string"); t += `{${f}}`; }
+      if (c === 1) { const f = j < at + n ? FIELD_OF.get(bytes[++j]) : undefined; if (!f) no("a bad field in a string"); known(bytes[j]); t += `{${f}}`; }
       else if (c < 32 || c > 126 || c === 0x7b || c === 0x7d) no("a bad letter in a string");
       else t += String.fromCharCode(c);
     }
@@ -398,11 +407,12 @@ export function unpack(bytes) {
       if (!op) { if (f || value || o === atC + 8 * i) no("an empty test"); continue; }
       const field = FIELD_OF.get(f), word = back(OPS, op);
       if (!field || !word || (op >= 5 && value)) no("a bad test");
+      known(f);
       tests.push({ field, op: word, value });
     }
     rules.push(conditionText(tests));
   }
-  const doc = { format: VERSION, name, pages: {}, when: {} }, seen = [];
+  const doc = { format: 1, name, pages: {}, when: {} }, seen = [];
   let first = 0;
   for (let p = 0; p < pages; p++) {
     const [which, from, count, spare] = bytes.subarray(32 + 4 * p, 36 + 4 * p);
@@ -415,6 +425,7 @@ export function unpack(bytes) {
   function widget(n) {
     const b = bytes.subarray(atW + 16 * n, atW + 16 * n + 16), kind = KIND_OF.get(b[0]);
     if (!kind) no("an unknown kind", n);
+    known(b[0], true);
     const props = KINDS[kind].props, w = { kind, box: [b[2] | b[3] << 8, b[4], b[6] | b[7] << 8, b[5]] }, rest = { text: b[8] !== 255, field: b[9] !== 0, press: b[11] !== 0, icon: b[12] !== 0, flags: b[13], rows: b[14], extra: b[15] };
     const take = (k, v, given) => { if (given && v === undefined) no(`a bad ${k}`, n); if (given) w[k] = v; };
     if (b[1] & 0xc0 || (b[1] & 3) === 3 || (b[1] >> 4 & 3) === 3) no("a bad style", n);

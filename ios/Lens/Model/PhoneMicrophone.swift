@@ -78,9 +78,17 @@ final class PhoneMicrophone: GlassesVoice {
         microphone.capture(false)
     }
 
+    /// Nothing is listened to, asked for or not, before that was agreed to once.
+    private func agreed() throws {
+        guard !ListeningConsent.agreed() else { return }
+        ListeningAsk.shared.ask()
+        throw RNLink.Failure(ListeningConsent.needed)
+    }
+
     // MARK: One thing said
 
     func listen() async throws -> String {
+        try agreed()
         guard !busy, !samplePreparing else { throw RNLink.Failure("The phone is already listening.") }
         listening = true
         defer {
@@ -110,8 +118,8 @@ final class PhoneMicrophone: GlassesVoice {
             LinkJournal.note("heard nobody speak: nothing stood out from the room")
             return ""
         }
-        guard let relay = Relay.current else { throw RelayError.badURL }
-        return try await relay.transcribe(audio, type: "audio/wav")
+        guard let brain = Brain.current else { throw RelayError.badURL }
+        return try await brain.transcribe(audio, type: "audio/wav")
     }
 
     func stop() async { ending = .stopped }
@@ -137,6 +145,7 @@ final class PhoneMicrophone: GlassesVoice {
     /// microphone from the cards the way a prompt does, and keeps the quiet between words too.
     /// End it with `endSample`, which gives the microphone back.
     func beginSample() async throws {
+        try agreed()
         guard !busy, !samplePreparing else {
             throw RNLink.Failure("The microphone is busy with the glasses. Try again when that is done.")
         }
@@ -180,6 +189,7 @@ final class PhoneMicrophone: GlassesVoice {
     /// said, and once more, whole, when the speaker pauses. A draft does not wait for the one
     /// before it to be answered; an answer that comes back after a later one is dropped.
     func startTranslating(line: @escaping @Sendable (String, String) -> Void) async throws {
+        try agreed()
         guard translation == nil else { return }
         guard !listening, sampling == nil, !samplePreparing else { throw RNLink.Failure("The phone is already listening.") }
         preparing = true
@@ -200,6 +210,7 @@ final class PhoneMicrophone: GlassesVoice {
         saying += 1
         TranslateSaid.shared.clear()
         let from = Self.spokenLanguage
+        if BrainMode.isPhone, from == "auto" { throw RNLink.Failure(PhoneMind.pickLanguage) }
         let say = TranslateSaid.asked(for: from)
         // Left to the desktop, the pair is worked out and kept for this run of Translate.
         let auto = from == "auto"
@@ -220,7 +231,7 @@ final class PhoneMicrophone: GlassesVoice {
                 let order = self.draftsSent
                 let audio = microphone.wav(clear: false)
                 Task {
-                    let result = try? await Relay.current?.translate(audio, from: from, partial: true)
+                    let result = try? await Brain.current?.translate(audio, from: from, partial: true, say: false, session: nil, own: nil)
                     self.draftsOut -= 1
                     guard let result, !result.english.isEmpty, number > self.finishedSentence, number >= self.shownSentence,
                           order > self.draftShown, ContinuousClock.now >= self.sayUntil else { return }
@@ -239,15 +250,21 @@ final class PhoneMicrophone: GlassesVoice {
                 self.draftAt = 0
                 Task {
                     LinkJournal.note("sentence \(number) ended (\(String(format: "%.1f", seconds)) s)")
-                    let own = auto ? microphone.own(of: audio) : nil
-                    guard let result = try? await Relay.current?.translate(audio, from: from, partial: false, say: say,
-                                                                         session: session, own: own) else {
+                    let own = auto || BrainMode.isPhone ? microphone.own(of: audio) : nil
+                    let result: Relay.Translation
+                    do {
+                        guard let brain = Brain.current else { throw RelayError.badURL }
+                        result = try await brain.translate(audio, from: from, partial: false, say: say, session: session, own: own)
+                    } catch {
                         LinkJournal.note("sentence \(number): the desktop did not answer")
                         // Said on the glasses, so silence is never mistaken for nothing being said.
                         self.failures += 1
-                        if self.failures == 2 {
+                        // By itself the phone knows at once what is the matter.
+                        if BrainMode.isPhone, !RelayCall.calledOff(error) {
+                            line("", (error as? AIError)?.lens ?? error.localizedDescription)
+                        } else if self.failures == 2 {
                             LinkJournal.note("translation could not reach the desktop")
-                            line("", "Cannot reach the desktop. Is Tailscale on?")
+                            line("", Relay.current == nil ? RelayAddress.missing : "Can't reach your relay.")
                         }
                         return
                     }

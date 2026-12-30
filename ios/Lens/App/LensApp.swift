@@ -7,6 +7,8 @@ struct LensApp: App {
 
     init() {
         Crumbs.begin()
+        // Before anything asks whether to listen: a phone that was listening goes on as it was.
+        ListeningConsent.settle()
         _trouble = State(initialValue: Crumbs.endedWhileOpening)
         Theme.install()
         LinkJournal.keep(at: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("link-journal.txt"))
@@ -49,9 +51,18 @@ struct LensApp: App {
         Crumbs.mark("microphone")
         await PhoneMicrophone.shared.hold()
         // Listening that was on stays on across a restart or an update of Lens.
+        ProactiveCards.shared.follow()
         MeetingRecorder.shared.keepListening()
         Crumbs.mark("opened")
-        if UIApplication.shared.applicationState == .background { Crumbs.settled() }
+        if UIApplication.shared.applicationState == .background { Crumbs.settled("opened in the background") }
+    }
+
+    /// A relay address was saved: what waited for one starts now, not at its next turn.
+    static func relaySet() async {
+        Task { await WakePhrase.shared.learnName() }
+        MeetingRecorder.shared.keepListening()
+        await VoiceBook.shared.load()
+        await DashboardFeed.shared.send(force: true)
     }
 
     var body: some Scene {
@@ -91,6 +102,12 @@ struct RootView: View {
         }
     }()
     @State private var navigator = Navigator.shared
+    @State private var askRelay = RelayAddress.shouldAsk()
+    @State private var consent = ListeningAsk.shared
+    @Environment(\.scenePhase) private var scene
+    @AppStorage(RelayAddress.key) private var relayAddress = ""
+    @AppStorage(BrainMode.key) private var brain = ""
+    private var alone: Bool { brain == BrainMode.phone.rawValue }
 
     var body: some View {
         TabView(selection: $tab) {
@@ -100,10 +117,18 @@ struct RootView: View {
             NavigateView()
                 .tabItem { Label("Drive", systemImage: "car") }
                 .tag(Tab.drive)
-            MemoryView()
+            // Made afresh when the first relay address is saved, so that they load.
+            Group {
+                if alone {
+                    NeedsRelayView(title: "Memory", symbol: "calendar", words: "On this phone alone Lens keeps nothing of what is said, so there is nothing to look back at. With your own relay each day and each meeting is written up here.")
+                } else {
+                    MemoryView().id(relayAddress.isEmpty)
+                }
+            }
                 .tabItem { Label("Memory", systemImage: "calendar") }
                 .tag(Tab.meetings)
             GlassesView()
+                .id("\(relayAddress.isEmpty) \(alone)")
                 .tabItem { Label("Glasses", systemImage: "eyeglasses") }
                 .tag(Tab.glasses)
             SettingsView()
@@ -114,6 +139,21 @@ struct RootView: View {
             // A route under way is in sight from every tab but its own.
             if navigator.running, tab != .drive { drivingBar }
         }
+        .mirrorMark()
+        .sheet(isPresented: $askRelay, onDismiss: {
+            UserDefaults.standard.set(true, forKey: RelayAddress.askedKey)
+            consent.atOpening()
+        }) {
+            FirstChoiceView().environment(\.foldSide, .whole)
+        }
+        // Before the first listening: what it does, and a yes to it.
+        .sheet(isPresented: $consent.showing, onDismiss: { UserDefaults.standard.set(true, forKey: ListeningConsent.askedKey) }) {
+            ListeningConsentView().environment(\.foldSide, .whole)
+        }
+        .onAppear { if !askRelay { consent.atOpening() } }
+        .firstQuestions(waiting: askRelay || consent.showing)
+        // Started by iOS before the phone was first unlocked, Lens could not read its settings.
+        .onChange(of: scene) { _, now in if now == .active { ProactiveCards.shared.follow() } }
         .onOpenURL { link in
             // An app file from Files or the share sheet: taken in, and its page shown.
             if link.isFileURL, link.pathExtension.lowercased() == "iodash" {
@@ -127,10 +167,9 @@ struct RootView: View {
                 tab = .glasses
                 return
             }
-            // A compass calibration to put back (`CompassKept.init(link:)`): kept, and sent to
-            // the glasses now, or when they are next connected.
-            if let calibration = CompassKept(link: link) {
-                CompassKeeper.shared.restore(calibration, error: CompassKept.error(link: link))
+            // A compass calibration to put back: only after a yes (`FirstQuestions`).
+            if let compass = CompassLink(link) {
+                FirstQuestions.shared.askCompass(compass)
                 return
             }
             // A place shared to "Drive with Lens": show the Drive tab, where what happens next is said.

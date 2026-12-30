@@ -68,6 +68,12 @@ final class CreatorPage: NSObject {
         _ = try await web.callAsyncJavaScript("await startUp; lensDay(day)", arguments: ["day": day], in: nil, contentWorld: .page)
     }
 
+    /// Whether each change is to be shown on the glasses. Beginning again shows it as it is now.
+    func preview(_ on: Bool) async {
+        await ready()
+        _ = try? await web.callAsyncJavaScript("await startUp; lensLive(on)", arguments: ["on": on], in: nil, contentWorld: .page)
+    }
+
     fileprivate func asked(_ message: WKScriptMessage) async -> (Any?, String?) {
         guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any], body["do"] is String else { return (nil, "Not understood.") }
         do { return (try await answer(body) ?? NSNull(), nil) } catch { return (nil, error.localizedDescription) }

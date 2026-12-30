@@ -29,6 +29,7 @@ use io_local_anim::{
 use io_local_app_sdk::{
     AppCapabilities, AppId, AppInput, IoLocalApp, ShellCmd, ShellCmdQueue, SystemSnapshot,
 };
+use io_local_bt::ams::{Command, NowPlaying};
 use io_local_icons::Icon;
 use io_local_protocol::AppPayload;
 use io_local_protocol::music::{
@@ -130,6 +131,9 @@ const BLE_POS_SLEW_TAU_S: f32 = 0.16;
 
 /// Residual slew tolerance (`0.5 ms`) snapped directly to target to avoid asymptotic drift.
 const BLE_POS_SLEW_SNAP_EPS_MS: f32 = 0.5;
+
+/// How wide the title may be when there are no lyrics.
+const OWN_WIDTH: f32 = 428.0;
 
 /// Retained animation identifiers for non-lyric micro-motion.
 const ID_PULSE: AnimId = anim_id!("music_pulse");
@@ -420,7 +424,32 @@ pub struct MusicApp {
     note_phase_rad: f32,
     /// Presentation layout mode, faux-bold toggle, and chrome visibility preferences.
     style: MusicStyleConfig,
+    /// Told by the phone itself (see [`Self::now_playing`]).
+    own: Option<Own>,
 }
+
+/// What is kept beside the title and the artist when the phone itself says what it plays. There
+/// are no lyrics then, and the place in the track is worked out from the clock: the page is drawn
+/// once a second.
+#[derive(Debug, Clone, Copy)]
+struct Own {
+    /// The place in the track at `at_ms`, and how fast it moves, in thousandths.
+    from_ms: u32,
+    at_ms: u32,
+    rate: u32,
+    can_pause: bool,
+    can_next: bool,
+    can_previous: bool,
+    can_volume: bool,
+    /// The crown changes the volume, not the track.
+    volume: bool,
+    /// When the crown last changed the track.
+    skipped_ms: Option<u32>,
+}
+
+/// One turn of the crown is one track, however many steps it has: turns closer together than
+/// this are the same one.
+const SKIP_AGAIN_MS: u32 = 600;
 
 impl Default for MusicApp {
     fn default() -> Self {
@@ -457,6 +486,7 @@ impl MusicApp {
             lyrics_revision: 0,
             note_phase_rad: 0.0,
             style: MusicStyleConfig::default(),
+            own: None,
         };
         app.load_demo_track(0);
         app
@@ -493,7 +523,113 @@ impl MusicApp {
             lyrics_revision: 0,
             note_phase_rad: 0.0,
             style: MusicStyleConfig::default(),
+            own: None,
         }
+    }
+
+    /// Take what the phone plays, as it reported it to the glasses itself (`io_local_bt::ams`).
+    pub fn now_playing(&mut self, now: &NowPlaying, now_ms: u32) {
+        if self.title != now.name() {
+            let from = if core::mem::take(&mut self.pending_skip_dir) < 0 { -TRACK_SLIDE_OFFSET_PX } else { TRACK_SLIDE_OFFSET_PX };
+            self.queue_track_transition(from);
+            self.title.clear();
+            let _ = self.title.push_str(now.name());
+        }
+        self.artist.clone_from(&now.artist);
+        self.playing = now.playing;
+        self.live_mode = true;
+        self.duration_ms = now.duration_ms;
+        self.lines.clear();
+        self.active_slot = None;
+        let can_volume = now.knows(Command::Louder) && now.knows(Command::Quieter);
+        self.own = Some(Own {
+            from_ms: now.position_ms(now_ms),
+            at_ms: now_ms,
+            rate: now.rate(),
+            can_pause: now.knows(Command::PlayPause),
+            can_next: now.knows(Command::Next),
+            can_previous: now.knows(Command::Previous),
+            can_volume,
+            volume: can_volume && self.own.is_some_and(|own| own.volume),
+            skipped_ms: self.own.and_then(|own| own.skipped_ms),
+        });
+        self.keep_place(now_ms);
+    }
+
+    /// The place in the track by the clock.
+    fn keep_place(&mut self, now_ms: u32) {
+        let Some(own) = self.own else { return };
+        let ran = if self.playing { now_ms.wrapping_sub(own.at_ms) as u64 * own.rate as u64 / 1000 } else { 0 };
+        let at = own.from_ms as u64 + ran;
+        let most = if self.duration_ms > 0 { self.duration_ms } else { u32::MAX };
+        self.position_ms_f = at.min(most as u64) as f32;
+    }
+
+    /// When the page next shows another second, while the phone itself says what it plays.
+    pub fn look_in_ms(&self) -> Option<u32> {
+        let own = self.own.filter(|own| self.playing && own.rate > 0)?;
+        if self.duration_ms > 0 && self.position_ms() >= self.duration_ms {
+            return None;
+        }
+        Some(((1000 - self.position_ms() % 1000).saturating_mul(1000) / own.rate).clamp(50, 1000))
+    }
+
+    /// A press, a tap or a turn while the phone itself says what it plays.
+    fn own_input(&mut self, mut own: Own, input: AppInput, now_ms: u32, anim: &mut DefaultAnimBank, cmds: &mut ShellCmdQueue) {
+        let mut send = |control| drop(cmds.push(ShellCmd::SendMusicControl(control)));
+        match input {
+            AppInput::CrownPress if own.can_pause => {
+                send(MusicControl::TogglePlay);
+                (own.from_ms, own.at_ms) = (self.position_ms(), now_ms);
+                self.playing = !self.playing;
+                own.rate = if self.playing { 1000 } else { 0 };
+                self.trigger_pulse(if self.playing { Icon::Play } else { Icon::Pause }, anim);
+            }
+            AppInput::TempleTap if own.can_volume => own.volume = !own.volume,
+            AppInput::CrownRotate(steps) if own.volume => send(MusicControl::VolumeDelta(steps.clamp(-4, 4) as i8)),
+            AppInput::CrownRotate(steps) if steps != 0 => {
+                let again = own.skipped_ms.is_some_and(|at| now_ms.wrapping_sub(at) < SKIP_AGAIN_MS);
+                own.skipped_ms = Some(now_ms);
+                let forward = steps > 0;
+                if !again && if forward { own.can_next } else { own.can_previous } {
+                    send(if forward { MusicControl::Next } else { MusicControl::Prev });
+                    self.pending_skip_dir = if forward { 1 } else { -1 };
+                    self.trigger_pulse(if forward { Icon::SkipNext } else { Icon::SkipPrev }, anim);
+                }
+            }
+            _ => {}
+        }
+        self.own = Some(own);
+    }
+
+    /// The title, the artist, and what the crown does, in the place of the lyrics.
+    fn render_own<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>, own: Own, slide_x: f32, fade: f32) {
+        let props = VisualProps::IDENTITY.with_offset(slide_x, 0.0).with_opacity(fade);
+        let hint = match (own.volume, own.can_volume, own.can_next || own.can_previous) {
+            (true, ..) => "Turn for volume, tap for tracks",
+            (_, true, true) => "Turn for tracks, tap for volume",
+            (_, true, false) => "Tap, then turn for volume",
+            _ => "",
+        };
+        painter.with_layer(props, |painter| {
+            painter.with_abs_depth(depth::SURFACE, |painter| {
+                let title = if self.title.is_empty() { "Nothing playing" } else { &self.title };
+                for (words, y, size, tone) in [(title, -14.0, 22, luma::BRIGHT), (&self.artist, 14.0, 16, luma::TEXT), (hint, 46.0, 14, luma::DIM)] {
+                    let mut words = words;
+                    let mut short = String::<{ 64 + 3 }>::new();
+                    while !words.is_empty() && painter.measure_text(if short.is_empty() { words } else { &short }, size).0 > OWN_WIDTH {
+                        words = &words[..words.char_indices().next_back().map_or(0, |(at, _)| at)];
+                        short.clear();
+                        push_str_trunc(&mut short, words.trim_end());
+                        let _ = short.push_str("...");
+                    }
+                    let shown = if short.is_empty() { words } else { &short };
+                    if !shown.is_empty() {
+                        painter.draw_text(shown, VIEWPORT_CX, LYRIC_CENTER_Y + y, size, tone, 255, TextAlign::Center);
+                    }
+                }
+            });
+        });
     }
 
     /// Current lyrics presentation style configuration.
@@ -634,7 +770,7 @@ impl MusicApp {
     /// mode has not reached the end of the track).
     #[inline]
     fn is_actively_advancing(&self) -> bool {
-        self.playing && (!self.live_mode || self.position_ms_f < self.duration_ms as f32)
+        self.own.is_none() && self.playing && (!self.live_mode || self.position_ms_f < self.duration_ms as f32)
     }
 
     /// Load a built-in demo track by modulo index in-place and reset lyric scroll cleanly.
@@ -1149,7 +1285,9 @@ impl MusicApp {
         track_fade: f32,
     ) {
         let mut header: String<120> = String::new();
-        if !self.title.is_empty() && !self.artist.is_empty() {
+        if self.own.is_some() {
+            push_str_trunc(&mut header, "Music");
+        } else if !self.title.is_empty() && !self.artist.is_empty() {
             push_str_trunc(&mut header, self.title.as_str());
             push_str_trunc(&mut header, " - ");
             push_str_trunc(&mut header, self.artist.as_str());
@@ -1276,8 +1414,9 @@ impl MusicApp {
                 210,
                 TextAlign::Left,
             );
+            // A radio station has no length.
             painter.draw_text(
-                total_str.as_str(),
+                if self.own.is_some() && self.duration_ms == 0 { "" } else { total_str.as_str() },
                 total_x,
                 FOOTER_Y,
                 11,
@@ -1303,15 +1442,19 @@ impl MusicApp {
             let prev_alpha = luma::scale_alpha(255, lerp(0.55, 1.0, prev_boost));
             let next_alpha = luma::scale_alpha(255, lerp(0.55, 1.0, next_boost));
 
-            painter.draw_icon(
-                Icon::SkipPrev,
-                prev_cx,
-                FOOTER_Y,
-                10.0,
-                0.0,
-                prev_luma,
-                prev_alpha,
-            );
+            // The phone says which of them its player knows.
+            let (can_previous, can_next) = self.own.map_or((true, true), |own| (own.can_previous, own.can_next));
+            if can_previous {
+                painter.draw_icon(
+                    Icon::SkipPrev,
+                    prev_cx,
+                    FOOTER_Y,
+                    10.0,
+                    0.0,
+                    prev_luma,
+                    prev_alpha,
+                );
+            }
 
             let (state_icon, state_luma, state_alpha) = if self.playing {
                 (Icon::Play, luma::TEXT, 225u8)
@@ -1328,15 +1471,17 @@ impl MusicApp {
                 state_alpha,
             );
 
-            painter.draw_icon(
-                Icon::SkipNext,
-                next_cx,
-                FOOTER_Y,
-                10.0,
-                0.0,
-                next_luma,
-                next_alpha,
-            );
+            if can_next {
+                painter.draw_icon(
+                    Icon::SkipNext,
+                    next_cx,
+                    FOOTER_Y,
+                    10.0,
+                    0.0,
+                    next_luma,
+                    next_alpha,
+                );
+            }
         });
     }
 
@@ -1389,8 +1534,12 @@ impl IoLocalApp for MusicApp {
         }
     }
 
-    fn on_enter(&mut self, _sys: &SystemSnapshot) {
-        if !self.title.is_empty() {
+    fn on_enter(&mut self, sys: &SystemSnapshot) {
+        if let Some(own) = &mut self.own {
+            own.volume = false;
+            self.pending_track_slide = None;
+            self.keep_place(sys.now_ms);
+        } else if !self.title.is_empty() {
             self.hint_dirty = true;
         }
     }
@@ -1398,10 +1547,14 @@ impl IoLocalApp for MusicApp {
     fn on_input(
         &mut self,
         input: AppInput,
-        _sys: &SystemSnapshot,
+        sys: &SystemSnapshot,
         anim: &mut DefaultAnimBank,
         cmds: &mut ShellCmdQueue,
     ) {
+        if let Some(own) = self.own {
+            self.own_input(own, input, sys.now_ms, anim, cmds);
+            return;
+        }
         match input {
             AppInput::TempleTap | AppInput::CrownPress => {
                 self.playing = !self.playing;
@@ -1480,7 +1633,7 @@ impl IoLocalApp for MusicApp {
     fn tick(
         &mut self,
         dt_s: f32,
-        _sys: &SystemSnapshot,
+        sys: &SystemSnapshot,
         anim: &mut DefaultAnimBank,
         cmds: &mut ShellCmdQueue,
     ) {
@@ -1489,6 +1642,10 @@ impl IoLocalApp for MusicApp {
             self.start_track_transition(start_x, anim);
         }
 
+        if self.own.is_some() {
+            self.keep_place(sys.now_ms);
+            return;
+        }
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
@@ -1546,7 +1703,9 @@ impl IoLocalApp for MusicApp {
         hasher.write_u8(self.volume_pct);
         hasher.write_u32(self.duration_ms);
         // Quantize position to ~16 ms (~60 Hz) so paused playback produces a constant hash.
-        hasher.write_u32(self.position_ms() / 16);
+        // Told by the phone itself, the page shows seconds and no more.
+        hasher.write_u32(self.position_ms() / if self.own.is_some() { 1000 } else { 16 });
+        hasher.write_u8(self.own.map_or(0, |own| own.volume as u8 | (own.can_volume as u8) << 1 | (own.can_next as u8) << 2 | (own.can_previous as u8) << 3));
         hasher.write_str(self.title.as_str());
         hasher.write_str(self.artist.as_str());
         hasher.write_u32(self.lines.len() as u32);
@@ -1572,7 +1731,10 @@ impl IoLocalApp for MusicApp {
         let (track_slide_x, track_fade) = self.sample_track_transition(anim);
 
         // 1. Clipped spring-scrolled lyric column (or minimal lower-third single line).
-        self.render_lyrics(painter, anim, track_slide_x, track_fade);
+        match self.own {
+            Some(own) => self.render_own(painter, own, track_slide_x, track_fade),
+            None => self.render_lyrics(painter, anim, track_slide_x, track_fade),
+        }
 
         // 2. Soft waveguide border fade so distant lyric lines dissolve seamlessly into black air.
         match self.style.layout_mode {

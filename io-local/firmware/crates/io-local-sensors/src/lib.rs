@@ -8,6 +8,7 @@ pub mod button;
 pub mod care;
 pub mod clip;
 pub mod crown;
+pub mod held;
 pub mod led;
 pub mod panel_heat;
 pub mod power;

@@ -23,7 +23,9 @@ LEAVE_OUT=(
 [ "$REVERSE_ENGINEERING_NOTES" = 1 ] || LEAVE_OUT+=(control/docs/REVERSE_ENGINEERING.md)
 
 # Values that are in the tree on purpose.
-PLACEHOLDER_HOST='relay\.example\.ts\.net'
+PLACEHOLDER_HOST='(relay|computer)\.example\.ts\.net|desk\.tail1(234)?\.ts\.net'
+# Keys that the tests make up.
+MADE_UP_KEYS='sk-test-0123456789abcdef|sk-ant-api03-abcdefghij"'
 MADE_UP_ADDRESSES='02:00:00:4E:52:01|02:00:00:00:00:01'
 MADE_UP_TEAM='ABCDE12345'
 MADE_UP_HOME='/home/dev/'
@@ -70,8 +72,8 @@ look "Home folder" '(/home/[a-z][a-z0-9_-]*/|/Users/[A-Za-z])' "$MADE_UP_HOME"
 look "Device address" '(?<![0-9A-Fa-f:-])([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])' "$MADE_UP_ADDRESSES"
 look "Apple team" 'DEVELOPMENT_TEAM\s*[:=]\s*[A-Z0-9]{10}\b|teamID</key><string>[A-Z0-9]{10}<|\b[A-Z0-9]{10}\.(com|dev|org|net|io)\.[a-z]' "$MADE_UP_TEAM"
 look "App Store Connect key" 'AuthKey_[A-Z0-9]{10}|(?i)issuer[_ ]?id\W{0,6}[0-9a-f]{8}-[0-9a-f]{4}-'
-look "Key or token" 'sk-ant-[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|\bxox[abeprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.|-{5}BEGIN'
-look "Value given to a key, secret, token or password" '(?i)(key|secret|token|passw(or)?d|auth|credential)[A-Za-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"'](?=[A-Za-z+/=_-]*[0-9])[A-Za-z0-9+/=_-]{24,}["'"'"']'
+look "Key or token" 'sk-ant-[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|\bxox[abeprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.|-{5}BEGIN' "$MADE_UP_KEYS"
+look "Value given to a key, secret, token or password" '(?i)(key|secret|token|passw(or)?d|auth|credential)[A-Za-z0-9_]*["'"'"']?\s*[:=]\s*["'"'"'](?=[A-Za-z+/=_-]*[0-9])[A-Za-z0-9+/=_-]{24,}["'"'"']' "$MADE_UP_KEYS"
 look "Bluetooth pairing key" '(?i)\b(link_?key|ltk|irk|csrk)\b.{0,24}[0-9a-f]{32}'
 look "Wi-Fi name or password" '(?i)\b(ssid|wpa_?psk|wifi_?pass(word)?)\b\s*[:=]\s*["'"'"'][^"'"'"']+'
 
