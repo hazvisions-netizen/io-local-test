@@ -306,8 +306,6 @@ impl WorkWait {
 /// [`GattServer`], and [`LinkService`].
 pub struct BtController {
     transport: BtTransport,
-    /// Settings of stock's to try at the next start of the controller, and only that one.
-    radio_trial: crate::radio_trial::Choice,
     state: BtState,
     info: Option<ControllerInfo>,
     radio_mode: RadioMode,
@@ -330,6 +328,7 @@ pub struct BtController {
     /// Pairing with the phone, and reading its notifications once paired.
     smp: Smp,
     ancs: Ancs,
+    kept_notifications: ancs::Kept,
     /// What the phone plays, on the same terms (see [`crate::ams`]).
     ams: Ams,
     /// Whether the wearer asked for phone notifications. Nothing pairs until they have.
@@ -391,7 +390,6 @@ impl BtController {
     pub fn new(transport: BtTransport) -> Self {
         Self {
             transport,
-            radio_trial: Default::default(),
             state: BtState::Uninitialized,
             info: None,
             radio_mode: RadioMode::VirtualController,
@@ -411,6 +409,7 @@ impl BtController {
             pending_events: Deque::new(),
             smp: Smp::new(),
             ancs: Ancs::new(),
+            kept_notifications: ancs::Kept::NOTHING,
             ams: Ams::new(),
             notifications_wanted: false,
             music_bond: false,
@@ -459,11 +458,6 @@ impl BtController {
         self.init_with_firmware(radio::embedded_radio_blob()).await
     }
 
-    /// Try these settings of stock's when the controller is next started, once.
-    pub fn try_radio(&mut self, trial: crate::radio_trial::Choice) {
-        self.radio_trial = trial;
-    }
-
     /// Optionally bring up the BEST1700 BT radio core with `radio_blob`, then run
     /// the full HCI initialization and BLE advertising setup.
     pub async fn init_with_firmware(
@@ -478,8 +472,7 @@ impl BtController {
             self.sleep_asked = None;
             // Send Stock 1.0.8.13 `btdrv_hciprocess` vendor HCI calibration & TX power tables
             // BEFORE host `HCI_RESET`, matching Stock `btdrv_start_bt` (`0x10469326`).
-            let trial = core::mem::take(&mut self.radio_trial);
-            let (ok_cnt, tot_cnt) = crate::rf_init::send_vendor_hci_init(&mut self.transport, trial).await?;
+            let (ok_cnt, tot_cnt) = crate::rf_init::send_vendor_hci_init(&mut self.transport).await?;
             log_println!("[BT] vendor RF HCI init: {}/{} accepted", ok_cnt, tot_cnt);
             (ok_cnt, tot_cnt)
         } else {
@@ -1714,6 +1707,20 @@ impl BtController {
         }
     }
 
+    /// Which notifications the glasses keep: those are followed on the phone.
+    pub fn follow_notifications(&mut self, kept: ancs::Kept) {
+        self.kept_notifications = kept;
+    }
+
+    /// Press a button of one of the phone's notifications. False if the phone cannot be told.
+    pub async fn press_notification(&mut self, uid: u32, positive: bool) -> bool {
+        let told = self.ancs.press(uid, positive);
+        if let Some(handle) = self.conn_handle {
+            self.pump_ancs(handle).await;
+        }
+        told
+    }
+
     /// Ask to be told what the phone plays, or stop. `keep` is for something chosen to stay: it
     /// has the phone pair if it never has, as notifications do. Without it (a dashboard being
     /// tried out) only a link that is encrypted already is used.
@@ -1995,7 +2002,7 @@ impl BtController {
                 let (reply_len, notification) = {
                     let payload = self.l2cap.payload(pdu);
                     self.ams.on_pdu(payload, uptime_ms() as u32);
-                    self.ancs.on_pdu(payload, &mut reply)
+                    self.ancs.on_pdu(payload, &mut reply, self.kept_notifications)
                 };
                 if reply_len > 0 {
                     let _ = self.send_l2cap_pdu(pdu.conn_handle, L2CAP_CID_ATT, &reply[..reply_len]).await;

@@ -3,7 +3,8 @@
 //! Once the link is encrypted with a bond (see [`crate::smp`]) an iPhone offers a service that
 //! announces every notification the phone shows and answers questions about each one. This
 //! finds that service, subscribes to it, and for each new notification asks which app it is from
-//! and what its title and message are.
+//! and what its title and message are, and what can be done with it from here. One the glasses
+//! keep is asked about again when it changes, and its removal on the phone is passed on.
 //!
 //! The glasses are the server for everything else on this link, so this is the only place that
 //! makes ATT requests. It keeps to one request at a time and does no I/O: [`crate::ble`] passes
@@ -43,18 +44,27 @@ const UUID_CHARACTERISTIC: u16 = 0x2803;
 const UUID_CLIENT_CONFIG: u16 = 0x2902;
 
 const EVENT_ADDED: u8 = 0;
+const EVENT_MODIFIED: u8 = 1;
+const EVENT_REMOVED: u8 = 2;
 /// The notification was already on the phone when the glasses subscribed.
 const FLAG_PRE_EXISTING: u8 = 0x04;
 
 const COMMAND_GET_ATTRIBUTES: u8 = 0;
+/// Do what one of a notification's two buttons does. There is nothing else a phone takes about a
+/// notification: no text, so no reply.
+const COMMAND_ACT: u8 = 2;
 const ATTR_APP: u8 = 0;
 const ATTR_TITLE: u8 = 1;
 const ATTR_MESSAGE: u8 = 3;
+const ATTR_POSITIVE: u8 = 6;
+const ATTR_NEGATIVE: u8 = 7;
 
 /// How much of each text is asked for and kept, in bytes of UTF-8.
 pub const APP_BYTES: usize = 64;
 pub const TITLE_BYTES: usize = 60;
-pub const MESSAGE_BYTES: usize = 180;
+pub const MESSAGE_BYTES: usize = 240;
+/// The name of a button, such as "Clear" or "Decline".
+pub const ACTION_BYTES: usize = 16;
 
 /// How many announcements may go by while one answer is awaited before it is given up on.
 const PATIENCE: u8 = 4;
@@ -70,6 +80,53 @@ pub struct PhoneNotification {
     pub title: String<TITLE_BYTES>,
     pub message: String<MESSAGE_BYTES>,
     pub category: u8,
+    /// The phone's number for it, good for this connection only.
+    pub uid: u32,
+    /// What its two buttons say on the phone. Empty: it has no such button.
+    pub positive: String<ACTION_BYTES>,
+    pub negative: String<ACTION_BYTES>,
+}
+
+/// What the phone said about a notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum PhoneAlert {
+    New(PhoneNotification),
+    /// One the glasses keep says something else now.
+    Changed(PhoneNotification),
+    /// It was on the phone before this connection.
+    Old(PhoneNotification),
+    /// It is gone from the phone.
+    Removed(u32),
+    /// The phone took a button's press, or did not.
+    Acted { uid: u32, taken: bool },
+}
+
+/// What the glasses keep, which only they know: which notifications by the phone's number, and
+/// whether any of them has lost its number with an earlier connection.
+#[derive(Clone, Copy)]
+pub struct Kept {
+    pub has: fn(u32) -> bool,
+    pub wants_old: fn() -> bool,
+}
+
+impl Kept {
+    pub const NOTHING: Self = Self { has: |_| false, wants_old: || false };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    New,
+    Changed,
+    Old,
+}
+
+/// A notification to ask about.
+#[derive(Clone, Copy, Debug)]
+struct Ask {
+    uid: u32,
+    category: u8,
+    why: Why,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,12 +171,18 @@ pub struct Ancs {
     data: u16,
     data_config: u16,
     control: u16,
-    /// Announced and not yet asked about: identifier and category.
-    queue: Deque<(u32, u8), 8>,
+    /// Announced and not yet asked about.
+    queue: Deque<Ask, 8>,
+    /// On the phone before this connection, asked about when nothing newer waits. A phone lists
+    /// them all at once; of more than fit here the first are passed over.
+    old: Deque<Ask, 24>,
+    /// A button to press, and the one pressed that the phone has not answered for.
+    press: Option<(u32, bool)>,
+    pressed: Option<u32>,
     /// Being asked about, how many announcements have gone by meanwhile, and the answer so far.
-    current: Option<(u32, u8)>,
+    current: Option<Ask>,
     waited: u8,
-    answer: Vec<u8, 360>,
+    answer: Vec<u8, 512>,
 }
 
 impl Ancs {
@@ -136,6 +199,9 @@ impl Ancs {
             data_config: 0,
             control: 0,
             queue: Deque::new(),
+            old: Deque::new(),
+            press: None,
+            pressed: None,
             current: None,
             waited: 0,
             answer: Vec::new(),
@@ -186,6 +252,15 @@ impl Ancs {
         self.stage == Stage::Unavailable
     }
 
+    /// Press a notification's button on the phone. False if the phone cannot be told now.
+    pub fn press(&mut self, uid: u32, positive: bool) -> bool {
+        let can = self.is_ready() && self.press.is_none() && self.pressed.is_none();
+        if can {
+            self.press = Some((uid, positive));
+        }
+        can
+    }
+
     /// The next request to send to the phone, if it is time for one. Returns its length.
     pub fn next_request(&mut self, out: &mut [u8]) -> usize {
         if self.awaiting.is_some() || out.len() < 23 {
@@ -221,11 +296,21 @@ impl Ancs {
                 out[3..5].copy_from_slice(&1u16.to_le_bytes());
                 (ATT_WRITE_REQ, 5)
             }
+            Stage::Ready if self.press.is_some() => {
+                let (uid, positive) = self.press.take().unwrap_or_default();
+                self.pressed = Some(uid);
+                out[0] = ATT_WRITE_REQ;
+                out[1..3].copy_from_slice(&self.control.to_le_bytes());
+                out[3] = COMMAND_ACT;
+                out[4..8].copy_from_slice(&uid.to_le_bytes());
+                out[8] = u8::from(!positive);
+                (ATT_WRITE_REQ, 9)
+            }
             Stage::Ready => {
                 if self.current.is_some() {
                     return 0;
                 }
-                let Some(next) = self.queue.pop_front() else {
+                let Some(next) = self.queue.pop_front().or_else(|| self.old.pop_back()) else {
                     return 0;
                 };
                 self.current = Some(next);
@@ -234,13 +319,15 @@ impl Ancs {
                 out[0] = ATT_WRITE_REQ;
                 out[1..3].copy_from_slice(&self.control.to_le_bytes());
                 out[3] = COMMAND_GET_ATTRIBUTES;
-                out[4..8].copy_from_slice(&next.0.to_le_bytes());
+                out[4..8].copy_from_slice(&next.uid.to_le_bytes());
                 out[8] = ATTR_APP;
                 out[9] = ATTR_TITLE;
                 out[10..12].copy_from_slice(&(TITLE_BYTES as u16).to_le_bytes());
                 out[12] = ATTR_MESSAGE;
                 out[13..15].copy_from_slice(&(MESSAGE_BYTES as u16).to_le_bytes());
-                (ATT_WRITE_REQ, 15)
+                out[15] = ATTR_POSITIVE;
+                out[16] = ATTR_NEGATIVE;
+                (ATT_WRITE_REQ, 17)
             }
         };
         self.awaiting = Some(opcode);
@@ -248,16 +335,16 @@ impl Ancs {
     }
 
     /// Something from the phone for the client side (see [`is_client_pdu`]). Returns the length
-    /// of a reply written to `reply` that must be sent at once, and a notification if this
-    /// completed one.
-    pub fn on_pdu(&mut self, pdu: &[u8], reply: &mut [u8]) -> (usize, Option<PhoneNotification>) {
+    /// of a reply written to `reply` that must be sent at once, and what it says about a
+    /// notification if that is complete.
+    pub fn on_pdu(&mut self, pdu: &[u8], reply: &mut [u8], kept: Kept) -> (usize, Option<PhoneAlert>) {
         let Some(&opcode) = pdu.first() else {
             return (0, None);
         };
         match opcode {
             ATT_NOTIFICATION if pdu.len() >= 3 => {
                 let handle = u16::from_le_bytes([pdu[1], pdu[2]]);
-                (0, self.on_value(handle, &pdu[3..]))
+                (0, self.on_value(handle, &pdu[3..], kept))
             }
             ATT_INDICATION => {
                 // The only thing a phone indicates is that its services changed: look again.
@@ -272,6 +359,9 @@ impl Ancs {
             ATT_ERROR_RSP if pdu.len() >= 5 => {
                 if self.awaiting == Some(pdu[1]) {
                     self.awaiting = None;
+                    if let Some(uid) = self.pressed.take() {
+                        return (0, Some(PhoneAlert::Acted { uid, taken: false }));
+                    }
                     self.on_error(pdu[4]);
                 }
                 (0, None)
@@ -280,6 +370,9 @@ impl Ancs {
                 // An answer: the request it answers has the opcode before it.
                 if self.awaiting == Some(opcode - 1) {
                     self.awaiting = None;
+                    if let Some(uid) = self.pressed.take() {
+                        return (0, Some(PhoneAlert::Acted { uid, taken: true }));
+                    }
                     self.on_answer(opcode, &pdu[1..]);
                 }
                 (0, None)
@@ -377,46 +470,91 @@ impl Ancs {
         }
     }
 
-    fn on_value(&mut self, handle: u16, value: &[u8]) -> Option<PhoneNotification> {
+    fn on_value(&mut self, handle: u16, value: &[u8], kept: Kept) -> Option<PhoneAlert> {
         if self.stage != Stage::Ready && self.stage != Stage::SubscribeSource {
             return None;
         }
         if handle == self.source && value.len() >= 8 {
-            if self.current.is_some() {
-                self.waited += 1;
-                if self.waited >= PATIENCE {
-                    self.current = None;
-                }
-            }
-            if value[0] == EVENT_ADDED && value[1] & FLAG_PRE_EXISTING == 0 {
-                let id = u32::from_le_bytes([value[4], value[5], value[6], value[7]]);
-                if self.queue.is_full() {
-                    let _ = self.queue.pop_front();
-                }
-                let _ = self.queue.push_back((id, value[2]));
-            }
-            return None;
+            return self.announced(value, kept);
         }
         if handle != self.data {
             return None;
         }
-        let (id, category) = self.current?;
+        let ask = self.current?;
         if self.answer.extend_from_slice(value).is_err() {
             self.current = None;
             return None;
         }
-        match parse_answer(&self.answer, id) {
+        match parse_answer(&self.answer, ask.uid) {
             Parsed::More => None,
             Parsed::Wrong => {
                 self.current = None;
                 None
             }
             Parsed::Done(mut notification) => {
-                notification.category = category;
+                notification.category = ask.category;
+                notification.uid = ask.uid;
                 self.current = None;
-                Some(notification)
+                Some(match ask.why {
+                    Why::New => PhoneAlert::New(notification),
+                    Why::Changed => PhoneAlert::Changed(notification),
+                    Why::Old => PhoneAlert::Old(notification),
+                })
             }
         }
+    }
+
+    /// Eight bytes about one notification: what happened, flags, category, how many of the
+    /// category, and its number.
+    fn announced(&mut self, value: &[u8], kept: Kept) -> Option<PhoneAlert> {
+        let uid = u32::from_le_bytes([value[4], value[5], value[6], value[7]]);
+        let ask = |why| Ask { uid, category: value[2], why };
+        if value[0] == EVENT_ADDED && value[1] & FLAG_PRE_EXISTING != 0 {
+            // These say nothing about how long an answer has been awaited: they come all at once.
+            if (kept.wants_old)() {
+                if self.old.is_full() {
+                    let _ = self.old.pop_front();
+                }
+                let _ = self.old.push_back(ask(Why::Old));
+            }
+            return None;
+        }
+        let asking = self.current.is_some_and(|now| now.uid == uid);
+        if self.current.is_some() {
+            self.waited += 1;
+            if self.waited >= PATIENCE {
+                self.current = None;
+            }
+        }
+        match value[0] {
+            EVENT_ADDED => self.enqueue(ask(Why::New)),
+            // One that still waits to be asked about is told of as it is by then.
+            EVENT_MODIFIED if !self.queue.iter().any(|waiting| waiting.uid == uid) && ((kept.has)(uid) || asking) => {
+                self.enqueue(ask(Why::Changed));
+            }
+            EVENT_REMOVED => {
+                for _ in 0..self.queue.len() {
+                    if let Some(waiting) = self.queue.pop_front().filter(|waiting| waiting.uid != uid) {
+                        let _ = self.queue.push_back(waiting);
+                    }
+                }
+                if asking {
+                    self.current = None;
+                }
+                if (kept.has)(uid) {
+                    return Some(PhoneAlert::Removed(uid));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn enqueue(&mut self, ask: Ask) {
+        if self.queue.is_full() {
+            let _ = self.queue.pop_front();
+        }
+        let _ = self.queue.push_back(ask);
     }
 }
 
@@ -432,7 +570,7 @@ enum Parsed {
     Done(PhoneNotification),
 }
 
-/// The answer to "app, title and message of `id`", which may still be arriving.
+/// The answer to "app, title, message and buttons of `id`", which may still be arriving.
 fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
     if bytes.len() < 5 {
         return Parsed::More;
@@ -442,7 +580,7 @@ fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
     }
     let mut out = PhoneNotification::default();
     let mut at = 5;
-    for wanted in [ATTR_APP, ATTR_TITLE, ATTR_MESSAGE] {
+    for wanted in [ATTR_APP, ATTR_TITLE, ATTR_MESSAGE, ATTR_POSITIVE, ATTR_NEGATIVE] {
         if bytes.len() < at + 3 {
             return Parsed::More;
         }
@@ -459,7 +597,9 @@ fn parse_answer(bytes: &[u8], id: u32) -> Parsed {
         match wanted {
             ATTR_APP => put(&mut out.app, text),
             ATTR_TITLE => put(&mut out.title, text),
-            _ => put(&mut out.message, text),
+            ATTR_MESSAGE => put(&mut out.message, text),
+            ATTR_POSITIVE => put(&mut out.positive, text),
+            _ => put(&mut out.negative, text),
         }
     }
     Parsed::Done(out)
@@ -542,7 +682,12 @@ mod tests {
         /// Largest value it sends in one notification.
         chunk: usize,
         asked: List<u32>,
+        /// Buttons pressed: which notification, and 0 for the positive one.
+        pressed: List<(u32, u8)>,
     }
+
+    /// The glasses keep every notification, and none has lost its number.
+    const ALL: Kept = Kept { has: |_| true, wants_old: || false };
 
     const SERVICE: (u16, u16) = (0x0020, 0x0029);
     const SOURCE: u16 = 0x0022;
@@ -553,7 +698,7 @@ mod tests {
 
     impl Phone {
         fn new() -> Self {
-            Self { subscribed_source: false, subscribed_data: false, shares: true, chunk: 20, asked: List::new() }
+            Self { subscribed_source: false, subscribed_data: false, shares: true, chunk: 20, asked: List::new(), pressed: List::new() }
         }
 
         fn error(request: &[u8], code: u8) -> List<u8> {
@@ -624,17 +769,23 @@ mod tests {
                         self.subscribed_data = request[3..] == [1, 0];
                         vec![vec![ATT_WRITE_RSP]]
                     }
+                    CONTROL if request[3] == COMMAND_ACT => {
+                        assert_eq!(request.len(), 9);
+                        let id = u32::from_le_bytes(request[4..8].try_into().unwrap());
+                        self.pressed.push((id, request[8]));
+                        vec![if id < 100 { vec![ATT_WRITE_RSP] } else { Self::error(request, 0xA3) }]
+                    }
                     CONTROL => {
                         assert_eq!(request[3], COMMAND_GET_ATTRIBUTES);
                         let id = u32::from_le_bytes(request[4..8].try_into().unwrap());
-                        assert_eq!(request[8..], [ATTR_APP, ATTR_TITLE, 60, 0, ATTR_MESSAGE, 180, 0]);
+                        assert_eq!(request[8..], [ATTR_APP, ATTR_TITLE, 60, 0, ATTR_MESSAGE, 240, 0, ATTR_POSITIVE, ATTR_NEGATIVE]);
                         self.asked.push(id);
                         let Some((app, title, message)) = texts.get(id as usize) else {
                             return vec![Self::error(request, 0xA2)];
                         };
                         let mut body = vec![COMMAND_GET_ATTRIBUTES];
                         body.extend(id.to_le_bytes());
-                        for (attr, text) in [(ATTR_APP, app), (ATTR_TITLE, title), (ATTR_MESSAGE, message)] {
+                        for (attr, text) in [(ATTR_APP, app), (ATTR_TITLE, title), (ATTR_MESSAGE, message), (ATTR_POSITIVE, &"Answer"), (ATTR_NEGATIVE, &"Clear")] {
                             body.push(attr);
                             body.extend((text.len() as u16).to_le_bytes());
                             body.extend(text.as_bytes());
@@ -665,6 +816,16 @@ mod tests {
 
     /// Lets the glasses and the phone talk until neither has anything to say.
     fn run(ancs: &mut Ancs, phone: &mut Phone, texts: &[(&str, &str, &str)]) -> List<PhoneNotification> {
+        said(ancs, phone, texts)
+            .into_iter()
+            .map(|alert| match alert {
+                PhoneAlert::New(new) => new,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn said(ancs: &mut Ancs, phone: &mut Phone, texts: &[(&str, &str, &str)]) -> List<PhoneAlert> {
         let mut seen = List::new();
         let mut request = [0u8; 32];
         for _ in 0..200 {
@@ -674,7 +835,7 @@ mod tests {
             }
             for pdu in phone.answer(&request[..len], texts) {
                 assert!(is_client_pdu(pdu[0]));
-                let (reply, notification) = ancs.on_pdu(&pdu, &mut [0u8; 4]);
+                let (reply, notification) = ancs.on_pdu(&pdu, &mut [0u8; 4], ALL);
                 assert_eq!(reply, 0);
                 seen.extend(notification);
             }
@@ -728,25 +889,117 @@ mod tests {
         for chunk in [1, 7, 20, 182, 400] {
             let (mut ancs, mut phone) = ready();
             phone.chunk = chunk;
-            assert_eq!(ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 4, 0), &mut [0u8; 4]), (0, None));
+            assert_eq!(ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 4, 0), &mut [0u8; 4], ALL), (0, None));
             let seen = run(&mut ancs, &mut phone, &texts);
             assert_eq!(seen.len(), 1, "in pieces of {chunk}");
             assert_eq!(seen[0].app, "com.apple.MobileSMS");
             assert_eq!(seen[0].title, "Dana Whitfield");
             assert_eq!(seen[0].message, "Running ten minutes late, save me a seat.", "without the emoji the font has not got");
             assert_eq!(seen[0].category, 4);
+            assert_eq!((seen[0].uid, seen[0].positive.as_str(), seen[0].negative.as_str()), (0, "Answer", "Clear"));
         }
     }
 
     #[test]
-    fn old_changed_and_removed_notifications_are_not_shown() {
+    fn old_changed_and_removed_notifications_the_glasses_do_not_keep_are_left_alone() {
         let (mut ancs, mut phone) = ready();
         let texts = [("a", "b", "c")];
-        ancs.on_pdu(&Phone::announce(EVENT_ADDED, FLAG_PRE_EXISTING, 4, 0), &mut [0u8; 4]);
-        ancs.on_pdu(&Phone::announce(1, 0, 4, 0), &mut [0u8; 4]);
-        ancs.on_pdu(&Phone::announce(2, 0, 4, 0), &mut [0u8; 4]);
+        for (event, flags) in [(EVENT_ADDED, FLAG_PRE_EXISTING), (EVENT_MODIFIED, 0), (EVENT_REMOVED, 0)] {
+            assert_eq!(ancs.on_pdu(&Phone::announce(event, flags, 4, 0), &mut [0u8; 4], Kept::NOTHING), (0, None));
+        }
         assert!(run(&mut ancs, &mut phone, &texts).is_empty());
         assert!(phone.asked.is_empty());
+    }
+
+    #[test]
+    fn one_that_is_kept_is_asked_about_again_when_it_changes_and_its_removal_is_told() {
+        let (mut ancs, mut phone) = ready();
+        let texts = [("a", "b", "c")];
+        // Twice changed before it is asked about: asked once.
+        for _ in 0..2 {
+            ancs.on_pdu(&Phone::announce(EVENT_MODIFIED, 0, 4, 0), &mut [0u8; 4], ALL);
+        }
+        let seen = said(&mut ancs, &mut phone, &texts);
+        assert!(matches!(seen.as_slice(), [PhoneAlert::Changed(changed)] if changed.message == "c"), "{seen:?}");
+        assert_eq!(ancs.on_pdu(&Phone::announce(EVENT_REMOVED, 0, 4, 0), &mut [0u8; 4], ALL), (0, Some(PhoneAlert::Removed(0))));
+    }
+
+    #[test]
+    fn one_that_goes_before_it_is_asked_about_or_while_it_is_never_shows() {
+        let (mut ancs, mut phone) = ready();
+        let texts = [("a", "b", "c"), ("a", "d", "e")];
+        for id in 0..2 {
+            ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 4, id), &mut [0u8; 4], Kept::NOTHING);
+        }
+        ancs.on_pdu(&Phone::announce(EVENT_REMOVED, 0, 4, 0), &mut [0u8; 4], Kept::NOTHING);
+        let mut request = [0u8; 32];
+        assert_eq!(ancs.next_request(&mut request), 17);
+        let answer = phone.answer(&request[..17], &texts);
+        ancs.on_pdu(&answer[0], &mut [0u8; 4], Kept::NOTHING);
+        ancs.on_pdu(&answer[1], &mut [0u8; 4], Kept::NOTHING);
+        ancs.on_pdu(&Phone::announce(EVENT_REMOVED, 0, 4, 1), &mut [0u8; 4], Kept::NOTHING);
+        for pdu in &answer[2..] {
+            assert_eq!(ancs.on_pdu(pdu, &mut [0u8; 4], Kept::NOTHING), (0, None));
+        }
+        assert_eq!((phone.asked.as_slice(), ancs.next_request(&mut request)), (&[1][..], 0));
+    }
+
+    #[test]
+    fn after_a_new_connection_the_old_ones_are_asked_about_newest_first_and_after_new_ones() {
+        let (mut ancs, mut phone) = ready();
+        let texts = [("a", "0", ""), ("a", "1", ""), ("a", "2", ""), ("a", "3", "")];
+        let kept = Kept { has: |_| false, wants_old: || true };
+        for id in 0..3 {
+            ancs.on_pdu(&Phone::announce(EVENT_ADDED, FLAG_PRE_EXISTING, 4, id), &mut [0u8; 4], kept);
+        }
+        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 4, 3), &mut [0u8; 4], kept);
+        let seen = said(&mut ancs, &mut phone, &texts);
+        assert_eq!(phone.asked, [3, 2, 1, 0]);
+        assert!(matches!(seen[0], PhoneAlert::New(_)));
+        assert!(seen[1..].iter().all(|alert| matches!(alert, PhoneAlert::Old(_))));
+        // However many there are, they do not end the wait for an answer.
+        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 4, 1), &mut [0u8; 4], kept);
+        let mut request = [0u8; 32];
+        assert_eq!(ancs.next_request(&mut request), 17);
+        for id in 0..30 {
+            ancs.on_pdu(&Phone::announce(EVENT_ADDED, FLAG_PRE_EXISTING, 4, id), &mut [0u8; 4], kept);
+        }
+        ancs.on_pdu(&[ATT_WRITE_RSP], &mut [0u8; 4], kept);
+        assert_eq!(ancs.next_request(&mut request), 0);
+    }
+
+    #[test]
+    fn a_button_is_pressed_on_the_phone_and_its_answer_is_told() {
+        let (mut ancs, mut phone) = ready();
+        assert!(ancs.press(7, true));
+        assert!(!ancs.press(7, true), "one at a time");
+        assert_eq!(said(&mut ancs, &mut phone, &[]), [PhoneAlert::Acted { uid: 7, taken: true }]);
+        assert!(ancs.press(8, false));
+        assert_eq!(said(&mut ancs, &mut phone, &[]), [PhoneAlert::Acted { uid: 8, taken: true }]);
+        // The phone no longer has that one.
+        assert!(ancs.press(200, false));
+        assert_eq!(said(&mut ancs, &mut phone, &[]), [PhoneAlert::Acted { uid: 200, taken: false }]);
+        assert_eq!(phone.pressed, [(7, 0), (8, 1), (200, 1)]);
+        assert!(!Ancs::new().press(1, true), "no phone to tell");
+    }
+
+    #[test]
+    fn a_press_does_not_wait_for_an_answer_that_is_still_coming_nor_spoil_it() {
+        let (mut ancs, mut phone) = ready();
+        let texts = [("a", "b", "c")];
+        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 4, 0), &mut [0u8; 4], ALL);
+        let mut request = [0u8; 32];
+        ancs.next_request(&mut request);
+        let answer = phone.answer(&request[..17], &texts);
+        ancs.on_pdu(&answer[0], &mut [0u8; 4], ALL);
+        assert!(ancs.press(5, false));
+        assert_eq!(ancs.next_request(&mut request), 9);
+        let mut got = List::new();
+        for pdu in &answer[1..] {
+            got.extend(ancs.on_pdu(pdu, &mut [0u8; 4], ALL).1);
+        }
+        got.extend(ancs.on_pdu(&[ATT_WRITE_RSP], &mut [0u8; 4], ALL).1);
+        assert!(matches!(got.as_slice(), [PhoneAlert::New(_), PhoneAlert::Acted { uid: 5, taken: true }]), "{got:?}");
     }
 
     #[test]
@@ -754,7 +1007,7 @@ mod tests {
         let (mut ancs, mut phone) = ready();
         let texts = [("com.microsoft.skype.teams", "Priya", "Standup moved to 10"), ("com.microsoft.Office.Outlook", "Luis Ortega", "Q3 numbers attached")];
         for id in [0, 7, 1] {
-            ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 6, id), &mut [0u8; 4]);
+            ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 6, id), &mut [0u8; 4], ALL);
         }
         let seen = run(&mut ancs, &mut phone, &texts);
         assert_eq!(phone.asked, [0, 7, 1]);
@@ -765,18 +1018,18 @@ mod tests {
     #[test]
     fn long_and_odd_text_is_cut_between_characters_and_kept_on_one_line() {
         let (mut ancs, mut phone) = ready();
-        let long = "é".repeat(200);
+        let long = "é".repeat(300);
         let texts = [("com.example.app", "Line one\nline two", long.as_str())];
-        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, 0), &mut [0u8; 4]);
+        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, 0), &mut [0u8; 4], ALL);
         // The phone would cut the message itself; this one does not, and the answer is too long
         // to keep, so it is dropped without stopping the next.
         assert!(run(&mut ancs, &mut phone, &texts).is_empty());
-        let texts = [("com.example.app", "Line one\nline two", &long[..180])];
-        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, 0), &mut [0u8; 4]);
+        let texts = [("com.example.app", "Line one\nline two", &long[..240])];
+        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, 0), &mut [0u8; 4], ALL);
         let seen = run(&mut ancs, &mut phone, &texts);
         assert_eq!(seen[0].title, "Line one line two");
-        // 90 letters of two bytes each, shown without their accents.
-        assert_eq!(seen[0].message.len(), 90);
+        // 120 letters of two bytes each, shown without their accents.
+        assert_eq!(seen[0].message.len(), 120);
         assert!(seen[0].message.chars().all(|ch| ch == 'e'));
     }
 
@@ -784,15 +1037,15 @@ mod tests {
     fn an_answer_that_never_finishes_is_given_up_on() {
         let (mut ancs, _) = ready();
         let mut request = [0u8; 32];
-        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, 5), &mut [0u8; 4]);
-        assert_eq!(ancs.next_request(&mut request), 15);
-        ancs.on_pdu(&[ATT_WRITE_RSP], &mut [0u8; 4]);
+        ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, 5), &mut [0u8; 4], ALL);
+        assert_eq!(ancs.next_request(&mut request), 17);
+        ancs.on_pdu(&[ATT_WRITE_RSP], &mut [0u8; 4], ALL);
         // The answer never comes; other notifications keep being announced.
         for id in 6..10 {
             assert_eq!(ancs.next_request(&mut request), 0, "still waiting");
-            ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, id), &mut [0u8; 4]);
+            ancs.on_pdu(&Phone::announce(EVENT_ADDED, 0, 0, id), &mut [0u8; 4], ALL);
         }
-        assert_eq!(ancs.next_request(&mut request), 15);
+        assert_eq!(ancs.next_request(&mut request), 17);
         assert_eq!(request[4..8], 6u32.to_le_bytes());
     }
 
@@ -800,7 +1053,7 @@ mod tests {
     fn when_the_phones_services_change_the_glasses_look_again() {
         let (mut ancs, mut phone) = ready();
         let mut reply = [0u8; 4];
-        let (len, _) = ancs.on_pdu(&[ATT_INDICATION, 0x03, 0x00, 0x01, 0x00, 0xFF, 0xFF], &mut reply);
+        let (len, _) = ancs.on_pdu(&[ATT_INDICATION, 0x03, 0x00, 0x01, 0x00, 0xFF, 0xFF], &mut reply, ALL);
         assert_eq!((len, reply[0]), (1, ATT_CONFIRMATION));
         assert!(!ancs.is_ready());
         phone.subscribed_data = false;
@@ -812,7 +1065,7 @@ mod tests {
     fn answers_nobody_asked_for_and_rubbish_change_nothing() {
         let (mut ancs, _) = ready();
         for pdu in [&[][..], &[ATT_WRITE_RSP], &[ATT_ERROR_RSP, 0x12, 0, 0, 0x0A], &[ATT_NOTIFICATION, 0x22], &[ATT_READ_BY_TYPE_RSP, 0], &[ATT_NOTIFICATION, 0x28, 0x00, 1, 2, 3]] {
-            assert_eq!(ancs.on_pdu(pdu, &mut [0u8; 4]), (0, None));
+            assert_eq!(ancs.on_pdu(pdu, &mut [0u8; 4], ALL), (0, None));
         }
         assert!(ancs.is_ready());
         assert!(!is_client_pdu(0x12) && !is_client_pdu(0x02) && !is_client_pdu(0x52));

@@ -31,6 +31,7 @@ final class ProactiveCards {
                 for sentence in waiting { outcomes[sentence.number] = .leftOut }
                 waiting = []
                 settle()
+                keeper.forget()
                 problem = nil
             }
             PhoneMicrophone.shared.cardsSwitched()
@@ -87,9 +88,13 @@ final class ProactiveCards {
     /// with "Only with the glasses" not while they are away, and not without a relay to send it to.
     var mayKeep: Bool { ListeningConsent.agreed() && Brain.current != nil && !ListeningPause.shared.isPaused && (!withGlassesOnly || GlassesLink.shared.withWearer) }
 
-    /// The wearer paused listening: sentences heard but not yet sent stay on the phone.
+    /// The wearer paused listening: sentences heard but not yet sent stay on the phone until the
+    /// pause is over, and go to the day then.
     func pauseBegan() {
-        for sentence in waiting { outcomes[sentence.number] = .leftOut }
+        for sentence in waiting {
+            outcomes[sentence.number] = .leftOut
+            if let id = sentence.kept { keeper.later(id) }
+        }
         waiting = []
         settle()
     }
@@ -115,6 +120,8 @@ final class ProactiveCards {
         let meeting: String?
         /// Where in it the wearer was speaking, by how loud it was at the glasses, if they said.
         var own: String?
+        /// Its name on the phone's disk, where there is a relay to keep it for.
+        var kept: String?
     }
 
     private enum Outcome {
@@ -130,7 +137,38 @@ final class ProactiveCards {
     private var next = 1
     private var failures = 0
 
-    private init() {}
+    /// What was said and has not reached the relay, on the phone's disk (`SentenceKeeper`).
+    @ObservationIgnored private lazy var keeper = SentenceKeeper(
+        shelf: SentenceShelf(folder: KeptFolder.base.appendingPathComponent("unsent-sentences", isDirectory: true)),
+        send: { kept, sound in try await ProactiveCards.sendKept(kept, sound) },
+        say: { ProactiveCards.shared.relay($0) })
+
+    private init() {
+        // Once this is made: what an earlier run of Lens could not send goes now.
+        Task { @MainActor in _ = ProactiveCards.shared.keeper.count }
+    }
+
+    static let keeping = "The relay does not answer. Lens keeps what you say."
+    static let full = "The relay does not answer and Lens has no more room. What is said now is not kept."
+
+    /// One from the disk goes into the day it was said in, at its time: no card comes of it.
+    private static func sendKept(_ kept: SentenceShelf.Kept, _ sound: Data) async throws -> SentenceKeeper.Outcome {
+        guard shared.on, !ListeningPause.shared.isPaused, let relay = Relay.current, let day = MeetingRecorder.shared.listeningID else { return .notNow }
+        _ = try await relay.uploadLate(sound, to: day, at: kept.at, known: kept.known, own: kept.own, clip: kept.id)
+        return .taken
+    }
+
+    /// The relay went, or came back: said once, on the glasses and here.
+    private func relay(_ now: SentenceKeeper.Said) {
+        switch now {
+        case .away: problem = Self.keeping
+        case .full: problem = Self.full
+        case .back: problem = nil
+        }
+        LinkJournal.note("cards: the relay \(now == .back ? "answers again" : now == .full ? "is away and there is no more room" : "does not answer; what is said is kept")")
+        GlassesLink.shared.post(.relay(away: now != .back, kept: now != .full))
+        if now != .back, let problem { GlassesLink.shared.post(.live(kind: .card, text: problem)) }
+    }
 
     // MARK: From the microphone
 
@@ -138,7 +176,7 @@ final class ProactiveCards {
         if self.listening != listening { self.listening = listening }
         if let problem {
             self.problem = problem
-        } else if listening, self.problem != nil, failures == 0 {
+        } else if listening, self.problem != nil, failures == 0, !keeper.away {
             self.problem = nil
         }
     }
@@ -148,10 +186,24 @@ final class ProactiveCards {
         // One that began before a pause ended holds words said during it.
         guard on, mayKeep, !ListeningPause.shared.touchedSentence else { return }
         count += 1
-        waiting.append(Sentence(number: count, audio: audio, meeting: MeetingRecorder.shared.listeningID, own: own))
+        var sentence = Sentence(number: count, audio: audio, meeting: MeetingRecorder.shared.listeningID, own: own)
+        if Relay.current != nil, !MeetingRecorder.shared.recordingMeeting {
+            // On the disk before it goes anywhere: nothing said is lost to a relay that is away.
+            // (A meeting being recorded keeps its own sound: `PieceShelf`.)
+            let id = UUID().uuidString
+            let kept = SentenceShelf.Kept(id: id, at: Date().addingTimeInterval(-PackedSound.seconds(audio)), known: namedOnly, own: own)
+            sentence.kept = id
+            guard keeper.keep(kept, PackedSound.packed(audio)) else {
+                outcomes[count] = .leftOut
+                return settle()
+            }
+        }
+        waiting.append(sentence)
         while waiting.count > Self.mayWait {
-            outcomes[waiting.removeFirst().number] = .leftOut
-            LinkJournal.note("cards: the desktop is behind, a sentence was left out")
+            let late = waiting.removeFirst()
+            outcomes[late.number] = .leftOut
+            if let id = late.kept { keeper.later(id) }
+            LinkJournal.note("cards: the desktop is behind, a sentence goes to the day later, without a card")
         }
         pump()
     }
@@ -165,12 +217,21 @@ final class ProactiveCards {
             Task {
                 let outcome: Outcome
                 do {
-                    guard let brain = Brain.current else { throw RelayError.badURL }
-                    outcome = .reply(try await brain.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own), meeting: sentence.meeting)
+                    if let id = sentence.kept, let relay = Relay.current {
+                        outcome = .reply(try await relay.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own, clip: id), meeting: sentence.meeting)
+                        // Its words are in the day's transcript now, or there is no day to put them in.
+                        self.keeper.answered(id)
+                    } else {
+                        guard let brain = Brain.current else { throw RelayError.badURL }
+                        outcome = .reply(try await brain.proactive(sentence.audio, meeting: sentence.meeting, known: self.namedOnly, own: sentence.own), meeting: sentence.meeting)
+                    }
                 } catch where RelayCall.calledOff(error) {
                     outcome = .leftOut
+                    if let id = sentence.kept { self.keeper.later(id) }
                 } catch {
-                    outcome = .failed(error as? RelayError ?? .unreachable)
+                    let failure = error as? RelayError ?? .unreachable
+                    outcome = .failed(failure)
+                    if let id = sentence.kept { RelayCall.hopeless(error) ? self.keeper.answered(id) : self.keeper.missed(id) }
                 }
                 self.sent -= 1
                 self.outcomes[sentence.number] = outcome
@@ -191,10 +252,10 @@ final class ProactiveCards {
             case .failed(let error):
                 failures += 1
                 // One sentence lost on the way is not worth a word; two running, or a refusal, is.
-                if failures >= 2 || !error.isTemporary { problem = error.localizedDescription }
+                if failures >= 2 || !error.isTemporary, !keeper.away { problem = error.localizedDescription }
             case .reply(let reply, _):
                 failures = 0
-                problem = nil
+                if !keeper.away { problem = nil }
                 // Left out on purpose, not lost: nothing to show.
                 if reply.ignored == true { continue }
                 show(reply)

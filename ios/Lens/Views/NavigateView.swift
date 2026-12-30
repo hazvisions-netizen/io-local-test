@@ -144,13 +144,13 @@ struct NavigateView: View {
     }
 
     /// The share extension is left out of the build for the public link (project-public.yml).
-    private static let sharing = Bundle.main.builtInPlugInsURL
+    static let sharing = Bundle.main.builtInPlugInsURL
         .map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("LensShare.appex").path) } ?? false
 
     private var intro: some View {
         Panel {
             Text("Turn by turn, on the glasses").font(Theme.heading)
-            Text("Type a place\(Self.sharing ? ", or share one from Maps to \u{201C}Drive with Lens\u{201D}" : ""). The next turn and a map of the streets ahead show on the glasses.")
+            Text("Type a place\(Self.sharing ? ", or share one from Maps to \u{201C}Send to Lens\u{201D}" : ""). The next turn and a map of the streets ahead show on the glasses.")
                 .font(.callout).foregroundStyle(Theme.dim).padding(.top, 6)
         }
     }

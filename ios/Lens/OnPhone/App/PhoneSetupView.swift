@@ -18,6 +18,8 @@ struct PhoneSetupView: View {
     var body: some View {
         Form {
             speechSection
+            textSection
+            PhoneMeetingsSection()
             Section {
                 Picker("Who answers", selection: who) {
                     Text("Apple's model, on this iPhone").tag(Who.apple)
@@ -33,8 +35,8 @@ struct PhoneSetupView: View {
                 Text("Who answers")
             } footer: {
                 Text("Where text goes now: \(setup.goes)\n\n" + (kept.account
-                     ? "Your questions go there, with the name of your town and the weather. So does what is translated, where Apple's translation does not know the language or you want to see how to say it, and what is said near you if you switch cards on. Sound never does, nor do your calendar and your reminders. Apple's model stands in for simple questions when the provider cannot be used."
-                     : "Apple's model is free and works without a network. It is a small one: it can be wrong, it cannot look at the web, and it cannot set a time for a reminder or make cards. With an AI key of your own you get better answers."))
+                     ? "Your questions go there, with the name of your town and the weather. So does what is translated, where Apple's translation does not know the language or you want to see how to say it, what is said near you if you switch cards on, and the text of the day, once a day and again when more is added, if you switch on \u{201C}Use what was said\u{201D} in Settings. The text of a meeting you record goes there when the meeting is over, and again if part of it comes late. When you ask about the past, passages of the text kept on this iPhone go with the question. The names and terms you typed in Settings go with translations, cards, meetings and the text of the day. Sound never does, nor do your calendar and your reminders. Apple's model stands in for simple questions when the provider cannot be used."
+                     : "Apple's model is free and works without a network. It is a small one: it can be wrong, it cannot look at the web, and it cannot set a time for a reminder or make cards. With an AI key of your own you get better answers.\n\nWho answers does not change what is kept. The text of what is heard is kept for Memory if \u{201C}Keep the text of everything heard\u{201D} is on, above."))
             }
             if kept.account {
                 AccountSection(kept: $kept, save: save)
@@ -42,16 +44,19 @@ struct PhoneSetupView: View {
             }
             languagesSection
             if kept.account { UsageSection() }
+            Section { NavigationLink("Backup") { LensBackupView() } }
         }
         .onBackdrop()
         .navigationTitle("This phone")
         .navigationBarTitleDisplayMode(.inline)
         .task { languages = await OnPhoneSpeech.languages() }
+        // The same switch is in the Memory tab.
+        .onAppear { kept.keepsText = setup.kept.keepsText }
         .onChange(of: scene) { _, now in if now == .active { speech = PhoneBrain.speechAllowed } }
     }
 
     private func save() {
-        setup.kept = kept
+        setup.answer(as: kept)
         WakePhrase.shared.modeChanged()
         Task { await PhoneBrain.shared.mind.forget() }
     }
@@ -99,7 +104,25 @@ struct PhoneSetupView: View {
         } header: {
             Text("Speech into text")
         } footer: {
-            Text("The sound of the glasses is turned into text on this iPhone, and is not kept. iOS asks once whether Lens may do that, and then whether it may add what you want to remember to Reminders. The microphone of the iPhone is not used.")
+            Text("The sound of the glasses is turned into text on this iPhone, and is then deleted. The sound of a meeting you record waits on this iPhone until its text is saved. iOS asks once whether Lens may use speech recognition, and then whether it may add what you want to remember to Reminders. The microphone of the iPhone is not used.")
+        }
+    }
+
+    // MARK: Text that is kept
+
+    private var textSection: some View {
+        let runner = KeptRunner.shared
+        return Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(runner.state.line)
+                if let problem = runner.problem { Text(problem).font(.footnote).foregroundStyle(.orange) }
+            }
+            Toggle("Keep the text of everything heard", isOn: Binding(get: { kept.keepsText == true }, set: { kept.keepsText = $0 ? true : nil; setup.kept.keepsText = kept.keepsText }))
+            NavigationLink("Text on this iPhone") { HeardTextView() }
+        } header: {
+            Text("Text kept on this iPhone")
+        } footer: {
+            Text("The glasses keep what they hear while this iPhone is out of reach. When it is back, that is turned into text here, with the time it was said, and the sound is deleted. A lot of it is done a part at a time, to spare the battery, and all at once on the charger. The text stays on this iPhone until you delete it. It is in no iPhone backup; it is in a Lens backup file if you make one.\n\nWith the switch on, the text of what is heard while the iPhone is near is kept in the same place. Off, it is let go. The text of a meeting you record is kept until you delete it, also with the switch off.")
         }
     }
 
@@ -122,7 +145,7 @@ struct PhoneSetupView: View {
         Section {
             Toggle("Cards that come up by themselves", isOn: $kept.cards).onChange(of: kept.cards) { save() }
         } footer: {
-            Text("Off, only what you say after \u{201C}\(WakePhrase.shared.phrase)\u{201D} is sent. On, every sentence that is heard near you goes to \(kept.ai.provider.label), all day, and most of what this costs comes from it. Cards stop when four fifths of the day's limit are used up.")
+            Text("Off, no card is made, and of what is heard only what you say after \u{201C}\(WakePhrase.shared.phrase)\u{201D}, and what you have translated where Apple's translation does not do it, is sent as it is said. On, every sentence that is heard near you goes to \(kept.ai.provider.label), all day, and most of what this costs comes from it. Cards stop when four fifths of the day's limit are used up.")
         }
     }
 
@@ -136,17 +159,20 @@ struct PhoneSetupView: View {
                     languages = await OnPhoneSpeech.languages()
                 }
             }
+            NavigationLink("Every language") { TonguesView() }
         } header: {
             Text("Translation")
         } footer: {
-            Text("Each language needs two things on this phone: turning its speech into text, and translating it. Both come from Apple. What Apple cannot translate is asked of your AI provider. Pick the language in the Glasses tab, under \u{201C}Always translate\u{201D}.")
+            Text("Each language needs two things on this phone: turning its speech into text, and translating it. Both come from Apple. What Apple cannot translate is asked of your AI provider. Pick the language in the Glasses tab, under \u{201C}Always translate\u{201D}, or leave it at any language: that tells apart those whose speech is on this phone.")
         }
     }
 }
 
 /// One language: what is there of it, and getting what is not.
-private struct TongueRow: View {
+struct TongueRow: View {
     let code: String
+    /// What the recogniser calls it, where it is not one of `PhoneMind.tongues`.
+    var id: String?
     let speech: OnPhoneSpeech.State?
     let listed: Bool
     let account: Bool
@@ -170,7 +196,7 @@ private struct TongueRow: View {
             if let problem { Text(problem).font(.footnote).foregroundStyle(.red) }
         }
         .task { await look() }
-        .background { if #available(iOS 26, *) { Fetch(code: code, times: fetching) { await look() } } }
+        .background { if #available(iOS 26, *) { Fetch(code: AnyTongue.apple(code), times: fetching) { await look() } } }
     }
 
     private var line: String {
@@ -188,10 +214,10 @@ private struct TongueRow: View {
         return hears + says
     }
 
-    private func look() async { words = await PhoneTranslation().state(from: code, to: "en") }
+    private func look() async { words = await PhoneTranslation().state(from: AnyTongue.apple(code), to: "en") }
 
     private func getSpeech() {
-        guard let id = PhoneMind.tongues[code] else { return }
+        guard let id = id ?? PhoneMind.tongues[code] else { return }
         working = true
         problem = nil
         Task {
@@ -398,6 +424,8 @@ private struct UsageSection: View {
         case .ask: "Questions"
         case .translate: "Translation"
         case .reminders: "Reminders from cards"
+        case .days: "Writing up the day"
+        case .meetings: "Meetings written up"
         }
     }
 }

@@ -2,6 +2,7 @@
 // talks to a terminal: it is given the text of one and says what it sees. When it is not sure what a key would
 // do, it offers no key: an approval sent to the wrong place cannot be taken back.
 import crypto from "node:crypto";
+import { known } from "./agents.mjs";
 
 export const NEEDS_MAX = 240; // bytes: what the glasses hold for one field
 
@@ -13,10 +14,9 @@ const FOOTER = /\b(esc|enter|tab|ctrl\+\w|shift\+tab)\b|[↑↓]|\bnavigate\b|\b
 const HINT = /\s*\(([a-z]|esc)\)\s*$/i;
 // The answers that mean "this once, and nothing more". Anything wider ("don't ask again", "for this session")
 // is not a plain yes and is never sent from the glasses.
-const PLAIN_YES = /^(yes|allow|approve|accept)(,?\s+(proceed|once|this time|allow once|approve once))?\.?$/i;
+const PLAIN_YES = /^(yes|allow|approve|accept)(,?\s+(proceed|once|this time|just this once|allow once|approve once))?\.?$/i;
 const ANY_NO = /^(no|deny|reject|decline)\b/i;
 const GENERIC = /^(do you want to proceed|would you like to proceed)\??$/i;
-const AGENTS_WITH_DIGITS = new Set(["claude", "claude-code"]);
 
 // At most `max` bytes of UTF-8, cut between characters, with "…" where something was left off.
 export function fitBytes(text, max = NEEDS_MAX) {
@@ -86,11 +86,26 @@ function wording(above) {
   return lines.slice(-8).join(" · ");
 }
 
+// A dialog this agent draws in a way of its own (see `asks` in agents.mjs): what it says between its heading
+// and its choices. Null when its heading is not at the end of the screen.
+function ownDialog(screen, asks) {
+  const lines = String(screen ?? "").split("\n").map(unframed).filter((line) => line.trim() && !RULE.test(line)).slice(-30);
+  const at = lines.findLastIndex((line) => asks.test(line));
+  if (at < 0) return null;
+  const block = lines.slice(at);
+  const choices = block.findIndex((line) => /^\s*allow once\b/i.test(line));
+  return { block, above: block.slice(1, choices < 0 ? undefined : choices) };
+}
+
 // What the agent in `screen` is waiting on: { kind, text, options, keys, block }, or null for an empty screen.
 // `kind` is "permission" (a menu with a plain yes and a no), "confirm" (y or n), "question" (something only
 // words or a choice of the wearer's own can answer) or "unknown". `keys` holds, for each answer that can be
-// given with certainty, the keys that give it; `options` is their names.
+// given with certainty, the keys that give it; `options` is their names. Which keys an agent takes at all is in
+// the table of agents.mjs: a program that is not in it is given none.
 export function promptOn(screen, agent = "") {
+  const { keys: given, asks } = known(agent);
+  const own = asks ? ownDialog(screen, asks) : null;
+  if (own) return { kind: "permission", text: fitBytes(wording(own.above) || own.block.join(" · ")), options: [], keys: {}, block: own.block };
   const block = promptBlock(screen);
   if (!block.length) return null;
   const keys = {};
@@ -104,7 +119,7 @@ export function promptOn(screen, agent = "") {
     if (menu.certain) {
       kind = yes.length === 1 && no.length === 1 ? "permission" : "question";
       // The key an option names for itself, or its number where the agent is known to take numbers.
-      const key = (option) => option.hint || (AGENTS_WITH_DIGITS.has(agent) ? option.number : "");
+      const key = (option) => option.hint || (given === "numbers" ? option.number : "");
       if (kind === "permission") {
         if (key(yes[0])) keys.yes = [key(yes[0])];
         if (key(no[0])) keys.no = [key(no[0])];
@@ -126,6 +141,7 @@ export function promptOn(screen, agent = "") {
     } else above = block.slice(-4);
   }
   if (kind !== "unknown" && block.some((line) => /\besc(ape)? to cancel\b|\(esc\)/i.test(line))) keys.stop = ["esc"];
+  if (given === "none") for (const name of Object.keys(keys)) delete keys[name];
   return {
     kind,
     text: fitBytes(wording(above) || block.slice(-3).join(" · ")),

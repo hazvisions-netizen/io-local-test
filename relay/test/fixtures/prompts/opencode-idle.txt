@@ -1,0 +1,12 @@
+  ┃  Run the relay tests
+  ┃
+
+     All 12 tests pass.
+
+     ▣  Build · 14s
+
+  ┃
+  ┃
+  ┃  Build
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                            tab agents  ctrl+p commands

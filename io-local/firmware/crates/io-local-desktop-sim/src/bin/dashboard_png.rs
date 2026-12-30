@@ -109,6 +109,11 @@ fn focus(out: &std::path::Path, backend: &mut SoftBackend) {
     let (mut shell, mut apps) = day(9, 41);
     after(90, "01_morning", &mut shell, &mut apps);
 
+    // The same, two hours after the phone last could say that it is so.
+    let (mut shell, mut apps) = day(9, 41);
+    dashboard::uptime(2 * 3_600_000);
+    after(90, "01a_morning_old", &mut shell, &mut apps);
+
     // Eight minutes to a meeting, a reminder that is late, and three things going on.
     let (mut shell, mut apps) = day(11, 22);
     dashboard::update_feed(dashboard::FIELD_NEXT_REMINDER, "Next: Call the dentist \u{b7} Tue, 11:02 AM".as_bytes());
@@ -118,6 +123,22 @@ fn focus(out: &std::path::Path, backend: &mut SoftBackend) {
     dashboard::clock(11, 22);
     dashboard::notified_now("Messages", "Priya", "Running five minutes late");
     after(90, "02_meeting_in_8_min", &mut shell, &mut apps);
+    // The same with only the agents and the weather old, by what the phone says of them.
+    dashboard::update_feed(dashboard::FIELD_FRESH, b"130 2 2 20 5");
+    after(30, "02a_meeting_agents_and_weather_old", &mut shell, &mut apps);
+
+    // The next alarm, one nobody answered, one that rings; and before the phone has told the time.
+    let (mut shell, mut apps) = day(9, 41);
+    shell.set_alarms(None, Some(12 * 60 + 45), Some(420));
+    after(90, "20_alarm_missed", &mut shell, &mut apps);
+    shell.set_alarms(Some(io_local_app_sdk::alarms::Ringing { place: 1, minute: 9 * 60 + 41 }), None, None);
+    after(1, "21_alarm_rings", &mut shell, &mut apps);
+    dashboard::reset();
+    let mut apps = IoLocalAppSet::new();
+    let mut shell = IoLocalShell::new_active(&mut apps);
+    shell.set_home(io_local_app_sdk::AppId::Dashboard, &mut apps);
+    shell.set_clock(None, 0);
+    after(90, "22_time_not_known", &mut shell, &mut apps);
 
     let (mut shell, mut apps) = day(11, 48);
     after(90, "03_in_a_meeting", &mut shell, &mut apps);
@@ -138,6 +159,8 @@ fn focus(out: &std::path::Path, backend: &mut SoftBackend) {
     let (mut shell, mut apps) = day(9, 41);
     dashboard::update_feed(dashboard::FIELD_AGENTS, b"Needs you: Atlas - 2 working");
     after(90, "06_agent_needs_you", &mut shell, &mut apps);
+    dashboard::uptime(2 * 3_600_000);
+    after(30, "06a_agent_needs_you_old", &mut shell, &mut apps);
 
     let (mut shell, mut apps) = day(9, 41);
     dashboard::update_feed(
@@ -306,10 +329,12 @@ fn main() {
         println!("{}", path.display());
     };
     use ShellInput::{CrownLongPressEnd as Release, CrownLongPressStart as Hold, CrownRotate as Turn, CrownShortPress as Press};
-    // As on the glasses: the dashboard is home. One press is the app menu, whose items after
-    // the first are To-dos, Live, Agents and the day; a long press goes home again; and a turn
-    // of the crown at home brings the short list of what the menu has no item for.
+    // As on the glasses: the dashboard is home. One press is the app menu, which opens on
+    // Dashboard; the items after it are To-dos, Live, Agents and the day; a long press goes home
+    // again; and a turn of the crown at home brings the short list of what the menu has no item
+    // for.
     shell.set_home(io_local_app_sdk::AppId::Dashboard, &mut apps);
+    shell.system_mut().agents = true;
     step("01_home", &[], &mut shell, &mut apps);
     step("02_app_menu", &[Press], &mut shell, &mut apps);
     step("03_todos", &[Turn(1), Press], &mut shell, &mut apps);
@@ -329,6 +354,21 @@ fn main() {
     // Past the top, once: it asks. Again, and it is the list.
     step("11a_notifications_past_the_top", &[Turn(-1)], &mut shell, &mut apps);
     step("11b_waited", &[Release], &mut shell, &mut apps);
+    // The history with more in it, one of them opened, and a button on the phone chosen.
+    dashboard::clock(15, 4);
+    for (uid, app, from, body, positive, negative) in [
+        (1, "Mail", "Luis Ortega", "Q3 numbers attached", "", "Delete"),
+        (2, "Phone", "Dana Whitfield", "Incoming call", "Answer", "Decline"),
+        (3, "Messages", "Dana Whitfield", "The car is at the north gate, not the south one. Take the lift to level two, turn left at the bakery and go out by the glass doors. I have your bag and the tickets, so come straight there.", "", "Clear"),
+    ] {
+        dashboard::from_phone(dashboard::FromPhone::New(dashboard::Seen { uid: Some(uid), app, from, body, positive, negative }));
+    }
+    step("11c_history", &[Turn(-1), Turn(-1), Turn(-1)], &mut shell, &mut apps);
+    step("11d_opened", &[Press], &mut shell, &mut apps);
+    step("11e_button_chosen", &[Turn(1)], &mut shell, &mut apps);
+    step("11f_sent_to_the_phone", &[Press], &mut shell, &mut apps);
+    step("11g_a_call", &[Turn(-1), Turn(-1), Turn(1), Press, Turn(1), Turn(1)], &mut shell, &mut apps);
+    step("11h_cleared", &[Turn(-1), Turn(-1), Turn(-1), Turn(-1), Hold, Release], &mut shell, &mut apps);
     step("12_ask", &[Turn(-1), Turn(-1), Turn(1), Press], &mut shell, &mut apps);
     step("13_translate", &[Turn(1), Turn(1), Turn(1), Press], &mut shell, &mut apps);
     step("14_home_again", &[Hold, Release], &mut shell, &mut apps);

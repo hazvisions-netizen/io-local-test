@@ -15,22 +15,22 @@ io-local-app-sdk = { workspace = true }
 io-local-shell = { workspace = true }
 io-local-app-hub = { workspace = true }
 io-local-app-nav = { workspace = true }
-io-local-app-reader = { workspace = true }
 io-local-app-music = { workspace = true }
 io-local-app-settings.workspace = true
 io-local-app-dashboard.workspace = true
 io-local-app-hosted = { workspace = true }
+io-local-app-prompter = { workspace = true }
 io-local-bt = { workspace = true }
 io-local-hal = { workspace = true }
 io-local-layout = { workspace = true }
 io-local-storage = { workspace = true }
 io-local-imu = { workspace = true }
+io-local-sensors = { workspace = true }
 io-local-celt = { workspace = true }
 heapless = { workspace = true }
 libm = { workspace = true }
 
 [dev-dependencies]
-io-local-sensors = { workspace = true }
 io-local-display = { workspace = true }
 io-local-gpu = { workspace = true }
 io-local-gpu-backend = { workspace = true }

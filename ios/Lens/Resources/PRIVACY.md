@@ -1,6 +1,6 @@
 # Privacy
 
-This is the privacy statement for Lens, the iPhone app for RayNeo iO glasses with the io-local firmware. I am one person and I am not connected to RayNeo. Last changed: 29 December 2026.
+This is the privacy statement for Lens, the iPhone app for RayNeo iO glasses with the io-local firmware. I am one person and I am not connected to RayNeo. Last changed: 30 December 2026.
 
 **I collect nothing through Lens.** Lens has no account, no analytics, no ads and no tracking. I run no server for it. I cannot see your data.
 
@@ -19,37 +19,46 @@ Lens works in one of two ways. You choose one when you first open it, and can ch
 
 Your data goes between your iPhone, your glasses and your relay.
 
-- **Sound from the microphone of the glasses.** It goes to your iPhone and then to your relay. The relay turns it into text and does not keep the sound. If the relay cannot be reached, the glasses or the iPhone keep the sound until it can be sent.
+- **Sound from the microphone of the glasses.** It goes to your iPhone and then to your relay. The relay turns it into text and does not keep the sound. If the relay cannot be reached, the glasses or the iPhone keep the sound until it can be sent. The iPhone holds up to 200 MB of it. Each sentence stays on the iPhone until the relay says that it has it.
 - **Text of what was said, meetings, notes, questions and to-dos.** Your relay keeps them on your computer.
+- **Moments that you mark.** Your relay keeps the time and the note that you said.
 - **Voices that you name.** Your relay keeps a voiceprint on your computer, so that it can say who spoke.
-- **Calendar entries, if you turn this on.** They go to your relay and your glasses.
-- **Reminders, if you allow this.** They go to your relay and your glasses. Lens also adds reminders to Apple Reminders.
+- **Calendar entries, if you turn this on.** The title, the times and the place go to your relay and your glasses. For the card before a meeting, the names of the people invited also go to your relay. If you turn on "time to leave", the place goes to Apple for the drive time.
+- **Reminders, if you allow this and turn it on.** Reminders from the lists that you choose go to your relay and your glasses. You can tick one on the glasses, and Lens then ticks it in Apple Reminders. Lens also adds the to-dos of your relay to Apple Reminders.
 - **Your location, if you allow this.** It goes to Apple, for the weather, places, drive times and directions. During a route it also goes to your relay, for the streets around you. Your relay also gets the name of your town with the weather. For the compass of the glasses, Lens works on the iPhone with where you are, and sends the glasses only angles.
 - **The battery level of the iPhone.** It goes to your relay and your glasses.
 - **The log of Lens and of the glasses.** It goes to your relay.
-- **Lens's own settings, recent places and saved dashboards.** They stay on your iPhone.
+- **Scripts for the teleprompter and alarms.** They go from your iPhone to your glasses. Your relay gets an alarm only if you set it by voice.
+- **Lens's own settings, recent places and saved dashboards.** They stay on your iPhone. They are in the backup of the iPhone, and in a Lens backup file if you make one.
 
 ### The AI provider of your relay
 
-Your relay sends text to the AI provider that you chose when you set it up. That is Claude, from Anthropic, if you chose nothing else. It can also be OpenAI, Google, another service, or a model on your own computer. The text can be what was said near you, your questions, and calendar entries, reminders, notes, the weather and the name of your town when they are needed for an answer. The sound is not sent to them. If the provider searches the web for an answer, it does that itself. What the provider does with the text is in its own terms. You have your own account and key there. I am not part of it.
+Your relay sends text to the AI provider that you chose when you set it up. That is Claude, from Anthropic, if you chose nothing else. It can also be OpenAI, Google, another service, or a model on your own computer. The text can be what was said near you, your questions, your notes and to-dos, the moments that you marked, the titles and write-ups of your meetings, the weather and the name of your town. If you use coding agents, it can be the last lines of an agent's terminal. Your relay does not send your calendar entries or your Apple reminders to the provider. The sound is not sent to them. If the provider searches the web for an answer, it does that itself. What the provider does with the text is in its own terms. You have your own account and key there. I am not part of it.
 
 ## On this phone
 
-- **Sound from the microphone of the glasses.** Apple's speech recognition turns it into text on the iPhone. The sound does not leave the iPhone, and neither the sound nor the text is kept. The iPhone gets the files for each language from Apple.
+- **Sound from the microphone of the glasses.** Apple's speech recognition turns it into text on the iPhone. The sound does not leave the iPhone and is not kept. The iPhone gets the files for each language from Apple.
+- **A meeting that you record.** Its sound waits on the iPhone until the text is made, and is then deleted. The text and the write-up stay on your iPhone until you delete the meeting.
+- **What the glasses heard while the iPhone was away.** The glasses keep that sound until the iPhone is back. Lens then turns it into text and deletes the sound. The text stays on your iPhone until you delete it in Settings, under "This phone". It is not in the backup of the iPhone. The text of what is heard while the iPhone is near is let go, unless you record a meeting or turn on "Keep the text of everything heard".
+- **Memory.** When you ask what was said, Lens looks in the text that it kept on the iPhone. Moments that you mark and the notes of each day, for up to 60 days, are kept there too.
 - **Without an AI key.** Apple's model on the iPhone answers. Your questions and what is said go nowhere.
-- **With your own AI key.** Lens sends text straight to the provider you chose: Anthropic, OpenAI, Google, or a server of your own. It sends what you ask after the wake phrase or type, with the name of your town and the weather. It also sends what you have translated, where Apple's translation does not cover it, and the list of names you typed in Settings when it helps. It does not send sound, your calendar or your reminders.
-- **Cards that come up by themselves.** They are off until you turn them on. When they are on, the text of everything the glasses hear near you goes to that provider.
+- **With your own AI key.** Lens sends text straight to the provider you chose: Anthropic, OpenAI, Google, or a server of your own. It sends what you ask after the wake phrase or type, with the name of your town and the weather. It sends the whole text of a meeting that you record, for the write-up. When you ask about the past, it sends the parts of the kept text that fit your question. These can hold the words of other people. It also sends what you have translated, where Apple's translation does not cover it, and the list of names you typed in Settings when it helps. It does not send sound, your calendar or your reminders.
+- **"Use what was said".** It is off until you turn it on. When it is on, the kept text of the day goes to that provider for the evening and morning notes.
+- **Cards that come up by themselves.** They are off until you turn them on. When they are on, the text of what the glasses hear near you goes to that provider. Speech that Lens takes for television or a podcast is left out.
 - **Your AI key.** It is in the iPhone's keychain and in no backup. Lens sends it only to its provider and does not write it to its log.
-- **Calendar, reminders and location, if you allow them.** Calendar entries and reminders go to your glasses. Your location goes to Apple, for the weather, places, drive times and directions. Things you ask Lens to remember are added to Apple Reminders.
+- **Calendar, reminders and location, if you allow them.** Calendar entries and reminders go to your glasses. You can tick a reminder on the glasses. Your location goes to Apple, for the weather, places, drive times, directions and the streets near a turn. If you turn on "time to leave", the place of a calendar entry goes to Apple for the drive time. Things you ask Lens to remember are added to Apple Reminders.
+- **A Lens backup file.** Lens makes one only when you ask. It holds your settings, the names you typed, recent places, dashboards, the kept text and the notes of each day. It is locked with a passphrase that you choose. You decide where the file goes. It does not hold your AI key.
 - **What it costs.** Lens keeps a count of requests and an estimate of their price on the iPhone.
 
 What the provider does with the text is in its own terms. You have your own account there. I am not part of it.
 
-If you had a relay before, sound that still waited for it stays on the iPhone until you use the relay again or delete Lens.
+If you had a relay before, sound that still waited for it stays on the iPhone until you use the relay again, turn "Listen all day" off, or delete Lens.
 
-## The firmware and the mirror
+## The glasses, the firmware and the mirror
 
+- **What the glasses keep.** Their storage holds sound that still waits for the iPhone, your dashboards, up to eight teleprompter scripts, your alarms and your settings. Their memory holds the last 20 notifications that they showed, with the sender and the text, until they restart. Notification text goes from the iPhone to the glasses and nowhere else.
 - **Getting io-local without a relay.** Lens gets the io-local files from GitHub. GitHub sees your internet address. Lens checks that I signed the files.
+- **The log of the glasses, with a relay.** The glasses send their log as codes. If the log comes from a build that your relay did not make, the relay gets the words for it from that release on GitHub. GitHub sees the internet address of your computer and which release it asked for. No part of the log is sent. `GLASSES_RELEASE_WORDS=off` stops this.
 - **The first install.** It needs RayNeo's own update file. If you agree on the page that asks, Lens gets that one file from RayNeo's server, and their server sees your internet address once. You can choose the file yourself instead, and then Lens does not go there.
 - **The mirror.** It is off until you start it, and it stops by itself. While it is on, the glasses send a copy of their picture to your iPhone. That picture can show your calendar, messages and notifications. With a relay, it also goes to the relay's page on your computer while that page is open. The relay does not keep it. A recording is made only when you press Record, and it stays in your browser or on your iPhone.
 
@@ -69,14 +78,14 @@ Lens comes to you through Apple's TestFlight. Apple gives me crash reports, basi
 
 ## Links from other apps
 
-If you share a short map link to Lens, Lens opens it once to find the place. The website of that link then sees a request from your iPhone.
+If you share a short map link to Lens, Lens opens it once to find the place. The website of that link then sees a request from your iPhone. If you share a short text, Lens looks for it as a place in Apple Maps. A long text becomes a teleprompter script and goes nowhere. The build from the public TestFlight link cannot take shared text.
 
 ## Deleting your data
 
-- On the iPhone: delete Lens. This deletes what it kept. iOS can leave passwords and AI keys in the keychain. Remove your apps and your AI key in Lens first to delete them. If an AI key was left, Lens deletes it when you install it again and choose "On this phone". Reminders that it added stay in Apple Reminders.
-- On your computer: delete meetings in Lens, or delete the relay's data folder. The README of the project says where it is.
+- On the iPhone: delete Lens. This deletes what it kept on the iPhone. It does not delete a Lens backup file that you saved, or what is in a backup of the iPhone. iOS can leave passwords and AI keys in the keychain. Remove your apps and your AI key in Lens first to delete them. If an AI key was left, Lens deletes it when you install it again and choose "On this phone". Reminders that it added stay in Apple Reminders.
+- On your computer: delete meetings and marked moments in Lens, one at a time, or delete the relay's data folder. The README of the project says where it is.
 - At the AI provider: use their website.
-- On the glasses: Maintenance in Lens can erase the sound they hold.
+- On the glasses: Maintenance in Lens can erase the sound they hold. Take a script off under Teleprompter, and delete dashboards and alarms in Lens. The notifications in their memory go when the glasses restart.
 - I have nothing to delete, except TestFlight feedback. Write to me and I delete what I can.
 
 ## Children

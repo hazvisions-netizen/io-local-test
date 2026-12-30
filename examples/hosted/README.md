@@ -1,8 +1,10 @@
 # Apps for the glasses
 
-A hosted app is a script that runs on the iPhone, inside Lens. The glasses only draw what it sends, and send back the crown. Nothing of the app is stored on the glasses, and it needs Lens to be connected.
+A hosted app is a script that runs on the iPhone, inside Lens. The glasses draw what it sends, and send back the crown and the presses. Nothing of the app is stored on the glasses, and it needs Lens to be connected.
 
-This is the first version. The sample apps run in the tests. I have not yet used them for long on real glasses. See "What is not proven".
+Read this if you want to write a small app for glasses that run io-local. The next step is [Make one and run it](#make-one-and-run-it).
+
+This is the first version. The sample apps run in the tests. I have not yet used them for long on real glasses. See [What is not proven](#what-is-not-proven).
 
 | Folder | What it shows |
 |---|---|
@@ -13,24 +15,39 @@ This is the first version. The sample apps run in the tests. I have not yet used
 
 ## Make one and run it
 
-1. Make a folder here with `manifest.json` and `main.js`.
-2. Run `node examples/hosted/pack.mjs`. It writes an `.rpk` for each folder to `build/hosted/`.
-3. In Lens open Glasses, Apps. Choose "Look on my computer", or open the `.rpk` from Files or the share sheet.
-4. On the glasses open Apps in the menu.
+1. Make a folder in `examples/hosted/`, such as `hello/`.
+2. Put this in `manifest.json`:
 
-"Look on my computer" asks the relay, which offers the files in `build/hosted/`. What you allow in Lens belongs to that one file. After you change an app and add it again, allow its addresses and the calendar again, and type its secrets again unless the same key signed both files.
+   ```json
+   { "package": "local.example.hello", "version": "1.0.0", "name": "Hello", "iolocalIcon": "day" }
+   ```
+
+3. Put this in `main.js`:
+
+   ```js
+   let n = 0;
+   const draw = () => iolocal.draw((c) => c.text(`Count ${n}`, 270, 110, { size: 22, align: 'center' }));
+   iolocal.on('turn', (steps) => { n += steps; draw(); });
+   draw();
+   ```
+
+4. Pack it. This writes an `.rpk` for each folder to `build/hosted/`.
+
+   ```bash
+   node examples/hosted/pack.mjs
+   ```
+
+5. Get the `.rpk` into Lens. With a relay, open Glasses, Apps in Lens and press "Look on my computer". Without one, send the file to your iPhone and press "Choose a file on this phone", or open the file from Files or the share sheet.
+6. If Lens shows switches for the app, such as "Reach api.weather.gov", switch on what you want to allow.
+7. On the glasses open Apps in the menu.
+
+An app that wants more says so in its manifest:
 
 ```json
-{ "package": "local.example.hello", "version": "1.0.0", "name": "Hello", "iolocalIcon": "day",
-  "permissions": ["iolocal.calendar"], "networkHosts": ["api.weather.gov"] }
+"permissions": ["iolocal.calendar"], "networkHosts": ["api.weather.gov"]
 ```
 
-```js
-let n = 0;
-const draw = () => iolocal.draw((c) => c.text(`Count ${n}`, 270, 110, { size: 22, align: 'center' }));
-iolocal.on('turn', (steps) => { n += steps; draw(); });
-draw();
-```
+What you allow in Lens belongs to that one file. After you change an app and add it again, allow its addresses and the calendar again. Type its secrets again too, unless the same key signed both files.
 
 ## `iolocal`
 
@@ -42,7 +59,7 @@ The screen is 540 by 220, from the top left. Every `draw` replaces the whole scr
 | `on(event, work)` | `turn` (steps, below zero for up), `press`, `pause`, `resume`, `stop`, `settings` (all values, after a change) |
 | `measure(text, size)` | Width in pixels, close to what the glasses draw |
 | `wrap(text, width, { size, lines })` | The text as lines that fit |
-| `calendar.next(count)` | `[{ title, start, end }]`, timed entries through tomorrow. There only when allowed in Lens |
+| `calendar.next(count)` | `[{ title, start, end }]`, timed entries through tomorrow, from the calendars chosen in Lens. There only when allowed in Lens |
 | `fetch(url, { method, headers, body })` | `ok`, `status`, `headers.get()`, `text()`, `json()`. There only when an address is allowed in Lens |
 | `settings.get(key)`, `settings.all()`, `settings.missing` | What the owner filled in on the phone. `null` when empty. `missing` has the labels of needed fields that are empty. Read only |
 | `storage.get(key)`, `set(key, value)`, `remove(key)`, `clear()`, `keys()` | What the app saves for itself. Each gives a promise |
@@ -106,7 +123,7 @@ await iolocal.storage.set('last', 'light.kitchen');
 - A change is written at once if the last write was a while ago, else within 2 to 20 seconds, and when the app leaves the display. The file is always whole. If iOS ends Lens before a later change is written, the one before it is there.
 - It stays on this iPhone, in a file for that app alone, and is in no backup. It goes with the app. "Clear saved data" in Lens empties it.
 - When you replace an app by another file with the same package name, the saved data stays.
-- **It is not for secrets.** They belong in a `secret` field, which Lens keeps in the keychain. Lens refuses a value with one of the app's secrets in it, but only if it is there as it was typed.
+- It is not for secrets. They belong in a `secret` field, which Lens keeps in the keychain. Lens refuses a value with one of the app's secrets in it, but only if it is there as it was typed.
 
 ## Limits
 
@@ -120,8 +137,8 @@ await iolocal.storage.set('last', 'light.kitchen');
 ## What an app may reach
 
 - No network, unless the address is named and it is switched on in Lens, for each app and each address. Every redirect is checked in the same way.
-- **On the internet:** hosts in `networkHosts`, only with `https` on the usual port, to that exact host.
-- **On the home network:** see the next part.
+- On the internet: hosts in `networkHosts`, only with `https` on the usual port, to that exact host.
+- On the home network: see the next part.
 - Always refused, whatever was switched on: `.cn` and other endings run from China (also `.hk` and `.mo`), RayNeo, TCL and FFalcon names, and the large Chinese clouds. The list is in `ios/Lens/Link/HostedNet.swift`. Lens judges names. It cannot tell that an approved host sends data on, or that its machine stands in China.
 - Every request is in Lens's log by host only. What an app prints is in that log too, until the app has a secret. Then it is shown only on the app's page in Lens.
 - The script runs in WebKit, in a worker of a web view that is not shown. That is another process than Lens. Lens stops an app by letting the web view go.

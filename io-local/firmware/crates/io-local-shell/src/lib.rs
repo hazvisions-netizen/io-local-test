@@ -19,8 +19,11 @@
 //! 7. **Power-Saving Render Gate**: [`IoLocalShell::should_power_display`],
 //!    [`IoLocalShell::needs_render`], and [`IoLocalShell::recommended_sleep_ms`].
 
+mod alerts;
 pub mod charge_ring;
+pub mod mark;
 pub mod power;
+pub mod ring;
 pub mod quick_panel;
 pub mod toast;
 pub mod transition;
@@ -32,14 +35,14 @@ use core::fmt::Write as _;
 
 use heapless::{String, Vec};
 use io_local_anim::DefaultAnimBank;
+use io_local_app_sdk::alarms::{Ringing, SNOOZE_S};
 use io_local_app_sdk::{
     AppId, AppInput, AppRegistry, SettingDelta, ShellCmd, ShellCmdQueue, SystemSnapshot,
 };
-use io_local_protocol::{AppPayload, HostedReply};
+use io_local_protocol::{AppPayload, HostedReply, PrompterWhere};
 use io_local_protocol::music::MusicControl;
 use io_local_protocol::notify::{NotificationToast, NotifyMessage};
-use io_local_protocol::reader::ReaderProgress;
-use io_local_protocol::system::{GlassesStatus, HandoffCmd, OwnSettings, SettingsSync, SystemMessage, WakeMode};
+use io_local_protocol::system::{ClockSync, GlassesStatus, HandoffCmd, OwnSettings, SettingsSync, SystemMessage, WakeMode};
 use io_local_ui::motion::{MotionInputs, MotionPolicy, Walk};
 use io_local_ui::{
     DirtyTracker, HitTable, ImuPointer, RectF, RenderBackend, StateHasher, StereoPainter,
@@ -96,6 +99,8 @@ pub enum HardwareSetting {
 pub enum ShellInput {
     /// Optical crown rotated by signed detents (`< 0` prev/up, `> 0` next/down).
     CrownRotate(i16),
+    /// The crown stood still before the [`Self::CrownRotate`] that follows: a new turn.
+    CrownTurnBegins,
     /// Short crown press (wakes Glance -> Active, clicks hovered Quick Panel item, or confirms).
     CrownShortPress,
     /// A short press has just ended and another may follow: what can be taken back is done now,
@@ -114,6 +119,9 @@ pub enum ShellInput {
     CrownLongPressEnd,
     /// Temple side tap: wakes Glance -> Active, clicks hovered Quick Panel target, or routes to app.
     TempleTap,
+    /// A tap so soon after the last that it is no [`Self::TempleTap`] of its own (one knock is often
+    /// felt twice). It counts only as the second of the two that mark a moment ([`mark`]).
+    TempleTapAgain,
     /// Unconditional head-shake sleep from ANY screen, app, Quick Panel, or toast overlay.
     ShakeSleep,
     /// Head-up or head-down auto-wake gesture waking `Off` into `Glance`.
@@ -142,20 +150,28 @@ pub enum ShellOutbound {
     HandoffEndedByGlasses,
     /// Forward a music playback control command to the companion phone.
     SendMusicControl(MusicControl),
-    /// Sync reading position back to the companion phone Bookshelf.
-    SendReaderProgress(ReaderProgress),
-    /// Request the next UTF-8 text chunk from the companion phone Bookshelf.
-    RequestReaderChunk { book_id: u32, offset: u32 },
     /// Tell the companion phone what the wearer did in the dashboard (`0xF2`, kind 7).
     SendDashboardAction(io_local_app_sdk::DashboardAction),
     /// Tell the companion phone about the hosted app (`0xF1`, app tag `0x04`).
     SendHosted(HostedReply),
+    /// Tell the companion phone where the teleprompter is (`0xF1`, app tag `0x07`).
+    SendPrompter(PrompterWhere),
+    /// Press a button of one of the phone's notifications.
+    PressNotification { uid: u32, positive: bool },
+    /// Tell the companion phone of a moment the wearer marked (`0xF2`, kind 7, `mark`).
+    SendMark(mark::Mark),
+    /// The list of marks has changed: save it ([`IoLocalShell::marks`]).
+    SaveMarks,
     /// Push updated live glasses telemetry to the companion phone (`0x0F`, tag `0x05`).
     PushGlassesStatus(GlassesStatus),
     /// Mirror locally modified settings back to the companion phone (`0x0F`, tag `0x03`).
     SyncSettings(SettingsSync),
     /// Answer the phone with the settings the glasses keep themselves (`0x0F`, tag `0x07`).
     TellOwnSettings(OwnSettings),
+    /// The wearer answered the alarm that rings: it is over, or put off.
+    AnswerAlarm { stop: bool },
+    /// The rules for alerts, as they now are. Who sends it adds how far up the wearer looks.
+    TellAlertRules(io_local_protocol::alerts::AlertRules),
     /// Apply a hardware / UX preference change to peripherals.
     ApplyHardwareSetting(HardwareSetting),
     /// Request safe rollback reboot into the stock Venus firmware partition.
@@ -200,9 +216,9 @@ enum FirstPress {
 }
 
 /// Words of the graphics chip's command list (12,288 for one eye) that an app takes, until it
-/// has been drawn once (in the order of `AppId`); and at most, what is drawn over an app. `tests/room.rs` of the desktop
+/// has been drawn once (by the number of `AppId`; 2 is not used); and at most, what is drawn over an app. `tests/room.rs` of the desktop
 /// simulator holds these against the glasses' own encoder.
-const APP_WORDS: [u16; AppId::ALL.len()] = [3_800, 6_500, 6_500, 6_500, 5_900, 6_500, 6_500];
+const APP_WORDS: [u16; AppId::PLACES] = [3_800, 6_500, 0, 6_500, 5_900, 6_500, 6_500, 6_500];
 const TOAST_WORDS: u16 = 4_800;
 const PANEL_WORDS: u16 = 6_300;
 const CHARGE_WORDS: u16 = 1_200;
@@ -229,7 +245,7 @@ pub struct IoLocalShell {
     look_in_ms: Option<u32>,
 
     /// Words of the graphics chip's command list each app took when last drawn at rest.
-    app_words: [u16; AppId::ALL.len()],
+    app_words: [u16; AppId::PLACES],
     /// During a change of page: whether the page left is drawn too. Decided once for each change.
     draw_left: Option<bool>,
 
@@ -246,6 +262,9 @@ pub struct IoLocalShell {
     quick_panel: QuickPanel,
     toast: ToastOverlay,
     charge_ring: LongPressCharge,
+    /// Two taps that mark a moment, and the marks the phone does not have yet.
+    tap_pair: mark::TapPair,
+    marks: mark::MarkList,
 
     pointer: ImuPointer,
     quick_panel_hits: HitTable<32>,
@@ -269,6 +288,9 @@ pub struct IoLocalShell {
     last_display_powered: bool,
     /// Sub-second accumulator advancing `sys.second` / `sys.minute` / `sys.hour`.
     clock_frac_s: f32,
+    /// The time of day is given by the host ([`Self::set_clock`]), not counted here.
+    clock_given: bool,
+    alarm: ring::AlarmPage,
     /// `sys.now_ms` is given by the host's own clock, not counted from the ticks.
     now_given: bool,
     /// Whole elapsed uptime seconds accumulated across `tick()` and `advance_clock()`.
@@ -314,6 +336,8 @@ impl IoLocalShell {
             quick_panel: QuickPanel::new(),
             toast: ToastOverlay::new(),
             charge_ring: LongPressCharge::new(),
+            tap_pair: mark::TapPair::new(),
+            marks: mark::MarkList::new(),
             pointer: ImuPointer::new(),
             quick_panel_hits: HitTable::new(),
             app_hits: HitTable::new(),
@@ -327,6 +351,8 @@ impl IoLocalShell {
             handoff_app: None,
             last_display_powered: false,
             clock_frac_s: 0.0,
+            clock_given: false,
+            alarm: ring::AlarmPage::new(),
             now_given: false,
             uptime_secs: 0,
             sleep_collapse_bg_dim: 1.0,
@@ -376,6 +402,52 @@ impl IoLocalShell {
     pub fn set_now_ms(&mut self, now_ms: u32) {
         self.now_given = true;
         self.sys.now_ms = now_ms;
+    }
+
+    /// The time of day, from a host that keeps it; `None` while it is not known. Given before
+    /// each tick: nothing is counted here then. `ms`: thousandths of the second it is in.
+    pub fn set_clock(&mut self, time: Option<ClockSync>, ms: u16) {
+        self.clock_given = true;
+        self.sys.clock_known = time.is_some();
+        let nothing = ClockSync { year: 0, month: 0, day: 0, weekday: 0, hour: 0, minute: 0, second: 0 };
+        self.put_clock(&time.unwrap_or(nothing), ms);
+        if self.sys.clock_known {
+            self.time_is_known();
+        }
+    }
+
+    /// Moments marked before the time was known get their right time now.
+    fn time_is_known(&mut self) {
+        if self.marks.clock_was_set(&self.sys) {
+            self.push_outbound(ShellOutbound::SaveMarks);
+        }
+    }
+
+    fn put_clock(&mut self, c: &ClockSync, ms: u16) {
+        self.sys.year = c.year;
+        self.sys.month = c.month;
+        self.sys.day = c.day;
+        self.sys.weekday = c.weekday;
+        self.sys.hour = c.hour;
+        self.sys.minute = c.minute;
+        self.sys.second = c.second;
+        self.clock_frac_s = ms as f32 * 1e-3;
+    }
+
+    /// The alarms, from the host before each tick: what rings now, the next within a day and
+    /// one that was missed (both in minutes after midnight).
+    pub fn set_alarms(&mut self, rings: Option<Ringing>, next: Option<u16>, missed: Option<u16>) {
+        (self.sys.alarm_next, self.sys.alarm_missed) = (next, missed);
+        if self.alarm.set(rings, self.sys.now_ms) {
+            // A hold or a first press under way was for the page below.
+            self.charge_ring.cancel_immediate();
+            self.first_press = None;
+            self.dirty.reset();
+        }
+    }
+
+    pub fn alarm_is_up(&self) -> bool {
+        self.alarm.is_up()
     }
 
     /// Mutable access to [`SystemSnapshot`] (e.g. firmware updating battery/ALS/BLE/font telemetry).
@@ -695,10 +767,18 @@ impl IoLocalShell {
 
     /// Route a global hardware, gesture, or sensor [`ShellInput`] through the OS Shell.
     pub fn handle_input(&mut self, input: ShellInput, registry: &mut impl AppRegistry) {
+        if matches!(input, ShellInput::CrownTurnBegins) {
+            self.sys.crown_new_turn = true;
+            return;
+        }
+        let before = (self.power_state == PowerState::Active).then_some(self.active_app);
+        let idle_s = self.active_idle_s;
         self.take_input(input, registry);
         if matches!(input, ShellInput::CrownRotate(delta) if delta != 0) {
             self.sys.crown_moved_ms = Some(self.sys.now_ms);
+            self.sys.crown_new_turn = false;
         }
+        self.mark_input(input, before, idle_s, registry);
     }
 
     fn take_input(&mut self, input: ShellInput, registry: &mut impl AppRegistry) {
@@ -716,6 +796,21 @@ impl IoLocalShell {
         // Ignore all interaction inputs while temples are folded in case/pocket.
         if !self.sys.temple_open {
             return;
+        }
+
+        // An alarm that rings has every input; and the movement that answers it, to its end.
+        let taken = self.alarm.take(input, self.sys.now_ms);
+        if taken != ring::Taken::No {
+            // Nor is what answers it the first of two taps that mark a moment.
+            self.tap_pair.disturb(self.sys.now_ms, mark::CROWN_QUIET_MS);
+        }
+        match taken {
+            ring::Taken::No => {}
+            ring::Taken::Swallowed => return,
+            answer => {
+                self.answer_alarm(answer == ring::Taken::Stop);
+                return;
+            }
         }
 
         // Anything the wearer does on purpose keeps the display on for another while. A look
@@ -792,7 +887,7 @@ impl IoLocalShell {
                 } else if let Some(app) = self.look_opens {
                     if self.power_state != PowerState::Active {
                         self.open_app_internal(app, (VIEWPORT_CX, VIEWPORT_CY), registry);
-                        self.active_idle_s = ACTIVE_IDLE_SLEEP_S - LOOK_SLEEP_S;
+                        self.active_idle_s = self.idle_after_look_s();
                     }
                 } else {
                     self.wake_to_glance();
@@ -860,9 +955,14 @@ impl IoLocalShell {
                 }
             }
 
-            // A press puts away a banner of the glasses' own, and does nothing else.
-            ShellInput::CrownShortPress if self.own_toast_presenting() => {
-                self.toast.acknowledge();
+            // A press puts away the banner that shows, the glasses' own or a notification of the
+            // phone, and does nothing else. The notification stays in the list.
+            ShellInput::CrownShortPress if self.toast.is_presenting() => {
+                // As with a nod: a notification put away is read.
+                let own = self.own_toast_presenting();
+                if self.toast.acknowledge().is_some() && !own {
+                    self.sys.unread_count = self.sys.unread_count.saturating_sub(1);
+                }
                 self.dirty.mark_dirty();
             }
 
@@ -1035,8 +1135,112 @@ impl IoLocalShell {
                 }
             }
 
-            ShellInput::TempleFolded(_) | ShellInput::ShakeSleep => {}
+            ShellInput::TempleFolded(_) | ShellInput::ShakeSleep | ShellInput::TempleTapAgain | ShellInput::CrownTurnBegins => {}
         }
+    }
+
+    fn answer_alarm(&mut self, stop: bool) {
+        self.push_outbound(ShellOutbound::AnswerAlarm { stop });
+        self.dirty.mark_dirty();
+        if stop {
+            return;
+        }
+        // Said, since the page is gone: when it rings again.
+        let mut words = String::<24>::new();
+        let _ = words.push_str("Again at ");
+        ring::time_words(self.sys.hour as u16 * 60 + self.sys.minute as u16 + (SNOOZE_S / 60) as u16, &mut words);
+        self.push_notification_toast(toast::own_card_toast("Alarm", &words, 2_500));
+    }
+
+    // ========================================================================
+    // Marking a moment (`mark`)
+    // ========================================================================
+
+    /// The marks the phone does not have yet.
+    pub fn marks(&self) -> &mark::MarkList {
+        &self.marks
+    }
+
+    /// The marks saved before the glasses started.
+    pub fn load_marks(&mut self, saved: &[u8]) {
+        self.marks.load(saved);
+    }
+
+    /// The phone has the mark by this name: it is let go, and the next is sent.
+    pub fn mark_taken(&mut self, at: u32) {
+        if self.marks.taken(at) {
+            self.push_outbound(ShellOutbound::SaveMarks);
+            self.send_mark();
+        }
+    }
+
+    /// One at a time, the oldest first. A phone that never answers is not sent it over and over.
+    fn send_mark(&mut self) {
+        if let Some(mark) = self.marks.next(&self.sys) {
+            self.push_outbound(ShellOutbound::SendMark(mark));
+        }
+    }
+
+    /// Looks at an input that has been acted on, for the two taps that mark a moment.
+    /// How things stood before it: `before`, the app that was shown, if the display was on; `idle_s`,
+    /// how long nothing had been touched.
+    fn mark_input(&mut self, input: ShellInput, before: Option<AppId>, idle_s: f32, registry: &impl AppRegistry) {
+        let now = self.sys.now_ms;
+        match input {
+            ShellInput::TempleTap | ShellInput::TempleTapAgain => {
+                let may = self.sys.temple_open
+                    && self.power_state == PowerState::Active
+                    && !self.quick_panel.is_open()
+                    && !self.charge_ring.is_holding()
+                    // A tap that has opened the dashboard from another app meant that.
+                    && before.is_none_or(|app| app == self.active_app)
+                    && registry.takes_mark(self.active_app);
+                self.tap_pair.tap(now, may, before.is_none(), idle_s);
+            }
+            ShellInput::CrownRotate(0) | ShellInput::CrownHoldProgress { holding: false, .. } => {}
+            ShellInput::CrownRotate(_)
+            | ShellInput::CrownShortPress
+            | ShellInput::CrownFirstPress
+            | ShellInput::CrownDoubleClick
+            | ShellInput::CrownHoldProgress { .. }
+            | ShellInput::CrownLongPressStart
+            | ShellInput::CrownLongPressEnd => self.tap_pair.disturb(now, mark::CROWN_QUIET_MS),
+            ShellInput::TempleFolded(_) => self.tap_pair.disturb(now, mark::OPENED_QUIET_MS),
+            ShellInput::ShakeSleep => self.tap_pair.cancel(),
+            ShellInput::CrownTurnBegins | ShellInput::CrownPressSettled | ShellInput::WakeGesture | ShellInput::NodConfirm | ShellInput::ImuMotion { .. } => {}
+        }
+    }
+
+    /// Keeps the moment of the first tap and says so for two seconds, with the display on no
+    /// longer than that: if the taps woke it, it is dark again under the banner.
+    fn mark_moment(&mut self, pair: mark::Pair) {
+        let kept = self.marks.add(&self.sys, pair.at_ms);
+        let ago_s = self.sys.now_ms.wrapping_sub(pair.at_ms) / 1_000;
+        let minute = (mark::clock_seconds(&self.sys).saturating_sub(ago_s) / 60) % 1_440;
+        let mut words = String::<32>::new();
+        let _ = if kept {
+            if self.sys.clock_known {
+                write!(words, "Marked {:02}:{:02}", minute / 60, minute % 60)
+            } else {
+                // Its time is put right as soon as the glasses know it.
+                words.push_str("Marked").map_err(|_| core::fmt::Error)
+            }
+        } else {
+            words.push_str("Not marked: the list is full").map_err(|_| core::fmt::Error)
+        };
+        if kept {
+            self.push_outbound(ShellOutbound::SaveMarks);
+            self.send_mark();
+        }
+        if self.power_state == PowerState::Active {
+            if pair.woke {
+                self.sleep(false);
+                self.transitions.finish_immediate();
+            } else {
+                self.active_idle_s = pair.idle_s + self.sys.now_ms.wrapping_sub(pair.at_ms) as f32 * 0.001;
+            }
+        }
+        self.push_notification_toast(toast::own_card_toast("Moment", &words, mark::MARK_TOAST_MS));
     }
 
     fn pending_first_press(&self) -> Option<FirstPress> {
@@ -1059,7 +1263,7 @@ impl IoLocalShell {
         self.first_press = None;
         let active = self.power_state == PowerState::Active;
         let panel = self.quick_panel.is_open();
-        let banner = self.own_toast_presenting();
+        let banner = self.toast.is_presenting();
         let waits = active
             && !banner
             && if panel {
@@ -1143,21 +1347,20 @@ impl IoLocalShell {
     pub fn on_system_message(&mut self, msg: SystemMessage, registry: &mut impl AppRegistry) {
         match msg {
             SystemMessage::ClockSync(c) => {
-                self.sys.year = c.year;
-                self.sys.month = c.month;
-                self.sys.day = c.day;
-                self.sys.weekday = c.weekday;
-                self.sys.hour = c.hour;
-                self.sys.minute = c.minute;
-                self.sys.second = c.second;
-                self.clock_frac_s = 0.0;
+                self.sys.clock_known = true;
+                self.put_clock(&c, 0);
+                self.time_is_known();
             }
+            // The host's: it keeps the time and the alarms, and hands both over before each tick.
+            SystemMessage::TimeSync(_) | SystemMessage::Alarms(_) => {}
             SystemMessage::PhoneState(p) => {
                 self.sys.phone_battery_pct = p.battery_pct.min(100);
                 self.sys.phone_charging = p.charging;
                 self.sys.ble_connected = true;
                 self.phone_screen_on = p.screen_on;
                 self.phone_rssi_dbm = p.rssi_dbm;
+                // Lens says this each time it has connected, right after the time.
+                self.send_mark();
             }
             SystemMessage::SettingsSync(s) => {
                 self.sys.wake_mode = s.wake_mode;
@@ -1177,6 +1380,7 @@ impl IoLocalShell {
                 self.push_outbound(ShellOutbound::SyncSettings(self.settings_sync()));
                 self.dirty.mark_dirty();
             }
+            SystemMessage::AlertRules(message) => self.on_alert_rules(message),
             SystemMessage::SettingsRead => {
                 self.push_outbound(ShellOutbound::SyncSettings(self.settings_sync()));
             }
@@ -1246,6 +1450,11 @@ impl IoLocalShell {
         // 2. Advance retained animation bank
         self.anim.begin_frame(dt_s);
 
+        // Two taps, and no third after them.
+        if let Some(pair) = self.tap_pair.take(self.sys.now_ms) {
+            self.mark_moment(pair);
+        }
+
         // 3. Advance Glance split-slide animation & 4.5s auto-sleep timer
         let glance_expired = self
             .glance
@@ -1301,6 +1510,7 @@ impl IoLocalShell {
         // the head hold still.
         self.sys.hold_still = self.toast.is_visible() || self.transitions.is_active() || self.wake_hold_s > 0.0;
         self.wake_hold_s = (self.wake_hold_s - dt_s).max(0.0);
+        self.sys.panel_open = self.quick_panel.is_open();
         // Whether things move: as the wearer set it, and not while walking or on a low battery.
         self.sys.motion = MotionPolicy::resolve(MotionInputs {
             setting_full: self.sys.motion_full,
@@ -1348,6 +1558,9 @@ impl IoLocalShell {
         if !self.sys.temple_open {
             return false;
         }
+        if self.alarm.is_up() {
+            return true;
+        }
         match self.power_state {
             PowerState::Active | PowerState::Glance => true,
             PowerState::Off => {
@@ -1361,13 +1574,13 @@ impl IoLocalShell {
 
     /// Returns `true` if any shell or app spring, tween, transition, or pointer is still moving.
     pub fn has_active_animations(&self) -> bool {
-        self.anim.has_active()
+        !self.alarm.is_up() && (self.anim.has_active()
             || self.transitions.is_active()
             || self.glance.is_animating()
             || self.quick_panel.is_animating()
             || self.toast.is_animating()
             || self.charge_ring.is_animating()
-            || self.pointer.is_active()
+            || self.pointer.is_active())
     }
 
     /// Power-saving render gate: returns `false` when the display is off OR when the UI
@@ -1383,7 +1596,8 @@ impl IoLocalShell {
 
         let hash = self.compute_state_hash(registry);
         let anim_active = self.has_active_animations();
-        let continuous = self.power_state == PowerState::Active
+        let continuous = !self.alarm.is_up()
+            && self.power_state == PowerState::Active
             && !self.quick_panel.is_open()
             && registry.capabilities(self.active_app).continuous_render;
 
@@ -1395,7 +1609,7 @@ impl IoLocalShell {
     ///
     /// - `0 ms`: immediate redraw needed due to state change.
     /// - `16 ms` (~60 Hz): smooth animations, transitions, and continuous app motion
-    ///   (3D nav, QQ Music lyric sweep, Reader auto-scroll).
+    ///   (3D nav, QQ Music lyric sweep).
     /// - Smart idle up to `5000 ms` ([`DirtyTracker::MAX_IDLE_SLEEP_MS`]): wakes promptly for
     ///   minute rollovers, Glance idle timeout, and active Toast TTL updates without polling
     ///   4×/sec while completely static.
@@ -1434,6 +1648,9 @@ impl IoLocalShell {
         }
         // The open app keeps time of its own.
         sleep_ms = sleep_ms.min(self.look_in_ms.unwrap_or(sleep_ms));
+        if let Some(due) = self.tap_pair.due_in(self.sys.now_ms) {
+            sleep_ms = sleep_ms.min(due.max(DirtyTracker::DEFAULT_ACTIVE_FRAME_MS));
+        }
         if sleep_ms > 100 && self.sys.second == 59 {
             let rem_s = (1.0 - self.clock_frac_s).max(0.05);
             let rem_ms = libm::ceilf(rem_s * 1000.0) as u32;
@@ -1476,7 +1693,8 @@ impl IoLocalShell {
         if self.should_power_display() {
             let hash = self.compute_state_hash(registry);
             let anim_active = self.has_active_animations();
-            let continuous = self.power_state == PowerState::Active
+            let continuous = !self.alarm.is_up()
+                && self.power_state == PowerState::Active
                 && !self.quick_panel.is_open()
                 && registry.capabilities(self.active_app).continuous_render;
             self.dirty.update(hash, anim_active, continuous);
@@ -1487,6 +1705,14 @@ impl IoLocalShell {
     /// Compute the deterministic 64-bit UI state digest used by [`DirtyTracker`].
     pub fn compute_state_hash(&self, registry: &impl AppRegistry) -> u64 {
         let mut h = StateHasher::new();
+        if self.alarm.is_up() {
+            // Nothing else is on the display.
+            self.alarm.state_hash(&mut h);
+            h.write_u8(self.sys.hour);
+            h.write_u8(self.sys.minute);
+            h.write_bool(self.sys.mirroring);
+            return h.finish();
+        }
         h.write_u8(self.power_state as u8);
         h.write_u8(self.active_app.as_u8());
         self.sys.hash_clock_and_power(&mut h);
@@ -1558,6 +1784,12 @@ impl IoLocalShell {
     ) {
         painter.clear(luma::BG);
         if !self.should_power_display() {
+            return;
+        }
+        if self.alarm.is_up() {
+            self.sys.covered_px = 0;
+            self.alarm.render(painter, &self.sys);
+            self.render_mirror_mark(painter);
             return;
         }
         self.sys.words_above = self.words_above();
@@ -1656,7 +1888,7 @@ impl IoLocalShell {
 
         // 4. Top-Layer Notification Toast Overlay (`y: -58 -> 8`, `depth::ELEVATED`)
         if self.toast.is_visible() {
-            self.toast.render(painter);
+            self.toast.render(painter, self.active_app == AppId::Prompter && self.power_state == PowerState::Active);
         }
 
         // 5. Long-Press Exit Charge Ring (`EaseOutCubic` radial gauge on `depth::HOVER`)
@@ -1668,18 +1900,22 @@ impl IoLocalShell {
         // 6. Topmost Subpixel Radial IMU Pointer (`depth::CURSOR`, no-op when disabled)
         self.pointer.draw(painter);
 
-        // The picture is being copied to the phone: said on every screen, over everything.
-        if self.sys.mirroring {
-            let (x, y) = MIRROR_MARK;
-            painter.fill_circle(x, y, 8.5, luma::BG, 255);
-            painter.stroke_circle(x, y, 6.0, 1.5, luma::BRIGHT, 255);
-            painter.fill_circle(x, y, 2.5, luma::BRIGHT, 255);
-        }
+        self.render_mirror_mark(painter);
 
         // 7. Optional Top-Left Real-Time Performance Debug HUD (ASCII-only, <0.2 ms, zero CJK reads)
         if self.sys.debug_hud && matches!(self.power_state, PowerState::Active | PowerState::Glance)
         {
             self.render_debug_hud(painter);
+        }
+    }
+
+    /// The picture is being copied to the phone: said on every screen, over everything.
+    fn render_mirror_mark<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
+        if self.sys.mirroring {
+            let (x, y) = MIRROR_MARK;
+            painter.fill_circle(x, y, 8.5, luma::BG, 255);
+            painter.stroke_circle(x, y, 6.0, 1.5, luma::BRIGHT, 255);
+            painter.fill_circle(x, y, 2.5, luma::BRIGHT, 255);
         }
     }
 
@@ -1711,11 +1947,11 @@ impl IoLocalShell {
         let app_code = match self.active_app {
             AppId::Hub => "Hub",
             AppId::Nav => "Nav",
-            AppId::Reader => "Rdr",
             AppId::Music => "Mus",
             AppId::Settings => "Set",
             AppId::Dashboard => "Dash",
             AppId::Hosted => "Host",
+            AppId::Prompter => "Pro",
         };
         let yaw_deg = self.sys.imu_yaw_x10 / 10;
         let pitch_deg = self.sys.imu_pitch_x10 / 10;
@@ -1933,7 +2169,10 @@ impl IoLocalShell {
             // On the home app a long press first goes back to its first screen, and only from
             // there puts the display to sleep.
             let mut cmds = ShellCmdQueue::new();
-            if self.power_state == PowerState::Active && registry.go_home(self.active_app, &self.sys, &mut cmds) {
+            if self.power_state == PowerState::Active && registry.held(self.active_app) {
+                self.active_idle_s = 0.0;
+                self.dirty.mark_dirty();
+            } else if self.power_state == PowerState::Active && registry.go_home(self.active_app, &self.sys, &mut cmds) {
                 self.process_app_cmds(cmds, registry);
                 self.emit_status();
             } else {
@@ -2019,6 +2258,8 @@ impl IoLocalShell {
             }
         }
         self.sleep_collapse_bg_dim = 1.0;
+        // Opened from the phone after a long rest, it would else go dark again at the next tick.
+        self.active_idle_s = 0.0;
         let prev = self.active_app;
         if prev != target {
             if self.app_entered {
@@ -2089,11 +2330,10 @@ impl IoLocalShell {
 
     fn handle_handoff_cmd(&mut self, cmd: HandoffCmd, registry: &mut impl AppRegistry) {
         match cmd {
-            HandoffCmd::StartNav | HandoffCmd::StartMusic | HandoffCmd::StartReader => {
+            HandoffCmd::StartNav | HandoffCmd::StartMusic => {
                 let target = match cmd {
                     HandoffCmd::StartNav => AppId::Nav,
                     HandoffCmd::StartMusic => AppId::Music,
-                    HandoffCmd::StartReader => AppId::Reader,
                     _ => unreachable!(),
                 };
                 self.sys.handoff_active = true;
@@ -2188,6 +2428,7 @@ impl IoLocalShell {
             return;
         }
 
+        let Some(toast) = self.by_the_rules(toast) else { return };
         self.toast.show(toast);
         if self.power_state == PowerState::Glance {
             self.glance.reset_idle_timer();
@@ -2247,17 +2488,17 @@ impl IoLocalShell {
                 ShellCmd::SendMusicControl(ctrl) => {
                     self.push_outbound(ShellOutbound::SendMusicControl(ctrl));
                 }
-                ShellCmd::SendReaderProgress(prog) => {
-                    self.push_outbound(ShellOutbound::SendReaderProgress(prog));
-                }
-                ShellCmd::RequestReaderChunk { book_id, offset } => {
-                    self.push_outbound(ShellOutbound::RequestReaderChunk { book_id, offset });
-                }
                 ShellCmd::SendDashboardAction(action) => {
                     self.push_outbound(ShellOutbound::SendDashboardAction(action));
                 }
                 ShellCmd::SendHosted(reply) => {
                     self.push_outbound(ShellOutbound::SendHosted(reply));
+                }
+                ShellCmd::SendPrompter(place) => {
+                    self.push_outbound(ShellOutbound::SendPrompter(place));
+                }
+                ShellCmd::PressNotification { uid, positive } => {
+                    self.push_outbound(ShellOutbound::PressNotification { uid, positive });
                 }
                 ShellCmd::ShowToast(toast) => {
                     self.push_notification_toast(toast);
@@ -2466,6 +2707,9 @@ impl IoLocalShell {
         }
 
         self.uptime_secs = self.uptime_secs.saturating_add(whole_secs);
+        if self.clock_given {
+            return;
+        }
 
         let total_sec = (self.sys.second as u64) + whole_secs;
         self.sys.second = (total_sec % 60) as u8;

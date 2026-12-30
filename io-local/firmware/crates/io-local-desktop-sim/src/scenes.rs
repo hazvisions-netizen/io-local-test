@@ -42,7 +42,7 @@ pub struct SceneReport {
 
 /// Lightweight zero-rasterization backend forwarding `measure_text` to [`SoftBackend`] so
 /// intermediate 60 fps warmup frames advance every `AnimBank` spring, `HitTable`, and
-/// `ReaderApp` line-wrapping state identically to full rendering in microseconds.
+/// the text measured identically to full rendering in microseconds.
 struct MeasureOnlyBackend<'a>(&'a SoftBackend);
 
 impl RenderBackend for MeasureOnlyBackend<'_> {
@@ -409,7 +409,7 @@ pub fn dump_all_scenes(
     }
 
     // ------------------------------------------------------------------------
-    // 02_hub_center.png — the app menu at rest on its first item
+    // 02_hub_center.png — the app menu at rest on the Dashboard, where it opens
     // ------------------------------------------------------------------------
     {
         let (mut shell, mut apps) = make_seeded_os(font_ready);
@@ -429,7 +429,7 @@ pub fn dump_all_scenes(
         shell.system_mut().live_nav_hint.clear();
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(5), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 54, FRAME_DT_S);
         render_mono(&mut shell, &mut apps, backend);
         reports.push(save_mono_scene(out_dir, "03_hub_focus_nav.png", backend, scale)?);
@@ -442,7 +442,7 @@ pub fn dump_all_scenes(
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 24, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(5), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 20, FRAME_DT_S);
         shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         assert_eq!(shell.active_app(), AppId::Nav);
@@ -467,46 +467,7 @@ pub fn dump_all_scenes(
         )?);
     }
 
-    // ------------------------------------------------------------------------
-    // 06_reader_pitch.png — 《阅读》 Chinese passage with right-margin pitch meter active
-    // ------------------------------------------------------------------------
-    {
-        let (mut shell, mut apps) = make_seeded_os(font_ready);
-        shell.on_system_message(
-            SystemMessage::HandoffCmd(HandoffCmd::StartReader),
-            &mut apps,
-        );
-        assert_eq!(shell.active_app(), AppId::Reader);
-        warmup_frames(&mut shell, &mut apps, backend, 30, FRAME_DT_S);
-        // Calibrate neutral pitch at 0 deg, then pitch gently down to -11.5 deg to scroll & show meter.
-        shell.handle_input(
-            ShellInput::ImuMotion {
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                roll_deg: 0.0,
-                yaw_rate_dps: 0.0,
-                pitch_rate_dps: 0.0,
-                dt_s: FRAME_DT_S,
-            },
-            &mut apps,
-        );
-        for _ in 0..42 {
-            shell.handle_input(
-                ShellInput::ImuMotion {
-                    yaw_deg: 0.0,
-                    pitch_deg: -11.5,
-                    roll_deg: 0.0,
-                    yaw_rate_dps: 0.0,
-                    pitch_rate_dps: 0.0,
-                    dt_s: FRAME_DT_S,
-                },
-                &mut apps,
-            );
-            warmup_frames(&mut shell, &mut apps, backend, 1, FRAME_DT_S);
-        }
-        render_mono(&mut shell, &mut apps, backend);
-        reports.push(save_mono_scene(out_dir, "06_reader_pitch.png", backend, scale)?);
-    }
+    // (06 was the Reader. The other numbers stay as they are.)
 
     // ------------------------------------------------------------------------
     // 07_music_lyrics_sweep.png — QQ Music spring-scrolled lyrics + mid-char gradient sweep
@@ -601,7 +562,7 @@ pub fn dump_all_scenes(
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 24, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(5), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
         shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         assert_eq!(shell.active_app(), AppId::Nav);
         warmup_frames(&mut shell, &mut apps, backend, 48, FRAME_DT_S);
@@ -624,7 +585,7 @@ pub fn dump_all_scenes(
         let (mut shell, mut apps) = make_seeded_os(font_ready);
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, backend, 20, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(5), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
         shell.handle_input(ShellInput::CrownShortPress, &mut apps);
         assert_eq!(shell.active_app(), AppId::Nav);
         warmup_frames(&mut shell, &mut apps, backend, 60, FRAME_DT_S);

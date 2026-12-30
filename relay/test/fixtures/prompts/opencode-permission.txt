@@ -1,0 +1,8 @@
+  ┃  I'll run the relay tests to check the change.
+  ┃
+  ┃  △ Permission required
+  ┃    # Run the relay tests
+  ┃
+  ┃    $ npm test
+  ┃
+  ┃   Allow once   Allow always   Reject          ⇆ select  enter confirm

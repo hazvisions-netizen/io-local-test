@@ -7,8 +7,8 @@ struct ReminderItem: Codable, Sendable, Hashable {
     let due: String?
 }
 
-/// Bridge to Apple Reminders. Reminders made here sync through iCloud like any other, and their alerts are
-/// ordinary phone notifications, which the glasses mirror.
+/// Apple Reminders as the rest of Lens uses it. Reminders made here sync through iCloud like any other, and their alerts are
+/// ordinary phone notifications, which the glasses mirror. What is in the lists is kept by `DayKeeper`.
 @MainActor
 final class RemindersBridge {
     static let shared = RemindersBridge()
@@ -19,60 +19,39 @@ final class RemindersBridge {
     func allowed() async -> Bool {
         switch EKEventStore.authorizationStatus(for: .reminder) {
         case .fullAccess: return true
-        case .notDetermined: return (try? await store.requestFullAccessToReminders()) ?? false
+        case .notDetermined:
+            let yes = (try? await store.requestFullAccessToReminders()) ?? false
+            DayKeeper.shared.changed()
+            return yes
         default: return false
         }
     }
 
-    /// Adds one reminder to the default list. Returns false if Reminders access was refused or saving failed.
+    /// Adds one reminder to the list for new ones, unless it is on a list already. Returns false if Reminders access was
+    /// refused or saving failed.
     @discardableResult
-    func add(_ item: ReminderItem) async -> Bool {
-        guard await allowed(), let list = store.defaultCalendarForNewReminders() else { return false }
-        let reminder = EKReminder(eventStore: store)
-        reminder.title = item.title
-        reminder.calendar = list
-        reminder.notes = "Added by Lens"
-        if let due = item.due.flatMap(Self.date) {
-            reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: due)
-            reminder.addAlarm(EKAlarm(absoluteDate: due))
-        }
-        return (try? store.save(reminder, commit: true)) != nil
-    }
+    func add(_ item: ReminderItem) async -> Bool { await DayKeeper.shared.add(item) }
 
-    /// Unfinished reminders due in the next two weeks, plus undated ones, soonest first.
-    func upcoming() async -> [ReminderItem] {
-        guard await allowed() else { return [] }
-        return await Self.fetch(until: Date().addingTimeInterval(14 * 86_400))
-    }
+    private var sending = false, again = false
+    /// The relay has none of them, as far as this run of Lens knows.
+    private var emptied = false
 
-    /// Reminders hands its answer back on a thread of its own, so nothing in here may belong to
-    /// the main actor: a closure that did would end the app the moment it was called there.
-    private nonisolated static func fetch(until end: Date) async -> [ReminderItem] {
-        let store = EKEventStore()
-        let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: end, calendars: nil)
-        return await withCheckedContinuation { (continuation: CheckedContinuation<[ReminderItem], Never>) in
-            store.fetchReminders(matching: predicate) { @Sendable found in
-                // Copied into plain values here: EKReminder objects must not leave this callback.
-                let formatter = ISO8601DateFormatter()
-                var list: [(Date?, ReminderItem)] = []
-                for reminder in found ?? [] {
-                    guard let title = reminder.title, !title.isEmpty else { continue }
-                    let due = reminder.dueDateComponents.flatMap { Calendar.current.date(from: $0) }
-                    list.append((due, ReminderItem(title: title, due: due.map { formatter.string(from: $0) })))
-                }
-                list.sort { ($0.0 ?? .distantFuture) < ($1.0 ?? .distantFuture) }
-                continuation.resume(returning: list.prefix(30).map(\.1))
-            }
-        }
-    }
-
-    /// Sends the upcoming list to the desktop so the glance screen can show what is next.
+    /// Sends the open reminders of the chosen lists to the desktop so the glance screen can show what is next: only with
+    /// Reminders switched on as the to-dos. Switched off, the relay is told once that there are none, so that it lets go of
+    /// those it had. One at a time, so that an older list does not arrive after a newer one.
     func sync() async {
-        guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess, let relay = Relay.current else { return }
-        try? await relay.saveReminders(await upcoming())
+        guard !sending else { return again = true }
+        sending = true
+        defer { sending = false }
+        repeat {
+            again = false
+            guard let relay = Relay.current, let items = await DayKeeper.shared.forRelay() else { return }
+            if items.isEmpty, emptied { continue }
+            emptied = (try? await relay.saveReminders(items)) != nil && items.isEmpty
+        } while again
     }
 
-    private static func date(_ text: String) -> Date? {
+    nonisolated static func date(_ text: String) -> Date? {
         let plain = ISO8601DateFormatter()
         if let date = plain.date(from: text) { return date }
         let fractional = ISO8601DateFormatter()

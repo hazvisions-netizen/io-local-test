@@ -15,6 +15,7 @@ let child;
 // A stand-in for the herdr command, so the test does not depend on what is running on this machine.
 const herdr = path.join(data, "herdr");
 fs.writeFileSync(herdr, `#!/bin/sh
+echo "$1" >> "${data}/herdr-asked"
 if [ "$1" = "agent" ]; then
   echo '{"result":{"agents":[{"pane_id":"w1:p1","agent":"claude","agent_status":"blocked","terminal_title_stripped":"Fix login"},{"pane_id":"w1:p2","agent":"claude","agent_status":"working","terminal_title_stripped":"Write docs"},{"pane_id":"w1:p3","agent":"claude","agent_status":"done","terminal_title_stripped":"Add tests"},{"pane_id":"w1:p4","agent":"claude","agent_status":"idle","terminal_title_stripped":"Idle one"}]}}'
 else
@@ -52,6 +53,12 @@ async function request(route, method = "GET", body) {
   });
   return { status: response.status, body: await response.json() };
 }
+
+test("the glance says that there is a Herdr, and it is looked for once and not at every request", async () => {
+  for (let n = 0; n < 5; n++) assert.equal((await request("/api/glance")).body.hasAgents, true);
+  const asked = fs.readFileSync(path.join(data, "herdr-asked"), "utf8").split("\n").filter((word) => word === "--version");
+  assert.equal(asked.length, 1);
+});
 
 const at = (minutes) => new Date(Date.now() + minutes * 60000).toISOString();
 
@@ -198,4 +205,24 @@ test("today's meetings, the hour's rain and sunset go to the glasses as times, n
     assert.deepEqual(dry.agenda, []);
     assert.equal(dry.sunset, "");
   }
+});
+
+test("one request brings the glance, the agents and the latest meetings, and says in a word that nothing changed", async () => {
+  const plain = (await request("/api/glance")).body;
+  assert.equal(plain.mark, undefined);
+  assert.equal(plain.agentList, undefined);
+  const weatherAt = new Date(Date.now() - 40 * 60000).toISOString();
+  await request("/api/dashboard", "PUT", { weather: { temperature: 61, unit: "F", condition: "Clear", at: weatherAt }, events: [] });
+  const first = (await request("/api/glance?with=agents,recent")).body;
+  assert.deepEqual(first.agentList, (await request("/api/agents")).body.agents);
+  assert.deepEqual(first.recentMeetings, (await request("/api/recent")).body.meetings);
+  assert.match(first.mark, /^[0-9a-f]{16}$/);
+  assert.equal(first.told.weather, weatherAt);
+  assert.ok(Date.now() - Date.parse(first.told.calendar) < 60000);
+  assert.deepEqual((await request(`/api/glance?with=agents,recent&mark=${first.mark}`)).body, { same: true, mark: first.mark });
+  await request("/api/dashboard", "PUT", { weather: { temperature: 62, unit: "F", condition: "Clear", at: weatherAt }, events: [] });
+  const second = (await request(`/api/glance?with=agents,recent&mark=${first.mark}`)).body;
+  assert.equal(second.same, undefined);
+  assert.notEqual(second.mark, first.mark);
+  assert.match(second.weather, /^62/);
 });

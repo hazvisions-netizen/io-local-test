@@ -31,6 +31,8 @@ pub const LONG_PRESS_MS: u64 = 800;
 pub enum InputEvent {
     /// Optical crown rotated by signed detents (`< 0` = up/prev, `> 0` = down/next).
     CrownRotate(i16),
+    /// The crown stood still before the [`Self::CrownRotate`] that follows: a new turn.
+    CrownTurnBegins,
     /// Debounced crown button transitioned from released to pressed (~10 ms latency).
     ButtonPressDown,
     /// Debounced crown button transitioned from pressed to released (~10 ms latency).

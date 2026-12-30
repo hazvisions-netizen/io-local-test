@@ -128,6 +128,14 @@ SECTIONS
         __epsram = .;
     } > PSRAM
 
+    /* The words of the log's lines (feature log-codes): in the ELF for tools/log_words.py, and
+       not in the image. Where a line's words lie here is its code. */
+    .logtext 0 (INFO) :
+    {
+        KEEP(*(.logtext.id))
+        *(.logtext)
+    }
+
     /DISCARD/ :
     {
         *(.ARM.extab*)

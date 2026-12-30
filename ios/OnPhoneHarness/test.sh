@@ -10,12 +10,13 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ -f local.env ] && . ./local.env
 MAC="${LENS_MAC_HOST:-mac}"
-THERE=Developer/lens-onphone
+# The folder on the Mac. Name another, or only an end for it, for a second copy of this tree at the same time.
+THERE="${LENS_ONPHONE_FOLDER:-${LENS_ONPHONE_DIR:-Developer/lens-onphone${LENS_MAC_SUFFIX:-}}}"
 ios/OnPhoneHarness/prompts.sh --check
 ssh -o BatchMode=yes "$MAC" "mkdir -p $THERE/Lens $THERE/shared"
 rsync -a --delete ios/Lens/OnPhone "$MAC":$THERE/Lens/
 rsync -a --delete ios/OnPhoneHarness "$MAC":$THERE/
-rsync -a --delete ios/Lens/Resources/prompts shared/prompts/vectors.json ios/Lens/Resources/ai-prices.json "$MAC":$THERE/shared/
+rsync -a --delete ios/Lens/Resources/prompts shared/prompts/vectors.json shared/prompts/media-cases.json ios/Lens/Resources/ai-prices.json "$MAC":$THERE/shared/
 ssh -o BatchMode=yes "$MAC" 'cd '$THERE' && cat > Package.swift <<"P"
 // swift-tools-version:6.0
 import PackageDescription
@@ -30,6 +31,6 @@ speak() { [ -f "spoken/$1.wav" ] && [ "spoken/$1.wav" -nt OnPhoneHarness/passage
 speak ask Samantha "So anyway, that is done. Hey Claude, how many ounces are in a pound?"
 speak names Samantha "Okay Zorbina, please tell Kaiserslautern that Priya has booked the crane."
 speak passage Samantha "$(cat OnPhoneHarness/passage.txt)"
-swift build -c release > /tmp/lens-onphone-build.log 2>&1; built=$?
-grep -E "error:|warning: " /tmp/lens-onphone-build.log | grep -v SwiftDriver | grep "^/" | sed "s/$(printf "\\033")\[[0-9;]*m//g" | sort -u | cut -c1-300 | head -40
+swift build -c release > build.log 2>&1; built=$?
+grep -E "error:|warning: " build.log | grep -v SwiftDriver | grep "^/" | sed "s/$(printf "\\033")\[[0-9;]*m//g" | sort -u | cut -c1-300 | head -40
 [ $built -eq 0 ] && cp shared/prompts/* shared/ai-prices.json .build/release/ && .build/release/OnPhoneHarness'

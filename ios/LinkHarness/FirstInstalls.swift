@@ -28,8 +28,8 @@ import Foundation
     let servers = StandInServers()
     var made: Case?
 
-    @MainActor func flow(_ glasses: StockGlasses, _ c: Case) -> FirstInstall {
-        FirstInstall(glasses: LinkedGlasses(glasses), releases: StandInServers.releases(cache: scratch.appendingPathComponent("cache.json"), layout: c.layout),
+    @MainActor func flow(_ glasses: StockGlasses, _ c: Case, bundled: URL? = nil) -> FirstInstall {
+        FirstInstall(glasses: LinkedGlasses(glasses), sources: FirmwareSources(bundled: BundledFirmware(folder: bundled, layout: c.layout), online: StandInServers.releases(cache: scratch.appendingPathComponent("cache.json"), layout: c.layout)),
                      stock: StandInServers.stockFile(c), folder: scratch.appendingPathComponent("work"), layout: c.layout, freeSpace: { _ in .max })
     }
 
@@ -62,6 +62,20 @@ import Foundation
             try expect(await glasses.told == "Strix OS 1.0.8.22", "told \(await glasses.told ?? "nothing")")
         }
         try expect(!FileManager.default.fileExists(atPath: scratch.appendingPathComponent("work").path), "something is left")
+    }
+    await test("with io-local in Lens a first install asks GitHub for nothing and ends in the same bytes") {
+        guard let c = made else { throw Failed(message: "no made-up stock file") }
+        let inside = scratch.appendingPathComponent("inside")
+        _ = try StandInServers.bundle(c, "io-local 261230.0800", in: inside)
+        servers.start()
+        let glasses = StockGlasses(phone: phone), install = flow(glasses, c, bundled: inside), desktop = try InstallZip(c.wanted!)
+        await install.begin()
+        await install.agree(.chosen(c.stock))
+        try expect(install.stage == .ready && install.release?.version.name == "io-local 261230.0800", "\(install.stage)")
+        await install.install(typed: install.confirmation)
+        try expect(install.stage == .installing, "\(install.stage)")
+        for (name, data) in await glasses.received { try expect(try data == desktop.read(name), "\(name) differs from the desktop's") }
+        try expect(await glasses.received.count == desktop.members.count - 1 && StandIn.requests.isEmpty, "\(StandIn.requests)")
     }
     await test("glasses that answer the first questions in an unknown way, or not at all, are left alone") {
         guard let c = made else { throw Failed(message: "no made-up stock file") }

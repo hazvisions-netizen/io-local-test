@@ -145,9 +145,9 @@ class TransportAgainstFirmware(unittest.IsolatedAsyncioTestCase):
         await self.controller.close()
         self.glasses.reboot()
 
-    async def test_authenticates_and_reports_an_empty_app_runtime(self):
+    async def test_authenticates_and_reports_no_app_runtime(self):
         report = await self.controller.app_check()
-        self.assertEqual(report["runtimeSupported"], True)
+        self.assertEqual(report["runtimeSupported"], False)
         self.assertIsNone(report["currentVersion"])
         self.assertIsNone(report["currentSha256"])
         self.assertEqual(self.glasses.errors, [])
@@ -167,55 +167,10 @@ class TransportAgainstFirmware(unittest.IsolatedAsyncioTestCase):
         await self.controller.close()
         self.assertEqual(await self.controller.settings_read(), settings)
 
-    async def test_dashboard_install_reads_back_and_survives_a_power_cycle(self):
-        path, digest = package(self.folder.name, "1.0.0", os.urandom(150_000))
-        report = await self.controller.app_install(path, digest, "1.0.0")
-        self.assertEqual((report["currentVersion"], report["currentSha256"]), ("1.0.0", digest))
-        await self.reconnect()
-        report = await self.controller.app_check()
-        self.assertEqual((report["currentVersion"], report["currentSha256"]), ("1.0.0", digest))
-        self.assertEqual(self.glasses.errors, [])
-
-    async def test_update_replaces_and_a_cut_off_update_keeps_the_old_package(self):
-        first, first_digest = package(self.folder.name, "1.0.0", os.urandom(40_000))
-        second, second_digest = package(self.folder.name, "1.1.0", os.urandom(60_000))
-        third, third_digest = package(self.folder.name, "1.2.0", os.urandom(50_000))
-        await self.controller.app_install(first, first_digest, "1.0.0")
-        report = await self.controller.app_install(second, second_digest, "1.1.0")
-        self.assertEqual(report["currentVersion"], "1.1.0")
-
-        # Begin 1.2.0, send one chunk, then lose power before the commit.
-        session = await self.controller.get_session()
-        data = third.read_bytes()
-        body, _ = await session.request_app(2, {
-            "package": transport.DASHBOARD_APP_ID, "version": "1.2.0", "sha256": third_digest,
-            "size": len(data), "protocolVersion": transport.APP_PROTOCOL_VERSION,
-        })
-        self.assertIs(body.get("result"), True)
-        body, _ = await session.request_app(
-            3, {"package": transport.DASHBOARD_APP_ID, "offset": 0, "size": 384}, data[:384])
-        self.assertIs(body.get("result"), True)
-        await self.reconnect()
-        report = await self.controller.app_check()
-        self.assertEqual((report["currentVersion"], report["currentSha256"]), ("1.1.0", second_digest))
-
-        with self.assertRaises(transport.ProtocolError):
-            await self.controller.app_install(first, first_digest, "1.0.0")
-
-    async def test_a_corrupted_upload_is_refused_at_commit(self):
-        good, digest = package(self.folder.name, "1.0.0", os.urandom(20_000))
-        data = bytearray(good.read_bytes())
-        session = await self.controller.get_session()
-        identity = {"package": transport.DASHBOARD_APP_ID, "version": "1.0.0", "sha256": digest}
-        await session.request_app(2, {**identity, "size": len(data), "protocolVersion": 1})
-        data[5000] ^= 0x01
-        for offset in range(0, len(data), 384):
-            chunk = bytes(data[offset:offset + 384])
-            await session.request_app(
-                3, {"package": transport.DASHBOARD_APP_ID, "offset": offset, "size": len(chunk)}, chunk)
-        body, _ = await session.request_app(4, identity)
-        self.assertIs(body.get("result"), False)
-        self.assertIsNone((await self.controller.app_check())["currentVersion"])
+    async def test_a_dashboard_package_is_not_sent_to_firmware_without_a_store(self):
+        path, digest = package(self.folder.name, "1.0.0", os.urandom(20_000))
+        with self.assertRaisesRegex(transport.ProtocolError, "unavailable"):
+            await self.controller.app_install(path, digest, "1.0.0")
 
     async def test_every_dashboard_field_reaches_the_feed(self):
         for index, field in enumerate(FIELDS):

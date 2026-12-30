@@ -7,7 +7,7 @@ enum MirrorWire {
     static let width = 540, height = 220
     /// The times that can be chosen, in minutes.
     static let minutes = [2, 5, 15]
-    static let framesASecond = 5
+    static let framesASecond = 10
     private static let head: [UInt8] = [1, 6]
 
     static func start(minutes: Int, fps: Int = framesASecond) -> Data { Data(head + [1, UInt8(clamping: minutes), UInt8(clamping: fps)]) }
@@ -225,6 +225,6 @@ struct MirrorPost: Sendable {
         var request = URLRequest(url: base.appending(path: "api/mirror"))
         request.httpMethod = "DELETE"
         request.timeoutInterval = 5
-        _ = try? await session.data(for: request)
+        _ = try? await RelayCall.data(for: request, in: session)
     }
 }

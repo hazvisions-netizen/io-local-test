@@ -48,6 +48,7 @@ final class Timers {
     /// What the desktop made of something said. Returns what to answer in place of its own
     /// words, when what it asked for could not be done.
     func take(_ said: Relay.TimerSaid) -> String? {
+        if let alarm = said.alarm { return WakeAlarms.shared.take(alarm) }
         if said.cancel == true { return cancel(label: said.label ?? "", all: said.all == true) }
         guard let seconds = said.seconds, seconds > 0 else { return nil }
         // Counted from when it was asked for, which is a moment ago by the time it gets here.

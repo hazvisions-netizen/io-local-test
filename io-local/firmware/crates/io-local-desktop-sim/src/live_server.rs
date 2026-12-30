@@ -514,12 +514,6 @@ impl LiveSimulator {
                     &mut self.apps,
                 );
             }
-            "handoff_reader" => {
-                self.shell.on_system_message(
-                    SystemMessage::HandoffCmd(HandoffCmd::StartReader),
-                    &mut self.apps,
-                );
-            }
             "handoff_settings" => {
                 self.open_settings_app();
             }
@@ -1033,11 +1027,11 @@ const fn app_name(app: AppId) -> &'static str {
     match app {
         AppId::Hub => "Hub",
         AppId::Nav => "Nav",
-        AppId::Reader => "Reader",
         AppId::Music => "Music",
         AppId::Settings => "Settings",
         AppId::Dashboard => "Dashboard",
         AppId::Hosted => "Hosted",
+        AppId::Prompter => "Prompter",
     }
 }
 

@@ -325,7 +325,6 @@ fn all_icons_catalog_complete_and_unique() {
             | Icon::PoiDiamond
             | Icon::EgoArrow
             | Icon::AppNav
-            | Icon::AppReader
             | Icon::AppMusic
             | Icon::AppSettings
             | Icon::AppClock

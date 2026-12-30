@@ -2,10 +2,12 @@ import CoreLocation
 import Foundation
 import MapKit
 import Observation
+import UIKit
 
 /// Turn-by-turn driving for the glasses. Apple finds the place, plans the route and words the
 /// turns; the street lines around the car come from the road data on your own desktop. The
 /// phone's position goes to Apple for the route and to your desktop for the streets, nowhere else.
+/// With no relay the streets at the turns ahead come from Apple too (`StreetFinder`).
 @MainActor
 @Observable
 final class Navigator: NSObject, CLLocationManagerDelegate {
@@ -40,8 +42,12 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
     @ObservationIgnored private var roads: [String] = []
     @ObservationIgnored private var roadsFor: NavMap.Place?
     @ObservationIgnored private var fetching = false
-    @ObservationIgnored private var strays = 0
-    @ObservationIgnored private var rerouting = false
+    @ObservationIgnored private let finder = StreetFinder()
+    @ObservationIgnored private var offRoute = OffRoute()
+    @ObservationIgnored private let memory = TripMemory()
+    @ObservationIgnored private var savedAt = Date.distantPast
+    /// Told on the glasses that a route waits for Lens to be opened.
+    @ObservationIgnored private var askedToOpen = false
     @ObservationIgnored private var lastSent = Date.distantPast
     /// Whether the wearer is on foot, from the phone's speed.
     @ObservationIgnored private var onFoot = NavMap.OnFoot()
@@ -52,6 +58,42 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         locator.delegate = self
         locator.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locator.activityType = .automotiveNavigation
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in await Navigator.shared.resume() }
+        }
+        Task { @MainActor in await Navigator.shared.resume() }
+    }
+
+    /// Goes on with a route that ended because iOS ended Lens. iOS gives the position only to an
+    /// app that is open, so when Lens came back by itself the wearer is asked to open it.
+    private func resume() async {
+        // (Failed: it was tried without a network, and what to go on with is still there.)
+        switch state {
+        case .idle, .failed: break
+        default: return
+        }
+        guard let trip = memory.trip() else { return }
+        guard UIApplication.shared.applicationState == .active else {
+            guard !askedToOpen else { return }
+            askedToOpen = true
+            // The glasses may still be connecting.
+            for _ in 0..<60 where !GlassesLink.shared.connected { try? await Task.sleep(for: .seconds(1)) }
+            guard state == .idle, UIApplication.shared.applicationState != .active, memory.trip() != nil else { return }
+            GlassesLink.shared.post(.live(kind: .card, text: "The route to \(trip.name) stopped. Open Lens on your phone to go on."))
+            return
+        }
+        LinkJournal.note("going on with a route that ended with Lens")
+        let item = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: trip.lat, longitude: trip.lon)))
+        item.name = trip.name
+        await start(trip.name, request: nil, known: item, again: trip)
+    }
+
+    /// The route is still under way: noted once a minute, so that it is known what to go on with.
+    private func remember(now: Date = Date()) {
+        guard let target, now.timeIntervalSince(savedAt) >= 60 else { return }
+        savedAt = now
+        let place = target.placemark.coordinate
+        memory.save(.init(name: destination, lat: place.latitude, lon: place.longitude, seen: now))
     }
 
     var running: Bool { state == .driving || state == .arrived }
@@ -101,8 +143,10 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         if locator.location == nil || locator.location!.timestamp.timeIntervalSinceNow < -300 { locator.requestLocation() }
     }
 
-    private func start(_ query: String, request: MKLocalSearch.Request?, known: MKMapItem? = nil) async {
+    private func start(_ query: String, request: MKLocalSearch.Request?, known: MKMapItem? = nil, again: TripMemory.Trip? = nil) async {
         stop()
+        // Not lost if this does not get as far as a route, for want of a network.
+        if let again { memory.save(again) }
         state = .working("Finding where you are...")
         guard let here = await locate() else {
             state = .failed("Lens could not get your location. Allow it in Settings > Privacy > Location Services > Lens.")
@@ -121,15 +165,19 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         target = found
         destination = found.name ?? query
         state = .working("Planning the route...")
-        guard await plan(from: here) else {
-            state = .failed("Apple Maps could not plan a route there.")
+        switch await plan(from: here, limit: 30) {
+        case .route(let route):
+            take(route)
+        case .none(let why):
+            state = .failed(why == .network ? "Apple Maps did not answer. Check that the phone has a network." : "Apple Maps could not plan a route there.")
             return
         }
-        PlaceSearch.remember(query)
+        if again == nil { PlaceSearch.remember(query) }
         locator.allowsBackgroundLocationUpdates = true
         locator.pausesLocationUpdatesAutomatically = false
         locator.startUpdatingLocation()
         state = .driving
+        remember()
         update(here)
     }
 
@@ -142,7 +190,10 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         anchor = nil
         roads = []
         roadsFor = nil
-        strays = 0
+        finder.end()
+        offRoute = OffRoute()
+        memory.forget()
+        savedAt = .distantPast
         onFoot = NavMap.OnFoot()
         state = .idle
         instruction = ""
@@ -153,13 +204,34 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
 
     // MARK: Route
 
-    private func plan(from here: CLLocation) async -> Bool {
-        guard let target else { return false }
+    private enum Plan {
+        case route(MKRoute)
+        case none(OffRoute.Trouble)
+    }
+
+    /// Asks Apple for a route from here, and gives up after `limit` seconds.
+    private func plan(from here: CLLocation, limit: Double) async -> Plan {
+        guard let target else { return .none(.noWay) }
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: here.coordinate))
         request.destination = target
         request.transportType = .automobile
-        guard let route = try? await MKDirections(request: request).calculate().routes.first else { return false }
+        let directions = MKDirections(request: request)
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(limit))
+            if !Task.isCancelled { directions.cancel() }
+        }
+        defer { timer.cancel() }
+        do {
+            guard let route = try await directions.calculate().routes.first else { return .none(.noWay) }
+            return .route(route)
+        } catch {
+            let code = (error as? MKError)?.code
+            return .none(code == .directionsNotFound || code == .placemarkNotFound ? .noWay : .network)
+        }
+    }
+
+    private func take(_ route: MKRoute) {
         var points = [CLLocationCoordinate2D](repeating: .init(), count: route.polyline.pointCount)
         route.polyline.getCoordinates(&points, range: NSRange(location: 0, length: points.count))
         path = points.map { NavMap.Place(lat: $0.latitude, lon: $0.longitude) }
@@ -173,8 +245,24 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
             if !step.instructions.isEmpty { steps.append((end: end, words: step.instructions)) }
         }
         travelTime = route.expectedTravelTime
-        strays = 0
-        return path.count >= 2
+        if BrainMode.isPhone { finder.begin(path, along: along, ends: steps.map(\.end)) }
+    }
+
+    /// Asks for a new route while the wearer goes on; the map goes on with them.
+    private func replan(from location: CLLocation) {
+        let wanted = target
+        Task {
+            let plan = await self.plan(from: location, limit: OffRoute.limit)
+            // The route was ended, or another begun, meanwhile.
+            guard state == .driving, target === wanted else { return }
+            switch plan {
+            case .route(let route) where route.polyline.pointCount >= 2:
+                if offRoute.found() { take(route) }
+            case .route: offRoute.failed(.noWay, at: Date())
+            case .none(let why): offRoute.failed(why, at: Date())
+            }
+            update(locator.location ?? location)
+        }
     }
 
     /// The nearest place on the route to `place`: how far along it is, how far off it, and the
@@ -195,23 +283,20 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
     }
 
     private func update(_ location: CLLocation) {
-        guard state == .driving, path.count >= 2, !rerouting else { return }
+        guard state == .driving, path.count >= 2 else { return }
+        remember()
         let here = NavMap.Place(lat: location.coordinate.latitude, lon: location.coordinate.longitude)
         let spot = nearest(here)
-        // Off the route for a few fixes in a row: plan again from here.
-        strays = spot.off > 60 ? strays + 1 : 0
-        if strays >= 4 {
-            rerouting = true
-            Task {
-                if await plan(from: location) { update(location) }
-                rerouting = false
-            }
-            return
+        // Off the route for a few fixes in a row: plan again from here, and say so until it is done.
+        if case .away(let ask) = offRoute.fix(off: spot.off, at: Date()) {
+            if ask { replan(from: location) }
+            return showAway(here, location, spot.index)
         }
         let total = along[along.count - 1]
         let remaining = max(0, total - spot.along)
         if remaining < 30 {
             state = .arrived
+            memory.forget()
             instruction = "You have arrived"
             locator.stopUpdatingLocation()
         }
@@ -229,13 +314,8 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
         toTurn = NavMap.length(turnIn, imperial: imperial)
         totals = "\(NavMap.length(remaining, imperial: imperial)), about \(max(1, Int((seconds / 60).rounded()))) min"
 
-        // Keep the wearer well inside the map: move its anchor before they near the edge.
-        if anchor.map({ NavMap.distance($0, here) > 300 }) ?? true {
-            anchor = here
-        }
-        guard let anchor else { return }
         let heading = location.course >= 0 && location.speed > 1.5 ? location.course : spot.bearing
-        if roadsFor != anchor { fetchRoads(for: anchor, heading: heading) }
+        let anchor = follow(here, heading: heading)
         // On foot the glasses turn their arrow to the way to go, against the way the head faces:
         // they are told the bearing to walk. In a car they are not, and draw the turn as ever.
         let walking = onFoot.walking(speed: location.speed, time: location.timestamp.timeIntervalSinceReferenceDate) && state == .driving
@@ -250,6 +330,30 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
             route: NavMap.route(path, from: spot.index, anchor: anchor),
             roads: roadsFor == anchor ? roads : []
         )
+        showIfNew(now)
+    }
+
+    /// The map while there is no route from here: it moves, and the words say what is the matter.
+    private func showAway(_ here: NavMap.Place, _ location: CLLocation, _ index: Int) {
+        instruction = offRoute.words
+        toTurn = ""
+        totals = ""
+        let heading = max(0, location.course)
+        let anchor = follow(here, heading: heading)
+        showIfNew(NavFrame(
+            text: NavMap.offRoute(offRoute.words, destination: destination), pose: NavMap.pose(here, heading: heading, anchor: anchor),
+            route: NavMap.route(path, from: index, anchor: anchor), roads: roadsFor == anchor ? roads : []))
+    }
+
+    /// Keeps the wearer well inside the map: moves its anchor before they near the edge.
+    private func follow(_ here: NavMap.Place, heading: Double) -> NavMap.Place {
+        let kept = anchor.flatMap { NavMap.distance($0, here) > 300 ? nil : $0 } ?? here
+        anchor = kept
+        if roadsFor != kept { fetchRoads(for: kept, heading: heading) }
+        return kept
+    }
+
+    private func showIfNew(_ now: NavFrame) {
         // Once a second is as fast as the glasses need it.
         if now != frame, Date().timeIntervalSince(lastSent) > 0.9 || now.text.isEmpty != frame.text.isEmpty {
             send(now)
@@ -257,6 +361,7 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
     }
 
     private func fetchRoads(for wanted: NavMap.Place, heading: Double) {
+        if BrainMode.isPhone { return streetsFromApple(for: wanted) }
         guard !fetching, let relay = Relay.current else { return }
         // The map shows more of what is ahead than behind, and the desktop sends the nearest
         // streets first, so ask about a spot a little way ahead.
@@ -277,6 +382,22 @@ final class Navigator: NSObject, CLLocationManagerDelegate {
             guard anchor == wanted else { return }
             roads = lines.compactMap { NavMap.road(kind: $0.kind, metres: $0.points, centre: centre, anchor: wanted) }
             roadsFor = wanted
+            if let last = locator.location { update(last) }
+        }
+    }
+
+    /// With no relay: what is known of the streets goes on the map at once, and what is found at the turns ahead when it comes.
+    private func streetsFromApple(for wanted: NavMap.Place) {
+        roads = finder.lines(anchor: wanted)
+        roadsFor = wanted
+        streets = true
+        guard !fetching else { return }
+        fetching = true
+        let here = nearest(wanted).along
+        Task {
+            defer { fetching = false }
+            guard await finder.look(from: here), let anchor, roadsFor == anchor else { return }
+            roads = finder.lines(anchor: anchor)
             if let last = locator.location { update(last) }
         }
     }

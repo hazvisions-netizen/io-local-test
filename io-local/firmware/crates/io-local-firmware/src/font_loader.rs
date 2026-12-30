@@ -647,11 +647,48 @@ async fn load_file_to_psram(
     Some(unsafe { core::slice::from_raw_parts(PSRAM_FONT_BASE as *const u8, size) })
 }
 
+/// The storage chip's block map, read into the place it stays in. Not in [`mount`]
+/// itself, whose task would then hold a second copy of its 1.7 KB for good.
+/// Called once: see `FONT_MOUNT_RAN`.
+#[inline(never)]
+fn load_block_map() -> Option<&'static NandBbt> {
+    // SAFETY: Written once inside `FONT_MOUNT_RAN`-guarded single-run initializer.
+    let slot = unsafe { &mut *NAND_BBT_SLOT.0.get() };
+    match NandBbt::load(&NAND_FLASH) {
+        Ok(bbt) => {
+            let bbt = &*slot.write(bbt);
+            log_println!(
+                "[FONT] BBT loaded | from_flash={} seq={} slot={}",
+                bbt.from_flash,
+                bbt.seq,
+                bbt.slot
+            );
+            Some(bbt)
+        }
+        Err(e) => {
+            log_println!("[FONT] fallback ASCII (BBT load err: {:?})", e);
+            None
+        }
+    }
+}
+
 /// Safely mount an offline TrueType CJK font from SPI NAND `nand_font` LittleFS.
 ///
 /// Never panics: on unformatted NAND, missing files, or parse errors, logs
 /// `[FONT] fallback ASCII` and returns `None` so `GlyphAtlas` uses its crisp ASCII fallback.
 pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
+    let mut mounting = core::pin::pin!(mount(nand_ok));
+    core::future::poll_fn(|cx| step(mounting.as_mut(), cx)).await
+}
+
+/// A step of the mounting in a function of its own: taken into the display's task it makes that
+/// 2 KB larger in the flash than the two are apart.
+#[inline(never)]
+fn step<F: Future>(work: core::pin::Pin<&mut F>, cx: &mut core::task::Context<'_>) -> core::task::Poll<F::Output> {
+    work.poll(cx)
+}
+
+async fn mount(nand_ok: bool) -> Option<MountedFont> {
     if FONT_MOUNT_RAN
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -665,26 +702,7 @@ pub async fn mount_offline_font(nand_ok: bool) -> Option<MountedFont> {
     }
 
     still_here();
-    let bbt = match NandBbt::load(&NAND_FLASH) {
-        Ok(b) => b,
-        Err(e) => {
-            log_println!("[FONT] fallback ASCII (BBT load err: {:?})", e);
-            return None;
-        }
-    };
-    log_println!(
-        "[FONT] BBT loaded | from_flash={} seq={} slot={}",
-        bbt.from_flash,
-        bbt.seq,
-        bbt.slot
-    );
-
-    // SAFETY: Written once inside `FONT_MOUNT_RAN`-guarded single-run initializer.
-    let bbt_ref: &'static NandBbt = unsafe {
-        let slot = &mut *NAND_BBT_SLOT.0.get();
-        slot.write(bbt);
-        slot.assume_init_ref()
-    };
+    let bbt_ref = load_block_map()?;
 
     still_here();
     yield_now().await;

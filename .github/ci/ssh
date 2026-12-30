@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# On a build machine in the cloud the "Mac" of the test scripts is this machine: run the command here.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|-R|-L|-p) shift 2 ;;
+    -*) shift ;;
+    *) shift; break ;;
+  esac
+done
+cd "$HOME" && exec bash -c "$*"

@@ -55,7 +55,7 @@ const DISP_BUS_0E_USER_DISPLAY: u8 = 1 << 0;
 const DISP_BUS_0E_USER_GPU: u8 = 1 << 1;
 const PLL1_USER_GPU: u8 = 4;
 const PLL1_USER_DISPLAY: u8 = 6;
-/// The extra memory, by the number stock counts it under. Only while its trial holds the clock.
+/// The extra memory, by the number stock counts it under. Only while the setting, or its test, holds the clock.
 const PLL1_USER_MEMORY: u8 = 11;
 
 // FLASH2 / SPI NAND CMU masks
@@ -610,10 +610,9 @@ pub fn release_memory_clock() {
     pll1_disable(PLL1_USER_MEMORY);
 }
 
-/// Who keeps PLL1 on: whether the display does, and whether anyone does.
-pub fn pll1_in_use() -> (bool, bool) {
-    let users = PLL1_USERS.load(Ordering::Acquire);
-    (users & 1 << PLL1_USER_DISPLAY != 0, users != 0)
+/// Whether anyone keeps PLL1 on.
+pub fn pll1_in_use() -> bool {
+    PLL1_USERS.load(Ordering::Acquire) != 0
 }
 
 /// How often PLL1 has been switched on since the start.

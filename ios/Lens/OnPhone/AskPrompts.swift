@@ -55,7 +55,7 @@ struct AskPrompts: Sendable {
     }
     func translate(line: String, after earlier: [String]) -> String { rules.text("translateMaterial", .strings(earlier), .string(line)) }
 
-    private func rest(_ json: Bool, _ terms: [String]) -> String { rules.text("translateRest", .bool(json)) + known(terms) }
+    func rest(_ json: Bool, _ terms: [String]) -> String { rules.text("translateRest", .bool(json)) + known(terms) }
     private func known(_ terms: [String]) -> String { terms.isEmpty ? "" : prompt("terms", ["terms": .string(terms.joined(separator: ", "))]) }
 
     // MARK: Said on the glasses

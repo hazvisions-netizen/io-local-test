@@ -210,7 +210,7 @@ final class PhoneMicrophone: GlassesVoice {
         saying += 1
         TranslateSaid.shared.clear()
         let from = Self.spokenLanguage
-        if BrainMode.isPhone, from == "auto" { throw RNLink.Failure(PhoneMind.pickLanguage) }
+        if BrainMode.isPhone, from == "auto", let why = await PhoneBrain.noTongue() { throw RNLink.Failure(why) }
         let say = TranslateSaid.asked(for: from)
         // Left to the desktop, the pair is worked out and kept for this run of Translate.
         let auto = from == "auto"

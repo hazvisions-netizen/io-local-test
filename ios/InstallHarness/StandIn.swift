@@ -79,11 +79,27 @@ final class StandInServers: @unchecked Sendable {
         text["min_lens"] = minLens
         text["notes"] = "Test"
         text["earlier"] = earlier
+        // The words of the glasses' log are for a relay; Lens passes over them.
+        text["log_words"] = ["id": "k3f2ab", "size": 9, "sha256": String(repeating: "0", count: 64)]
         var piece = text["payload"] as! [String: Any]
         piece["crc32"] = crc
         text["payload"] = piece
         change(&text)
         return try JSONSerialization.data(withJSONObject: text, options: [.sortedKeys])
+    }
+
+    /// The files `io-local/tools/bundle_firmware.py` puts into Lens, in a folder of their own.
+    static func bundle(_ c: Case, _ version: String, in folder: URL, change: (inout [String: Any]) -> Void = { _ in }) throws -> BundledFirmware {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let text = try description(c, version: version) { text in
+            for name in ["min_lens", "notes", "earlier", "log_words"] { text[name] = nil }
+            text["audit"] = "PASS"
+            change(&text)
+        }
+        try text.write(to: folder.appendingPathComponent(BundledFirmware.description))
+        try Data(contentsOf: c.mux).write(to: folder.appendingPathComponent("io-local-mux.bin"))
+        try Data(contentsOf: c.payload).write(to: folder.appendingPathComponent("io-local-payload.bin"))
+        return BundledFirmware(folder: folder, layout: c.layout)
     }
 
     func publish(_ c: Case, _ version: String, _ text: Data? = nil, signature: Data? = nil) throws {

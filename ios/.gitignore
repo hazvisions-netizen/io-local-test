@@ -5,3 +5,5 @@ xcuserdata/
 .build/
 Local.xcconfig
 ExportOptions.plist
+# Made by bundle-firmware.sh from the last build of io-local.
+/Lens/Resources/Firmware/

@@ -150,5 +150,73 @@ let (mut sender, mut preview) = (heapless::String::new(), heapless::String::new(
         rig.shell.wake_to_active(&mut rig.apps);
         check("woken", rig.go(1_500));
     }
+    // The teleprompter, on a page of the densest writing it can hold, with a banner over it and gliding.
+    use io_local_app_prompter::desk::{self, Desk, PAGE};
+    use io_local_layout::link::{Info, Keep, NotKept};
+    #[derive(Default)]
+    struct Table(std::collections::BTreeMap<u8, Vec<u8>>);
+    impl Keep for Table {
+        fn info(&mut self, _slot: u8) -> Info {
+            Info::EMPTY
+        }
+        fn read(&mut self, slot: u8, out: &mut [u8; PAGE]) -> Option<usize> {
+            let bytes = self.0.get(&slot)?;
+            out[..bytes.len()].copy_from_slice(bytes);
+            Some(bytes.len())
+        }
+        fn put(&mut self, slot: u8, what: Option<(&str, &[u8])>) -> Result<bool, NotKept> {
+            self.0.insert(slot, what.unwrap().1.to_vec());
+            Ok(true)
+        }
+    }
+    dashboard::made::choose(None).unwrap();
+    let (mut desk, mut table) = (Desk::new(), Table::default());
+    desk.start(&mut table);
+    let text = "fitting little tiling, still filling; it is in his filing: ".repeat(20);
+    for slot in 0..8u8 {
+        let mut begin = vec![1, 7, desk::BEGIN, 1, 0];
+        begin.extend((text.len() as u16).to_le_bytes());
+        begin.extend(desk::crc(0, text.as_bytes()).to_le_bytes());
+        begin.extend(format!("A long name for a script number {slot}").as_bytes());
+        desk.take(&begin).unwrap();
+        for (at, piece) in text.as_bytes().chunks(400).enumerate() {
+            let mut part = vec![1, 7, desk::PART, 1];
+            part.extend((at as u16 * 400).to_le_bytes());
+            part.extend(piece);
+            desk.take(&part).unwrap();
+        }
+        while desk.waits() {
+            desk.work(&mut table).unwrap();
+        }
+    }
+    rig.apps.prompter.look(&mut desk);
+    rig.shell.open_menu(&mut rig.apps);
+    rig.go(500);
+    for input in [ShellInput::CrownRotate(-2), ShellInput::CrownShortPress] {
+        rig.shell.handle_input(input, &mut rig.apps);
+    }
+    rig.go(500);
+    assert_eq!(rig.shell.active_app(), AppId::Prompter);
+    let check = |what: &str, (words, over): (usize, u32)| {
+        println!("teleprompter {what}: {words} words, {over} frames over");
+        assert_eq!(over, 0, "{what}");
+        words
+    };
+    check("list", rig.go(1_000));
+    rig.shell.handle_input(ShellInput::CrownShortPress, &mut rig.apps);
+    rig.apps.prompter.load(&desk, &mut table);
+    rig.shell.handle_input(ShellInput::CrownRotate(3), &mut rig.apps);
+    let page = check("page", rig.go(1_000));
+    assert!(page <= 6_500 + 600, "more than the shell sets aside for it: {page}");
+    rig.shell.handle_input(ShellInput::CrownShortPress, &mut rig.apps);
+    rig.shell.handle_input(ShellInput::CrownRotate(1), &mut rig.apps);
+    check("scrolling", rig.go(2_000));
+    let (mut sender, mut preview) = (heapless::String::new(), heapless::String::new());
+    sender.push_str("Marguerite Oakenfield of the council").unwrap();
+    preview.push_str("The street is closed from Monday to Friday next week for the new water main").unwrap();
+    rig.shell.on_notify_message(NotifyMessage::Toast(NotificationToast { id: 8, app: NotifyAppKind::Calendar, ttl_ms: 5_000, sender, preview, icon_16x16: None }));
+    check("under a banner", rig.go(1_500));
+    rig.shell.handle_input(ShellInput::CrownDoubleClick, &mut rig.apps);
+    check("under the quick panel", rig.go(1_000));
     assert!(bad.is_empty(), "{bad:#?}");
 }

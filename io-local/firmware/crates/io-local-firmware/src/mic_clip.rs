@@ -18,16 +18,23 @@ use embassy_time::{Duration, Timer};
 use io_local_boot::probe_read32 as word;
 use io_local_hal::log_println;
 use io_local_hal::mic;
+use io_local_hal::mic_blocks::Look;
 use io_local_hal::mic_dma::{self, Run, Tried};
 use io_local_hal::mic_stream;
 use io_local_hal::probe;
 use io_local_hal::time::{delay_us, fast_ticks_low, now_us};
 
+use crate::mic_blocks;
 use crate::mic_capture::Registers;
 
 /// How often the FIFO is emptied from the interrupt: two ticks of the 16 kHz clock the time
 /// driver's alarm counts (anything from 62 to 125 us rounds up to two). At 16 kHz two samples
 /// arrive in that time, and the FIFO holds eight.
+///
+/// How long that really is has not been measured. SysTick is set to 2 just after a tick, takes the
+/// 2 up at the next one and is at 0 two later: three ticks, 0.183 ms, 5,460 looks a second. With two
+/// channels six of the FIFO's eight words are then waiting, and 0.067 ms late is too late. The looks
+/// in the `[WEARER] measured` lines say which it is (0.122 ms would be 8,190).
 const DRAIN_EVERY_US: u64 = 110;
 /// The interrupt line the second executor runs on. Nothing in io-local enables it; the part of
 /// the chip that would raise it (audio from the DSP core) is never started.
@@ -60,12 +67,17 @@ static OVERRUN_SAMPLES: AtomicU32 = AtomicU32::new(0);
 static READER_CYCLES: AtomicU32 = AtomicU32::new(0);
 const DWT_CYCCNT: *const u32 = 0xE000_1004 as *const u32;
 
-/// Two channels are open (the test that sets the bone-conduction pickup beside the left
-/// microphone): the FIFO gives a word of channel 0, then one of channel 1, and so on, and the
-/// ring holds them in that order from an even place.
+/// Two channels are open (the bone-conduction pickup beside the left microphone, `wearer`): the
+/// FIFO gives a word of channel 0, then one of channel 1, and so on, and the ring holds them in
+/// that order from an even place.
 static TWO: AtomicBool = AtomicBool::new(false);
 /// Words taken out of the FIFO since two channels were started: an even one is channel 0's.
 static TWO_WORDS: AtomicU32 = AtomicU32::new(0);
+/// The FIFO was found full with two channels open: a word may have been lost, and with it which
+/// channel the next is of. Nothing more is taken until both are opened again.
+static SLIPPED: AtomicBool = AtomicBool::new(false);
+/// That happened while the glasses' storage was at work, which holds interrupts off.
+static SLIPPED_BY_STORE: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicU8 = AtomicU8::new(NONE);
 static LOOKS: AtomicU32 = AtomicU32::new(0);
 static FAULTS: AtomicU32 = AtomicU32::new(0);
@@ -114,16 +126,24 @@ fn drain() {
     if LOOKS.fetch_add(1, Relaxed) > 0 && since > LONGEST_GAP_US.load(Relaxed) {
         LONGEST_GAP_US.store(since, Relaxed);
     }
+    let two = TWO.load(Relaxed);
+    if two && SLIPPED.load(Relaxed) {
+        return;
+    }
     let Some(level) = word(FIFO_LEVEL) else {
         FAULTS.fetch_add(1, Relaxed);
         return;
     };
-    let two = TWO.load(Relaxed);
     if level >= FIFO_DEPTH {
-        // It holds half a millisecond (a quarter with two channels); what came after that
-        // while it was left is gone. Counted as moments of sound, whatever the channels.
+        // It holds half a millisecond (a quarter with two channels); what came after that while
+        // it was left is gone.
         OVERRUNS.fetch_add(1, Relaxed);
         OVERRUN_SAMPLES.fetch_add(since.saturating_sub(if two { 250 } else { 500 }).min(1_000_000) * 16 / 1000, Relaxed);
+        if two {
+            SLIPPED_BY_STORE.store(crate::audio_store::in_use(), Relaxed);
+            SLIPPED.store(true, Relaxed);
+            return;
+        }
     }
     if level == 0 {
         return;
@@ -136,12 +156,14 @@ fn drain() {
             FAULTS.fetch_add(1, Relaxed);
             break;
         };
-        // With two channels a word only goes where its own channel belongs: after a word
-        // had to be let go, the next is let go too, and the two stay in step in the ring.
+        // With two channels a word only goes where its own channel belongs: after a word had to
+        // be let go, the next is let go too, and the two stay in step in the ring.
         let in_step = !two || (put ^ words) & 1 == 0;
         words = words.wrapping_add(1);
         if !in_step || put.wrapping_sub(taken) as usize >= PCM_SAMPLES {
-            PCM_DROPPED.fetch_add(1, Relaxed);
+            // Counted as moments of sound: with two channels, only channel 0's (now odd: the
+            // count has moved on).
+            PCM_DROPPED.fetch_add((!two || words & 1 == 1) as u32, Relaxed);
         } else {
             // SAFETY: only this function writes the ring, and only the part the task has
             // taken or not yet been given.
@@ -198,14 +220,6 @@ pub fn begin_stream(rec: &mut Recording) -> bool {
     begin(rec)
 }
 
-fn begin(rec: &mut Recording) -> bool {
-    PCM_OUT.store(PCM_IN.load(Relaxed), Relaxed);
-    for counter in [&LOOKS, &FAULTS, &LONGEST_GAP_US, &LAST_LOOK_TICKS] {
-        counter.store(0, Relaxed);
-    }
-    start_reader(rec) && rec.how == 1
-}
-
 /// As `begin_stream`, for two channels: the ring is given a word of each in turn, and
 /// `take_pair` takes them apart again. Only the timer reads two channels.
 pub fn begin_stream_two(rec: &mut Recording) -> bool {
@@ -216,25 +230,41 @@ pub fn begin_stream_two(rec: &mut Recording) -> bool {
     // From an even place, so that channel 0's words are the even ones.
     PCM_IN.store(PCM_IN.load(Relaxed).wrapping_add(1) & !1, Relaxed);
     TWO_WORDS.store(0, Relaxed);
+    SLIPPED.store(false, Relaxed);
     TWO.store(true, Relaxed);
     begin(rec)
 }
 
-/// One frame of each channel, if both are whole: channel 0 (the left microphone) and channel
-/// 1 (the bone-conduction pickup), taken at the same moments.
-pub fn take_pair(left: &mut [i16; mic_stream::FRAME], other: &mut [i16; mic_stream::FRAME]) -> bool {
-    if !TWO.load(Relaxed) || DMA_ON.load(Relaxed) {
-        return false;
+/// Whether the reader has stopped taking because the two channels may be out of step.
+pub fn slipped() -> bool {
+    SLIPPED.load(Relaxed)
+}
+
+/// Whether the storage was what kept the reader away then.
+pub fn slipped_by_store() -> bool {
+    SLIPPED_BY_STORE.load(Relaxed)
+}
+
+fn begin(rec: &mut Recording) -> bool {
+    PCM_OUT.store(PCM_IN.load(Relaxed), Relaxed);
+    for counter in [&LOOKS, &FAULTS, &LONGEST_GAP_US, &LAST_LOOK_TICKS] {
+        counter.store(0, Relaxed);
     }
+    start_reader(rec) && rec.how == 1
+}
+
+/// One frame of each channel, if both are whole: channel 0 (the left microphone) and channel 1
+/// (the bone-conduction pickup), taken at the same moments. After `begin_stream_two` only.
+pub fn take_pair(left: &mut [i16; mic_stream::FRAME], other: &mut [i16; mic_stream::FRAME]) -> bool {
     let taken = PCM_OUT.load(Relaxed);
     if PCM_IN.load(Relaxed).wrapping_sub(taken) < 2 * mic_stream::FRAME as u32 {
         return false;
     }
     // SAFETY: as in `take_frame`.
-    let word = |at: u32| unsafe { (&raw const PCM).cast::<i16>().add(taken.wrapping_add(at) as usize % PCM_SAMPLES).read() };
-    for at in 0..mic_stream::FRAME {
-        left[at] = word(2 * at as u32);
-        other[at] = word(2 * at as u32 + 1);
+    let word = |at: usize| unsafe { (&raw const PCM).cast::<i16>().add(taken.wrapping_add(at as u32) as usize % PCM_SAMPLES).read() };
+    for (at, (left, other)) in left.iter_mut().zip(other.iter_mut()).enumerate() {
+        *left = word(2 * at);
+        *other = word(2 * at + 1);
     }
     PCM_OUT.store(taken.wrapping_add(2 * mic_stream::FRAME as u32), Relaxed);
     true
@@ -243,12 +273,11 @@ pub fn take_pair(left: &mut [i16; mic_stream::FRAME], other: &mut [i16; mic_stre
 /// One frame of sound for the listening task, if a whole one is waiting. Also `false` once
 /// listening has been stopped from elsewhere (an update took over).
 pub fn take_frame(frame: &mut [i16; mic_stream::FRAME]) -> bool {
-    if TWO.load(Relaxed) {
-        // Two channels are in the ring: nothing there is one microphone's frame.
-        return false;
-    }
     if DMA_ON.load(Relaxed) {
         return dma_take(frame);
+    }
+    if mic_blocks::reading() {
+        return busy() && mic_blocks::take(frame);
     }
     let taken = PCM_OUT.load(Relaxed);
     if PCM_IN.load(Relaxed).wrapping_sub(taken) < mic_stream::FRAME as u32 {
@@ -284,11 +313,20 @@ pub fn dma_note(stage: usize, run: Run) {
 
 /// What the minute's line calls the reader.
 pub fn read_by() -> &'static str {
-    if DMA_ON.load(Relaxed) { "DMA" } else { "the timer" }
+    if mic_blocks::reading() {
+        "DMA in blocks"
+    } else if DMA_ON.load(Relaxed) {
+        "DMA"
+    } else {
+        "the timer"
+    }
 }
 
 /// The try as it stands and each stage as it went: the log only holds a minute.
 pub fn dma_say() {
+    if mic_blocks::say() {
+        return;
+    }
     log_println!(
         "[MIC] dma: the cheaper reader {}",
         match probe::dma_tried_read() {
@@ -309,10 +347,10 @@ pub fn dma_say() {
 /// A stage of the try delivers: the listening task takes its frames from the unit's ring from
 /// here, and the timer is not started. `found` is the unit as it was, for `end`.
 pub fn begin_stream_dma(rec: &mut Recording, channel: u8, found: mic_dma::Found) {
-    TWO.store(false, Relaxed);
     for counter in [&LOOKS, &FAULTS, &LONGEST_GAP_US, &DMA_WAITING] {
         counter.store(0, Relaxed);
     }
+    TWO.store(false, Relaxed);
     DMA_SEEN.store(mic_dma::position(&mut Registers, channel).unwrap_or(0), Relaxed);
     DMA_LOOK_US.store(now_us() as u32, Relaxed);
     DMA_CHANNEL.store(channel, Relaxed);
@@ -323,6 +361,27 @@ pub fn begin_stream_dma(rec: &mut Recording, channel: u8, found: mic_dma::Found)
     rec.how = 3;
     STATE.store(RECORDING, Relaxed);
     DMA_ON.store(true, Relaxed);
+}
+
+/// The unit collects the sound in blocks (`mic_blocks`): the timer is not started, and what each
+/// look at its ring finds is counted here.
+pub fn begin_stream_blocks(rec: &mut Recording) {
+    for counter in [&LOOKS, &FAULTS, &LONGEST_GAP_US] {
+        counter.store(0, Relaxed);
+    }
+    TWO.store(false, Relaxed);
+    rec.how = 3;
+    STATE.store(RECORDING, Relaxed);
+}
+
+pub fn count(look: &Look) {
+    LONGEST_GAP_US.fetch_max(look.since_us, Relaxed);
+    // What the listening task watches: a unit that stops moving is not waited for.
+    LOOKS.fetch_add(look.moved as u32, Relaxed);
+    PCM_DROPPED.fetch_add(look.lost, Relaxed);
+    // In the line's "FIFO full N times"; how many samples that cost the flag does not say.
+    OVERRUNS.fetch_add(look.overran as u32, Relaxed);
+    FAULTS.fetch_add(look.fault as u32, Relaxed);
 }
 
 /// A frame from the unit's ring, if a whole one is waiting. The ring is 240 ms: a task that
@@ -449,6 +508,7 @@ fn start_reader(rec: &mut Recording) -> bool {
 /// Stop reading. Call before the codec's stream is stopped.
 pub fn end() {
     let _ = STATE.compare_exchange(RECORDING, NONE, Relaxed, Relaxed);
+    mic_blocks::ended();
     if DMA_ON.swap(false, Relaxed) {
         // The channel stopped and given back as stock does, and the unit as it was found.
         mic_dma::stop(&mut Registers, DMA_CHANNEL.load(Relaxed));

@@ -32,6 +32,11 @@ actor GlassesSession {
     private var nudged = false
     /// Pieces of blocks the glasses sent unasked (business 0xF4), in the order they came.
     private var pushed: [Data] = []
+    /// Whoever waits for either, by a number of its own (see `audioWait`).
+    private var listening: (id: Int, done: CheckedContinuation<Void, Never>)?
+    private var listeningID = 0
+    /// The dashboard fields and lists these glasses do not take.
+    private(set) var refused: Set<String> = []
     /// How many storage questions these glasses take at once, once asked (see `storageWindow`).
     private var storageWindowKnown: Int?
     private var busy = false
@@ -50,9 +55,18 @@ actor GlassesSession {
 
     /// What the glasses say about hosted apps, and what is on their display. Ends when the link drops.
     nonisolated let hosted: AsyncStream<HostedWire.Reply>
+    private let openedSink: AsyncStream<Bool>.Continuation
+    /// Whether the glasses are open (true) or folded, each time they say how they are. Ends when the link drops.
+    nonisolated let opened: AsyncStream<Bool>
     private let dashboardSink: AsyncStream<DashboardWire.Half>.Continuation
     /// What the glasses say of their dashboards without being asked.
     nonisolated let dashboardNews: AsyncStream<DashboardWire.Half>
+    private let prompterSink: AsyncStream<PrompterWire.Place>.Continuation
+    /// Where the glasses' teleprompter is, whenever that changes. Ends when the link drops.
+    nonisolated let prompterNews: AsyncStream<PrompterWire.Place>
+    private let alarmSink: AsyncStream<WakeAlarmsTold>.Continuation
+    /// How the alarms stand, whenever the glasses say so unasked. Ends when the link drops.
+    nonisolated let alarmNews: AsyncStream<WakeAlarmsTold>
     private let mirrorSink: AsyncStream<Data>.Continuation
     /// The mirror's messages (`MirrorWire`). Ends when the link drops.
     nonisolated let mirror: AsyncStream<Data>
@@ -70,7 +84,10 @@ actor GlassesSession {
         self.random = random
         (actions, actionSink) = AsyncStream.makeStream(of: GlassesWire.Action.self)
         (dashboardNews, dashboardSink) = AsyncStream.makeStream(of: DashboardWire.Half.self, bufferingPolicy: .bufferingNewest(8))
+        (prompterNews, prompterSink) = AsyncStream.makeStream(of: PrompterWire.Place.self, bufferingPolicy: .bufferingNewest(8))
+        (alarmNews, alarmSink) = AsyncStream.makeStream(of: WakeAlarmsTold.self, bufferingPolicy: .bufferingNewest(8))
         (mirror, mirrorSink) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .bufferingNewest(256))
+        (opened, openedSink) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
         (hosted, hostedSink) = AsyncStream.makeStream(of: HostedWire.Reply.self, bufferingPolicy: .bufferingNewest(64))
         (updateMessages, updateSink) = AsyncStream.makeStream(of: RNLink.Envelope.self)
     }
@@ -100,6 +117,7 @@ actor GlassesSession {
             if frame.business == GlassesAudio.pushBusiness {
                 // A piece of what the glasses heard, sent without being asked for.
                 pushed.append(frame.payload)
+                wakeListener()
             } else if var gathering, frame.business == RNLink.Business.diagnostics.rawValue,
                let answer = GlassesBackup.answer(in: frame.payload) {
                 gathering.got.append(answer)
@@ -116,6 +134,7 @@ actor GlassesSession {
                       (try? RNLink.parseEnvelope(frame.payload))?.kind == 34 {
                 // Not an answer to anything: no request waits for this kind, so none takes it for its own.
                 nudged = true
+                wakeListener()
             } else if frame.business == RNLink.Business.appUpdate.rawValue,
                       let envelope = try? RNLink.parseEnvelope(frame.payload),
                       let action = GlassesWire.action(from: envelope) {
@@ -123,12 +142,17 @@ actor GlassesSession {
             } else if frame.business == RNLink.Business.ota.rawValue,
                       let envelope = try? RNLink.parseEnvelope(frame.payload) {
                 updateSink.yield(envelope)
+            } else if frame.business == RNLink.Business.system.rawValue, let told = WakeAlarmsTold(frame.payload) {
+                alarmSink.yield(told)
             } else if let message = MirrorWire.body(of: frame) {
                 mirrorSink.yield(message)
             } else if let half = DashboardWire.half(in: frame) {
                 // Something changed: stored, chosen in the glasses' own Settings, or switched off.
                 dashboardSink.yield(half)
+            } else if let place = PrompterWire.place(in: frame) {
+                prompterSink.yield(place)
             } else if let reply = HostedWire.reply(in: frame) {
+                if case .display = reply { openedSink.yield(frame.payload[frame.payload.startIndex + 6] != 0) }
                 hostedSink.yield(reply)
             }
             // Anything else (status pushes, echoes nobody asked for) is not needed and is dropped.
@@ -138,6 +162,7 @@ actor GlassesSession {
     private func fail(_ error: RNLink.Failure) {
         guard failure == nil else { return }
         failure = error
+        wakeListener()
         if let waiting {
             self.waiting = nil
             waiting.done.resume(throwing: error)
@@ -149,7 +174,10 @@ actor GlassesSession {
         actionSink.finish()
         updateSink.finish()
         hostedSink.finish()
+        openedSink.finish()
         dashboardSink.finish()
+        prompterSink.finish()
+        alarmSink.finish()
         mirrorSink.finish()
     }
 
@@ -274,10 +302,17 @@ actor GlassesSession {
     }
 
     private func put(json: String, value: String, what: String) async throws {
+        guard !refused.contains(what) else { return }
         let data = Data(value.utf8)
         guard data.count <= GlassesWire.maxValueBytes else { throw RNLink.Failure("\(what) is too long for the glasses.") }
         let reply = try await app(kind: 5, json: json, data: data)
-        guard reply.json["result"]?.bool == true else { throw RNLink.Failure("The glasses refused \(what). Their firmware may be older than this app.") }
+        guard reply.json["result"]?.bool == true else {
+            // Their firmware does not know it, and will not before it is replaced, which ends this
+            // link. So it is not sent again, and everything else goes on without it.
+            refused.insert(what)
+            LinkJournal.note("the glasses do not take \(what): left out from here on. Their firmware may be older than this app")
+            return
+        }
     }
 
     /// Set one text field of the dashboard.
@@ -320,9 +355,34 @@ actor GlassesSession {
         return answer
     }
 
+    // MARK: The teleprompter (`PrompterWire`)
+
+    /// Two of the scripts on the glasses, and how things stand. Older firmware does not answer.
+    func prompter(part: Int, patience: Duration = .seconds(3)) async throws -> PrompterWire.Quarter {
+        let frame = try await request(.nativeApp, PrompterWire.message(.list, [UInt8(clamping: part)]), patience: patience) { frame in
+            PrompterWire.quarter(in: frame)?.part == part
+        }
+        guard let quarter = PrompterWire.quarter(in: frame) else { throw RNLink.Failure("The glasses did not answer.") }
+        return quarter
+    }
+
+    /// Send something about a script and wait for what became of it.
+    func prompter(_ ask: PrompterWire.Ask, _ message: Data, id: UInt8, patience: Duration? = nil) async throws -> PrompterWire.Answer {
+        let frame = try await request(.nativeApp, message, patience: patience) { frame in
+            guard let answer = PrompterWire.answer(in: frame) else { return false }
+            return answer.to == ask.rawValue && answer.id == id
+        }
+        guard let answer = PrompterWire.answer(in: frame) else { throw RNLink.Failure("The glasses did not answer.") }
+        return answer
+    }
+
     // MARK: Clock, phone and settings
 
-    func setClock(_ date: Date, calendar: Calendar = .current) async throws {
+    /// The time, told twice: with the time zone's rule for glasses that keep UTC (`GlassesTime`), and as
+    /// the clocks here show it, which is all an older firmware reads. That one comes last, so nothing it
+    /// says is changed by the other.
+    func setClock(_ date: Date, calendar: Calendar = .autoupdatingCurrent) async throws {
+        try await post(.system, GlassesTime.message(date, zone: calendar.timeZone))
         let parts = calendar.dateComponents([.year, .month, .day, .weekday, .hour, .minute, .second], from: date)
         let year = UInt16(clamping: parts.year ?? 2000)
         // The glasses count Monday as 1 and Sunday as 7.
@@ -338,19 +398,22 @@ actor GlassesSession {
         try await post(.system, Data([1, 0x02, UInt8(clamping: max(0, battery)), charging ? 1 : 0, 1, 0]))
     }
 
+    /// Twelve at first, thirteen since the picture can be moved. A newer firmware adds at the end.
+    private static let settingsBytes = 12...64
+
     private static func isSettings(_ frame: RNLink.Frame) -> Bool {
-        frame.business == RNLink.Business.system.rawValue && (12...13).contains(frame.payload.count) && frame.payload.prefix(2) == Data([1, 0x03])
+        frame.business == RNLink.Business.system.rawValue && settingsBytes.contains(frame.payload.count) && frame.payload.prefix(2) == Data([1, 0x03])
     }
 
-    /// The glasses' settings as they store them: twelve bytes, or thirteen when the firmware also
-    /// has a screen height. Lens changes only its own.
+    /// The glasses' settings as they store them: twelve bytes, thirteen when the firmware also
+    /// has a screen height, more when it has more. Lens changes only its own.
     func readSettings() async throws -> Data {
         try await request(.system, Data([1, 0x06]), match: Self.isSettings).payload
     }
 
     /// Write settings and return what the glasses report back.
     func writeSettings(_ settings: Data) async throws -> Data {
-        guard (12...13).contains(settings.count), settings.prefix(2) == Data([1, 0x03]) else { throw RNLink.Failure("Those are not glasses settings.") }
+        guard Self.settingsBytes.contains(settings.count), settings.prefix(2) == Data([1, 0x03]) else { throw RNLink.Failure("Those are not glasses settings.") }
         return try await request(.system, settings, match: Self.isSettings).payload
     }
 
@@ -364,6 +427,26 @@ actor GlassesSession {
         }
         guard let settings = OwnSettings(frame.payload) else { throw RNLink.Failure("The glasses did not answer.") }
         return settings
+    }
+
+    /// Ask or tell the glasses something about the alarms. They answer with how all of it then stands.
+    /// Firmware without alarms does not answer.
+    func alarms(_ ask: WakeAlarmsTold.Ask, patience: Duration = .seconds(3), tag: UInt8 = WakeAlarmsTold.tag) async throws -> WakeAlarmsTold {
+        let frame = try await request(.system, WakeAlarmsTold.message(ask, tag: tag), patience: patience) { frame in
+            frame.business == RNLink.Business.system.rawValue && WakeAlarmsTold(frame.payload) != nil
+        }
+        guard let told = WakeAlarmsTold(frame.payload) else { throw RNLink.Failure("The glasses did not answer.") }
+        return told
+    }
+
+    /// The rules for alerts (`AlertRules`): set them, or with none only ask. Returns them as they now
+    /// stand, and how far up the wearer looks. Firmware without them does not answer.
+    func alertRules(_ rules: AlertRules? = nil, patience: Duration = .seconds(3), tag: UInt8 = AlertRules.tag) async throws -> AlertRules.Answer {
+        let frame = try await request(.system, AlertRules.message(rules, tag: tag), patience: patience) { frame in
+            frame.business == RNLink.Business.system.rawValue && AlertRules.Answer(frame.payload) != nil
+        }
+        guard let answer = AlertRules.Answer(frame.payload) else { throw RNLink.Failure("The glasses did not answer.") }
+        return answer
     }
 
     /// Ask the firmware-update service something and wait for its answer of the same kind.
@@ -467,13 +550,38 @@ actor GlassesSession {
         return try RNLink.parseEnvelope(frame.payload)
     }
 
-    /// Whether the glasses have said there is sound waiting since this was last asked.
+    /// Rests until the glasses send sound or word of it, the link ends, the caller is called off, or
+    /// `time` is up. Returns at once when some has come already. One caller at a time.
+    func audioWait(_ time: Duration) async {
+        guard pushed.isEmpty, !nudged, failure == nil, !Task.isCancelled else { return }
+        wakeListener()
+        listeningID += 1
+        let id = listeningID
+        let timer = Task { [weak self] in
+            try? await Task.sleep(for: time)
+            if !Task.isCancelled { await self?.wakeListener(id) }
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { listening = (id, $0) }
+        } onCancel: {
+            Task { await self.wakeListener(id) }
+        }
+        timer.cancel()
+    }
+
+    private func wakeListener(_ id: Int? = nil) {
+        guard let listening, id == nil || id == listening.id else { return }
+        self.listening = nil
+        listening.done.resume()
+    }
+
     /// The pieces the glasses have sent unasked since this was last called.
     func audioPushed() -> [Data] {
         defer { pushed.removeAll(keepingCapacity: true) }
         return pushed
     }
 
+    /// Whether the glasses have said there is sound waiting since this was last asked.
     func audioNudged() -> Bool {
         defer { nudged = false }
         return nudged

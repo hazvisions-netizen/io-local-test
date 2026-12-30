@@ -720,7 +720,7 @@ pub fn analog_boot() -> AnalogState {
             let cur = mem::BOOT_RECORD_ADDR as *mut BootRecord;
             write_volatile(&mut (*cur).analog_state, AnalogState::SkippedAfterFail as u32);
         }
-        io_local_hal::log_println!("[BOOT] analog: skipped (previous run failed or hung)");
+        io_local_hal::log_plain!("[BOOT] analog: skipped (previous run failed or hung)");
         return AnalogState::SkippedAfterFail;
     }
 
@@ -743,7 +743,7 @@ pub fn analog_boot() -> AnalogState {
 
     match report.state {
         AnalogState::StockApplied => {
-            io_local_hal::log_println!(
+            io_local_hal::log_plain!(
                 "[BOOT] analog: stock applied (vana 0x{:04X}->0x{:04X}, dll 0x{:04X}->0x{:04X})",
                 report.vana_before,
                 report.vana_after,
@@ -752,7 +752,7 @@ pub fn analog_boot() -> AnalogState {
             );
         }
         AnalogState::SkippedSimulator => {
-            io_local_hal::log_println!(
+            io_local_hal::log_plain!(
                 "[BOOT] analog: skipped (simulator/unmatched entry state) | gate={} pmu=0x{:04X} cmu60=0x{:08X} dll=0x{:04X} vana=0x{:04X}",
                 report.failed_step,
                 report.pmu_id,
@@ -762,7 +762,7 @@ pub fn analog_boot() -> AnalogState {
             );
         }
         AnalogState::UndoneSafe => {
-            io_local_hal::log_println!(
+            io_local_hal::log_plain!(
                 "[BOOT] analog: undone safely at step={} (restored vana=0x{:04X}, dll=0x{:04X})",
                 report.failed_step,
                 report.vana_after,
@@ -770,7 +770,7 @@ pub fn analog_boot() -> AnalogState {
             );
         }
         AnalogState::SkippedAfterFail => {
-            io_local_hal::log_println!("[BOOT] analog: skipped (previous run failed or hung)");
+            io_local_hal::log_plain!("[BOOT] analog: skipped (previous run failed or hung)");
         }
     }
 

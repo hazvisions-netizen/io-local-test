@@ -504,6 +504,11 @@ impl Desk {
         matches!(self.job, Some((Job::Save | Job::Delete | Job::Rename { fetched: true }, _)))
     }
 
+    /// The last thing sent could not be stored.
+    pub fn failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
     /// The chip cannot be reached, and will not be soon: what was to be done is given up.
     pub fn cannot(&mut self) -> Turn {
         let mut turn = Turn { tell: true, ..Turn::default() };

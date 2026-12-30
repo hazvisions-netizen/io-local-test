@@ -214,8 +214,10 @@ private struct AppleAsk {
         }
         switch value["type"]?.string {
         case "object":
-            let needed = Set((value["required"]?.array ?? []).compactMap(\.string))
-            return DynamicGenerationSchema(name: name, description: about, properties: try (value["properties"]?.object ?? [:]).sorted { $0.key < $1.key }.map { key, one in
+            // It writes them in the order they are given in, and each with those before it in mind: the order of `required`, not of the alphabet.
+            let order = (value["required"]?.array ?? []).compactMap(\.string), needed = Set(order)
+            let place = { (key: String) in order.firstIndex(of: key) ?? order.count }
+            return DynamicGenerationSchema(name: name, description: about, properties: try (value["properties"]?.object ?? [:]).sorted { (place($0.key), $0.key) < (place($1.key), $1.key) }.map { key, one in
                 .init(name: key, description: one["description"]?.string, schema: try form(one, "\(name)_\(key)"), isOptional: !needed.contains(key))
             })
         case "array":

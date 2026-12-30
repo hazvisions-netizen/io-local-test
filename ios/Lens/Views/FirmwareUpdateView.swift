@@ -77,7 +77,7 @@ private struct DesktopInstallView: View {
             Section {
                 NavigationLink("Install without the relay") { FirstInstallView() }
             } footer: {
-                Text("Makes the package on this phone, from the published release and RayNeo's own file.")
+                Text("Makes the package on this phone, from io-local and RayNeo's own file.")
             }
         }
         .onBackdrop()

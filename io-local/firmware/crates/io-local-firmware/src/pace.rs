@@ -174,11 +174,12 @@ impl Watch {
     /// Each round of the sensors task: decide the pace.
     pub fn step(&mut self, now_ms: u32, display_on: bool, update: bool) {
         let slow = clock::pace().0;
+        // Not with two microphone channels to read: their FIFO holds a quarter of a millisecond.
         // Half pace is also taken while a folded trial (deep.rs) rests the glasses.
-        if !(ALLOWED.load(Relaxed) || crate::deep::slow_wanted()) || display_on || update {
+        if !(ALLOWED.load(Relaxed) || crate::deep::slow_wanted()) || display_on || update || crate::wearer::open() {
             self.off_since_ms = None;
             if slow {
-                go(false, if update { "an update" } else { "the display is on" });
+                go(false, if update { "an update" } else if display_on { "the display is on" } else { "two microphone channels are open" });
             }
             return;
         }

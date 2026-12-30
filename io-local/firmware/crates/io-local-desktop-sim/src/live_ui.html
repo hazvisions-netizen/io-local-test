@@ -561,7 +561,6 @@
         <button class="grow primary" onclick="sendInput('handoff_music')">🎵 QQ 音乐</button>
       </div>
       <div class="btn-row">
-        <button class="grow primary" onclick="sendInput('handoff_reader')">📖 阅读</button>
         <button class="grow primary" onclick="sendInput('handoff_settings')">⚙ 设置</button>
       </div>
       <div class="btn-row">
@@ -584,14 +583,14 @@
       </div>
       <div class="slider-group">
         <div class="slider-head">
-          <span>Head Pitch (Reader PitchFollow: -6.5°↓ / +3.5°↑)</span>
+          <span>Head Pitch</span>
           <strong id="pitch-val">0.0°</strong>
         </div>
         <input id="pitch-slider" type="range" min="-24" max="16" step="0.5" value="0">
       </div>
       <div class="slider-group">
         <div class="slider-head">
-          <span>Head Roll (Reader AutoRoll: -15° Pause / +22° 2.6×)</span>
+          <span>Head Roll</span>
           <strong id="roll-val">0.0°</strong>
         </div>
         <input id="roll-slider" type="range" min="-25" max="25" step="0.5" value="0">
@@ -743,7 +742,6 @@
   const APP_LABELS = {
     Hub: '主页 · Hub',
     Nav: '3D 导航 · Nav',
-    Reader: '阅读 · Reader',
     Music: 'QQ 音乐 · Music',
     Settings: '设置 · Settings',
   };
@@ -887,7 +885,7 @@
     await sendInput('reset');
   };
 
-  // Sliders for Reader PitchFollow & AutoRollSpeed
+  // Sliders for the pose of the head
   pitchSlider.addEventListener('input', () => {
     imuPitch = parseFloat(pitchSlider.value) || 0;
     updateImuReadout();
@@ -927,10 +925,7 @@
     const sx = eyeNx * SINGLE_W;
     const sy = ny * H;
     const yaw = (eyeNx - 0.5) * 30.0;
-    // In Reader PitchFollow, lower mouse = pitch head down (negative deg) to scroll down
-    const pitch = (curApp === 'Reader' && !curQuickPanel)
-      ? -(ny - 0.5) * 36.0
-      : (ny - 0.5) * 20.0;
+    const pitch = (ny - 0.5) * 20.0;
 
     pendingMouse = {
       yaw,

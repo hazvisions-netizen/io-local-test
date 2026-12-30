@@ -11,16 +11,21 @@
 
 mod board;
 pub mod focus;
+pub mod fresh;
 pub mod home;
 pub mod horizon;
 mod live;
 pub mod look;
 pub mod made;
 mod music;
+mod notices;
+mod phone;
 mod sides;
 
 pub use board::*;
 pub use music::{now_playing, playing};
+pub use notices::doing;
+pub use phone::{FOLLOWED, phone_alert};
 
 use heapless::{String, Vec};
 use io_local_anim::DefaultAnimBank;
@@ -94,18 +99,49 @@ pub fn notified(app: &str, from: &str, body: &str, minute: u16) {
     board_mut().notified(app, from, body, minute);
 }
 
-/// The time of day last given by `clock`, in minutes after midnight.
-static CLOCK_MINUTE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The time of day last given by `clock`, in minutes after midnight; `NO_TIME` until it is known.
+static CLOCK_MINUTE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(NO_TIME as u32);
+
+/// A time of day that is not known, in place of minutes after midnight.
+pub const NO_TIME: u16 = u16::MAX;
 
 /// Tell the dashboard the time, for the part of the firmware that has no clock of its own.
 pub fn clock(hour: u8, minute: u8) {
     CLOCK_MINUTE.store(hour as u32 * 60 + minute as u32, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// `notified`, stamped with the time last given by `clock`.
+/// `notified`, stamped with the time last given by `clock` (host tools and tests).
 pub fn notified_now(app: &str, from: &str, body: &str) {
+    notified(app, from, body, CLOCK_MINUTE.load(core::sync::atomic::Ordering::Relaxed) as u16);
+}
+
+/// What the phone says about a notification that is, or is to be, in the history.
+#[derive(Debug, Clone, Copy)]
+pub enum FromPhone<'a> {
+    New(Seen<'a>),
+    Changed(Seen<'a>),
+    /// Told again after a new connection.
+    Old(Seen<'a>),
+    Gone(u32),
+    Acted { uid: u32, taken: bool },
+    /// The connection is lost.
+    Lost,
+}
+
+/// Keep the history as the phone has it, stamped with the time last given by `clock`. Returns
+/// whether it is something to put a banner up for.
+pub fn from_phone(said: FromPhone<'_>) -> bool {
     let minute = CLOCK_MINUTE.load(core::sync::atomic::Ordering::Relaxed) as u16;
-    notified(app, from, body, minute);
+    let board = board_mut();
+    match said {
+        FromPhone::New(seen) => return board.notice_new(&seen, minute),
+        FromPhone::Changed(seen) => board.notice_changed(&seen, minute),
+        FromPhone::Old(seen) => board.notice_old(&seen),
+        FromPhone::Gone(uid) => board.notice_gone(uid),
+        FromPhone::Acted { uid, taken } => board.notice_acted(uid, taken),
+        FromPhone::Lost => board.unlink_notices(),
+    }
+    false
 }
 
 /// The kept notifications count as looked at (host tools; the firmware's are, when opened).
@@ -123,8 +159,33 @@ pub fn reset() {
 /// A timer that has run out by the time last given to `uptime`: what it was for. It is then
 /// forgotten, so each is told of once. The firmware asks this even while the display is off,
 /// and puts up the banner that wakes it.
-pub fn timer_rings() -> Option<String<TIMER_LABEL>> {
-    board_mut().timer_rings(uptime_ms())
+pub fn timer_rings() -> Option<String<TIMER_WORDS>> {
+    match timer_over(true)? {
+        TimerOver::Say(words) => Some(words),
+        TimerOver::Held => None,
+    }
+}
+
+/// `timer_rings` for glasses that may be folded: not `open`, it is held until they are.
+pub fn timer_over(open: bool) -> Option<TimerOver> {
+    board_mut().timer_rings(uptime_ms(), open)
+}
+
+/// Timers saved before a restart ([`Board::timers_to_save`]), given back.
+pub fn restore_timers(saved: impl Iterator<Item = SavedTimer>) {
+    board_mut().restore_timers(saved);
+}
+
+/// The link to the phone has gone (see [`Board::link_lost`]).
+pub fn link_lost() {
+    board_mut().link_lost();
+}
+
+/// What to tell the phone of a to-do ticked off while it was away, once it is back and has sent its
+/// list. To be asked whenever `timer_rings` is, whatever the display shows.
+pub fn late_tick() -> Option<DashboardAction> {
+    let [_, index, rev, arg] = board_mut().late_tick()?.to_be_bytes();
+    Some(DashboardAction { kind: DashboardActionKind::TodoLate, index, rev, arg })
 }
 
 /// How long the firmware may leave it before giving `uptime` and asking `timer_rings` again, in
@@ -213,6 +274,8 @@ pub enum View {
     Ask,
     /// Phone notifications that came in lately, newest first.
     Notices,
+    /// One of them opened, with its buttons on the phone.
+    Notice,
     /// What is being said and the cards that come up by themselves, as they arrive. The crown
     /// goes back through the last few minutes.
     Live,
@@ -311,6 +374,8 @@ pub struct DashboardApp {
     driving: bool,
     /// The time at the last tick, for [`Self::look_in_ms`].
     now_ms: u32,
+    /// The history of the phone's notifications: where the crown is in it.
+    reading: notices::Reading,
     /// How things were before the last press; see `undo_press`.
     before: Before,
 }
@@ -331,6 +396,7 @@ struct Before {
     needs_age_s: f32,
     sent: Option<u8>,
     unread: u8,
+    reading: notices::Reading,
     tick_off: focus::TickOff,
     made_at: made::Choice,
     driving: bool,
@@ -386,6 +452,7 @@ impl DashboardApp {
             made_at: made::Choice::NONE,
             driving: false,
             now_ms: 0,
+            reading: notices::Reading::new(),
             before: Before {
                 view: View::Glance,
                 menu_at: 0,
@@ -400,6 +467,7 @@ impl DashboardApp {
                 needs_age_s: 0.0,
                 sent: None,
                 unread: 0,
+                reading: notices::Reading::new(),
                 tick_off: focus::TickOff::new(),
                 made_at: made::Choice::NONE,
                 driving: false,
@@ -422,6 +490,7 @@ impl DashboardApp {
             needs_age_s: self.needs_age_s,
             sent: self.sent,
             unread: board().unread() as u8,
+            reading: self.reading,
             tick_off: self.tick_off.clone(),
             made_at: self.made_at,
             driving: self.driving,
@@ -549,7 +618,7 @@ impl DashboardApp {
             }
         };
         if view == View::Notices {
-            board_mut().mark_read();
+            self.open_notices(at);
         }
         self.rewind = 0;
         self.show_actions = false;
@@ -685,7 +754,7 @@ impl DashboardApp {
             }
             Some(look::Page::Answer) => View::Ask,
             Some(look::Page::Notices) => {
-                board_mut().mark_read();
+                self.open_notices(0);
                 View::Notices
             }
             Some(look::Page::Todos) => View::Todos,
@@ -791,6 +860,20 @@ impl DashboardApp {
         true
     }
 
+    /// Tell the phone that to-do `index` is done, or with no phone there keep that until it is back.
+    fn done(&mut self, sys: &SystemSnapshot, cmds: &mut ShellCmdQueue, index: u8, rev: Option<u8>) -> bool {
+        let tag = board().todos().get(index as usize).map_or(0, |todo| todo.tag);
+        if !sys.ble_connected && board_mut().ticked(tag, false) {
+            return true;
+        }
+        let told = self.act(sys, cmds, DashboardActionKind::TodoDone, index, rev, 0);
+        // Told on a link that then drops, it is told once more: the phone knows it by its tag.
+        if told {
+            board_mut().ticked(tag, true);
+        }
+        told
+    }
+
     fn open_menu(&mut self, row: u8) {
         self.view = View::Menu;
         self.menu_at = row;
@@ -808,7 +891,7 @@ impl DashboardApp {
 
     fn turn(&mut self, step: i16, sys: &SystemSnapshot, cmds: &mut ShellCmdQueue) {
         let back = step < 0;
-        self.edge.seen(sys.crown_moved_ms);
+        self.edge.seen(sys.crown_moved_ms, sys.crown_new_turn);
         let new_turn = self.edge.rested(sys.now_ms);
         if self.stage() != Stage::Idle {
             self.edge.moved(sys.now_ms);
@@ -824,6 +907,7 @@ impl DashboardApp {
             View::Todos | View::Meetings | View::Agents | View::Notices => back && self.at == 0,
             // Once an answer is sent there is nothing left to choose.
             View::Agent => back && (self.option == 0 || self.sent.is_some()),
+            View::Notice => back && self.reading.at_start(),
             // Nothing to move on: either way is out.
             View::Translate | View::Ask => true,
             View::Glance | View::Output | View::Live => false,
@@ -881,7 +965,12 @@ impl DashboardApp {
             }
             // Left either way: nothing here to move on.
             View::Translate | View::Ask => {}
-            View::Notices => self.at = stepped(self.at, back, board().notices().len()),
+            View::Notices => {
+                self.at = stepped(self.at, back, board().notices().len());
+                self.reading = notices::Reading::new();
+                self.sync_notices();
+            }
+            View::Notice => self.turn_notice(back),
             View::Live => self.rewind_by(back),
         }
     }
@@ -904,6 +993,7 @@ impl DashboardApp {
             }
             View::Ask => self.open_menu(MENU_ASK),
             View::Notices => self.open_menu(MENU_NOTICES),
+            View::Notice => self.view = View::Notices,
             View::Glance | View::Output | View::Live => {}
         }
     }
@@ -941,7 +1031,7 @@ impl DashboardApp {
                     let _ = cmds.push(ShellCmd::OpenMenu);
                 }
             }
-            View::Notices => self.view = View::Glance,
+            View::Notices | View::Notice => self.press_notice(sys, cmds),
             View::Menu if self.menu_at == MENU_PAUSE => {
                 let paused = !pause_words(sys).is_empty();
                 let minutes = if paused { 0 } else { PAUSE_MINUTES };
@@ -956,7 +1046,7 @@ impl DashboardApp {
                     MENU_TRANSLATE => View::Translate,
                     MENU_ASK => View::Ask,
                     MENU_NOTICES => {
-                        board_mut().mark_read();
+                        self.open_notices(0);
                         View::Notices
                     }
                     _ => View::Glance,
@@ -968,10 +1058,10 @@ impl DashboardApp {
                     return;
                 };
                 let mut done = String::<64>::new();
-                push_clipped(&mut done, "Done: ");
+                push_clipped(&mut done, if sys.ble_connected { "Done: " } else { "Done, phone told later: " });
                 push_clipped(&mut done, &todo.title);
                 let rev = board().todo_rev();
-                if self.act(sys, cmds, DashboardActionKind::TodoDone, self.at, rev, 0) {
+                if self.done(sys, cmds, self.at, rev) {
                     board_mut().drop_todo(at);
                     self.at = self.at.min(board().todos().len().saturating_sub(1) as u8);
                     self.say(&done);
@@ -1044,6 +1134,11 @@ impl DashboardApp {
 
     /// The words to show, given a way to measure how wide text is.
     pub fn compose(&self, sys: &SystemSnapshot, measure: &dyn Fn(&str) -> f32) -> Screen {
+        self.words(sys, measure, true)
+    }
+
+    /// `compose`; not `all`, without the lines of the Live page, which draws its own.
+    fn words(&self, sys: &SystemSnapshot, measure: &dyn Fn(&str) -> f32, all: bool) -> Screen {
         use core::fmt::Write;
         let board = board();
         let mut screen = Screen::default();
@@ -1062,7 +1157,7 @@ impl DashboardApp {
             push_clipped(&mut screen.header, target);
             match stage {
                 Stage::Listening => {
-                    wrap(&mut screen.lines, "Listening on your phone...", Tone::Bright, 1, measure);
+                    wrap(&mut screen.lines, "Listening...", Tone::Bright, 1, measure);
                     wrap(&mut screen.lines, "Speak. It sends when you pause.", Tone::Dim, 2, measure);
                     hint = "Press: stop - turn: cancel";
                 }
@@ -1079,9 +1174,8 @@ impl DashboardApp {
             match self.view {
                 View::Glance => {
                     screen.home = true;
-                    let hour = if sys.hour % 12 == 0 { 12 } else { sys.hour % 12 };
                     let mode = text(FIELD_MODE);
-                    let _ = write!(screen.header, "{}:{:02}", hour, sys.minute);
+                    home::clock_now(sys, &mut screen.header);
                     // Paused, the top line says so after this, in place of the usual word.
                     if !mode.is_empty() || paused.is_none() {
                         push_clipped(&mut screen.header, " - ");
@@ -1141,8 +1235,13 @@ impl DashboardApp {
                 View::Todos => {
                     let todos = board.todos();
                     let _ = write!(screen.header, "TO-DOS - {}", todos.len());
+                    let stale = board.stale().1;
+                    if !stale.is_empty() {
+                        push_clipped(&mut screen.header, " - not up to date");
+                    }
+                    fresh::add_words(fresh::About::Todos, &mut screen.header);
                     if todos.is_empty() {
-                        wrap(&mut screen.lines, "Nothing to do.", Tone::Dim, 1, measure);
+                        wrap(&mut screen.lines, if stale.is_empty() { "Nothing to do." } else { stale }, Tone::Dim, 1, measure);
                         hint = "Turn up: home";
                     } else {
                         list(&mut screen.lines, todos.len(), self.at as usize, measure, |row, out| {
@@ -1191,6 +1290,7 @@ impl DashboardApp {
                 View::Agents => {
                     let agents = board.agents();
                     let _ = write!(screen.header, "AGENTS - {}", agents.len());
+                    fresh::add_words(fresh::About::Agents, &mut screen.header);
                     if agents.is_empty() {
                         wrap(&mut screen.lines, "No agents running.", Tone::Dim, 1, measure);
                         hint = "Turn up: home";
@@ -1314,7 +1414,7 @@ impl DashboardApp {
                     let on = board.voice() == Voice::Translating;
                     push_clipped(
                         &mut screen.header,
-                        if on { "TRANSLATE - listening on phone" } else { "TRANSLATE - off" },
+                        if on { "TRANSLATE - listening" } else { "TRANSLATE - off" },
                     );
                     let english = text(FIELD_TRANSLATION);
                     if english.is_empty() {
@@ -1330,44 +1430,8 @@ impl DashboardApp {
                     }
                     hint = if on { "Press: stop - turn: menu" } else { "Press: start - turn: menu" };
                 }
-                View::Notices => {
-                    let notices = board.notices();
-                    let _ = write!(screen.header, "NOTIFICATIONS - {}", notices.len());
-                    if notices.is_empty() {
-                        wrap(&mut screen.lines, "Nothing from your phone yet.", Tone::Dim, 1, measure);
-                        hint = "Turn up: menu";
-                    } else {
-                        // One line each, and under the selected one what it said.
-                        let at = (self.at as usize).min(notices.len() - 1);
-                        let now = sys.hour as u16 * 60 + sys.minute as u16;
-                        for (row, notice) in notices.iter().enumerate().skip(at.saturating_sub(1)) {
-                            if screen.lines.is_full() {
-                                break;
-                            }
-                            let mut whole = String::<96>::new();
-                            push_clipped(&mut whole, if row == at { "> " } else { "  " });
-                            if !notice.app.is_empty() {
-                                push_clipped(&mut whole, &notice.app);
-                                push_clipped(&mut whole, " - ");
-                            }
-                            push_clipped(&mut whole, &notice.from);
-                            push_clipped(&mut whole, " - ");
-                            match notice.age_min(now) {
-                                0 => push_clipped(&mut whole, "now"),
-                                DAY_MIN.. => push_clipped(&mut whole, "1 d+"),
-                                ago => home::span_words(ago, &mut whole),
-                            }
-                            let mut text = String::<96>::new();
-                            fit(&mut text, &whole, measure);
-                            let tone = if row == at { Tone::Bright } else { Tone::Normal };
-                            let _ = screen.lines.push(Line { text, tone });
-                            if row == at {
-                                let rows = (screen.lines.len() + 2).min(BODY_LINES);
-                                wrap(&mut screen.lines, &notice.body, Tone::Normal, rows, measure);
-                            }
-                        }
-                        hint = "Turn: next - press: dashboard";
-                    }
+                View::Notices | View::Notice => {
+                    hint = self.compose_notices(&mut screen, sys.hour as u16 * 60 + sys.minute as u16, measure);
                 }
                 View::Live => {
                     push_clipped(&mut screen.header, "LIVE");
@@ -1390,7 +1454,8 @@ impl DashboardApp {
                         hint = "Press: home";
                     } else {
                         // The words only: the lens draws this page itself (see `live::draw`).
-                        let rows = live::rows(self.live_lines(), measure, measure, TEXT_WIDTH, TEXT_WIDTH);
+                        let lines = if all { self.live_lines() } else { &[] };
+                        let rows = live::rows(lines, measure, measure, TEXT_WIDTH, TEXT_WIDTH);
                         for row in rows.iter().skip(rows.len().saturating_sub(BODY_LINES)) {
                             let mut text = String::<96>::new();
                             if row.first {
@@ -1474,10 +1539,22 @@ fn push_clipped<const N: usize>(out: &mut String<N>, text: &str) {
     }
 }
 
-/// Shorten `out` until it and "..." fit the screen and the buffer, then add the "...".
-fn end_with_dots<const N: usize>(out: &mut String<N>, measure: &dyn Fn(&str) -> f32) {
-    while !out.is_empty() && (out.len() + 3 > N || measure(out) + measure("...") > TEXT_WIDTH) {
-        out.pop();
+/// Whether `text` is no wider than `width`. `about` is how wide it is by the sum of its parts, which
+/// is right but for rounding: all of it is measured only when that is too close to tell.
+fn fits(text: &str, about: f32, width: f32, measure: &dyn Fn(&str) -> f32) -> bool {
+    if (about - width).abs() < 1.0 { measure(text) <= width } else { about < width }
+}
+
+fn letter_width(letter: char, measure: &dyn Fn(&str) -> f32) -> f32 {
+    measure(letter.encode_utf8(&mut [0; 4]))
+}
+
+/// Shorten `out` until it and "..." fit `width` and the buffer, then add the "...".
+fn end_with_dots<const N: usize>(out: &mut String<N>, width: f32, measure: &dyn Fn(&str) -> f32) {
+    let width = width - measure("...");
+    let mut about = measure(out);
+    while !out.is_empty() && (out.len() + 3 > N || !fits(out, about, width, measure)) {
+        about -= out.pop().map_or(0.0, |letter| letter_width(letter, measure));
     }
     while out.ends_with(' ') {
         out.pop();
@@ -1488,12 +1565,14 @@ fn end_with_dots<const N: usize>(out: &mut String<N>, measure: &dyn Fn(&str) -> 
 /// Copy one line of `text` into `out`, ending with "..." if it is wider than the screen.
 fn fit<const N: usize>(out: &mut String<N>, text: &str, measure: &dyn Fn(&str) -> f32) {
     out.clear();
+    let mut about = 0.0;
     for character in text.chars() {
         if character == '\n' {
             break;
         }
-        if out.push(character).is_err() || measure(out) > TEXT_WIDTH {
-            end_with_dots(out, measure);
+        about += letter_width(character, measure);
+        if out.push(character).is_err() || !fits(out, about, TEXT_WIDTH, measure) {
+            end_with_dots(out, TEXT_WIDTH, measure);
             break;
         }
     }
@@ -1510,6 +1589,8 @@ fn wrap(
 ) {
     let limit = limit.min(BODY_LINES);
     let mut current = String::<96>::new();
+    // How wide `current` is.
+    let mut wide = 0.0;
     for word in text.split([' ', '\n']).filter(|word| !word.is_empty()) {
         if lines.len() >= limit {
             return;
@@ -1517,19 +1598,23 @@ fn wrap(
         if current.is_empty() {
             // A single word wider than the screen is cut to fit.
             fit(&mut current, word, measure);
+            wide = measure(&current);
             continue;
         }
-        let mut candidate = current.clone();
-        let _ = candidate.push(' ');
-        let whole = candidate.len() + word.len() <= 92;
-        push_clipped(&mut candidate, word);
-        if whole && measure(&candidate) <= TEXT_WIDTH {
-            current = candidate;
-            continue;
+        let len = current.len();
+        if len + 1 + word.len() <= 92 {
+            let _ = current.push(' ');
+            let _ = current.push_str(word);
+            let about = wide + measure(" ") + measure(word);
+            if fits(&current, about, TEXT_WIDTH, measure) {
+                wide = about;
+                continue;
+            }
+            current.truncate(len);
         }
         // `word` belongs on the next line. If there is no next line, show that the text goes on.
         if lines.len() + 1 >= limit {
-            end_with_dots(&mut current, measure);
+            end_with_dots(&mut current, TEXT_WIDTH, measure);
             let _ = lines.push(Line { text: current, tone });
             return;
         }
@@ -1538,6 +1623,7 @@ fn wrap(
             tone,
         });
         fit(&mut current, word, measure);
+        wide = measure(&current);
     }
     if !current.is_empty() && lines.len() < limit {
         let _ = lines.push(Line { text: current, tone });
@@ -1609,6 +1695,10 @@ impl IoLocalApp for DashboardApp {
         true
     }
 
+    fn held(&mut self) -> bool {
+        self.clear_notices()
+    }
+
     /// What only opens, closes or moves something here acts at once; so does ticking off a
     /// to-do on the resting dashboard, which the phone hears of only after three seconds. What
     /// the phone acts on waits: a question or a translation begun, a draft sent, a to-do done
@@ -1627,13 +1717,21 @@ impl IoLocalApp for DashboardApp {
                 };
                 self.needs_changed() || self.sent.is_some() || self.option as usize != output
             }
+            // Opening one and going back; its buttons are pressed on the phone.
+            View::Notice => self.reading.acts(),
             View::Glance | View::Meetings | View::Agents | View::Output | View::Notices | View::Live => false,
         }
     }
 
+    /// Two taps mark the moment wherever one tap does nothing: on every page of the dashboard,
+    /// but not while the phone is listening for a question, translating or holding a draft.
+    fn takes_mark(&self) -> bool {
+        board().voice() == Voice::Idle && self.stage() == Stage::Idle
+    }
+
     fn undo_press(&mut self) {
         let before = core::mem::take(&mut self.before);
-        if self.view == View::Notices && before.view != View::Notices {
+        if self.view == View::Notices && !matches!(before.view, View::Notices | View::Notice) {
             board_mut().unread_again(before.unread);
         }
         self.view = before.view;
@@ -1648,6 +1746,7 @@ impl IoLocalApp for DashboardApp {
         self.needs_shown = before.needs_shown;
         self.needs_age_s = before.needs_age_s;
         self.sent = before.sent;
+        self.reading = before.reading;
         self.tick_off = before.tick_off;
         self.made_at = before.made_at;
         self.driving = before.driving;
@@ -1663,9 +1762,10 @@ impl IoLocalApp for DashboardApp {
         self.view = match sys.launch_view {
             Some(DashboardView::Todos) => View::Todos,
             Some(DashboardView::Live) => View::Live,
-            Some(DashboardView::Agents) => View::Agents,
+            Some(DashboardView::Agents) if sys.agents => View::Agents,
             Some(DashboardView::Day) => View::Meetings,
-            None => View::Glance,
+            // Agents with none to show, too.
+            Some(DashboardView::Agents) | None => View::Glance,
         };
         // A view opened from the app menu has what the resting dashboard had a moment ago:
         // asking for it all again would have the lists change under the wearer's first press.
@@ -1685,14 +1785,19 @@ impl IoLocalApp for DashboardApp {
             // What the last press said is old news once the wearer does something else.
             self.flash.clear();
             self.sync_needs();
+            if self.sync_notices() && input == AppInput::CrownPress {
+                // Meant for what was there a moment ago.
+                self.keep_before();
+                return;
+            }
         }
         if input == AppInput::CrownPress {
             self.edge.cancel();
             self.keep_before();
         }
         match input {
-            AppInput::ImuMotion { yaw_deg, yaw_rate_dps, pitch_rate_dps, .. } if self.look_on => {
-                self.look.motion(yaw_deg, yaw_rate_dps, pitch_rate_dps);
+            AppInput::ImuMotion { yaw_deg, pitch_deg, yaw_rate_dps, pitch_rate_dps, .. } if self.look_on => {
+                self.look.motion(yaw_deg, pitch_deg, yaw_rate_dps, pitch_rate_dps);
             }
             AppInput::CrownRotate(steps) if steps != 0 => self.turn(steps, sys, cmds),
             // A press on a side page opens what it shows.
@@ -1718,7 +1823,7 @@ impl IoLocalApp for DashboardApp {
         _anim: &mut DefaultAnimBank,
         cmds: &mut ShellCmdQueue,
     ) {
-        self.seen = (sys.hour, sys.minute, sys.ble_connected);
+        self.seen = (if sys.clock_known { sys.hour } else { u8::MAX }, sys.minute, sys.ble_connected);
         self.now_ms = sys.now_ms;
         self.edge.tick(sys.now_ms);
         // What the resting dashboard shows, for `state_hash`: it is drawn again when that
@@ -1727,9 +1832,10 @@ impl IoLocalApp for DashboardApp {
         // A to-do ticked off on the resting dashboard: once it can no longer be had back the
         // phone is told, with the row it has in the list as the list is now.
         if self.tick_off.tick(dt_s) {
-            match self.tick_off.settle(board().todos(), board().todo_rev()) {
+            // With no phone there no list is on its way: what is here is what there is.
+            match self.tick_off.settle(board().todos(), if sys.ble_connected { board().todo_rev() } else { Some(0) }) {
                 focus::Settled::Send { index, rev } => {
-                    if self.act(sys, cmds, DashboardActionKind::TodoDone, index, Some(rev), 0) {
+                    if self.done(sys, cmds, index, Some(rev)) {
                         board_mut().drop_todo(index as usize);
                     }
                     self.tick_off.settled();
@@ -1798,6 +1904,7 @@ impl IoLocalApp for DashboardApp {
             self.live_quiet_s += dt_s;
         }
         self.sync_needs();
+        self.sync_notices();
         if self.needs_age_s < NEEDS_SETTLE_S {
             self.needs_age_s += dt_s;
         }
@@ -1830,6 +1937,7 @@ impl IoLocalApp for DashboardApp {
         hasher.write_bool(self.show_actions);
         hasher.write_u8(self.rewind);
         hasher.write_u8(self.sent.map_or(u8::MAX, |answer| answer));
+        self.reading.mark(hasher);
         hasher.write_str(&self.flash);
         hasher.write_bool(self.edge.hint().is_some());
         hasher.write_u8(self.seen.0);
@@ -1852,6 +1960,7 @@ impl IoLocalApp for DashboardApp {
             }
             _ => {
                 hasher.write_u32(board().revision());
+                fresh::mark(hasher);
                 // A timer counting down redraws the screen each second.
                 hasher.write_u32(board().timer(uptime_ms()).map_or(u32::MAX, |(left, _, _)| left));
                 // The walking arrow: once for each turn it makes, not for each new heading.
@@ -1881,24 +1990,26 @@ impl IoLocalApp for DashboardApp {
             self.draw_made(painter, sys);
             return;
         }
+        if self.view == View::Glance && self.stage() == Stage::Idle && board().nav().is_empty() {
+            // Home is drawn from `focus`: the words `compose` would find for it are not drawn.
+            self.moves.drew(self.policy);
+            self.draw_strip(painter, sys);
+            return;
+        }
         let screen = {
             let measure = |text: &str| painter.measure_text(text, BODY_SIZE).0;
-            self.compose(sys, &measure)
+            self.words(sys, &measure, false)
         };
         self.moves.drew(self.policy);
         if screen.home {
-            if board().nav().is_empty() {
-                self.draw_strip(painter, sys);
-            } else {
-                let moves = self.moves.frame(self.policy);
-                draw_drive(painter, &screen, moves.turn, moves.arrow);
-            }
+            let moves = self.moves.frame(self.policy);
+            draw_drive(painter, &screen, moves.turn, moves.arrow);
             return;
         }
         // Every other screen wears the same frame: a dim title with the time across from it, a
         // hairline, the words, another hairline and a dim line saying what the crown does.
         let mut clock = String::<8>::new();
-        home::clock_words(sys.hour as u16 * 60 + sys.minute as u16, false, &mut clock);
+        home::clock_now(sys, &mut clock);
         painter.draw_text(&clock, TEXT_X + TEXT_WIDTH, HEADER_Y, SMALL_SIZE, luma::DIM, 255, TextAlign::Right);
         painter.stroke_line(TEXT_X, RULE_TOP_Y, TEXT_X + TEXT_WIDTH, RULE_TOP_Y, 1.0, false, luma::SUBTLE, 255);
         painter.stroke_line(TEXT_X, RULE_BOTTOM_Y, TEXT_X + TEXT_WIDTH, RULE_BOTTOM_Y, 1.0, false, luma::SUBTLE, 255);
@@ -2241,5 +2352,9 @@ fn draw_drive<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, screen: &Scr
     painter.draw_text(&screen.footer, 10.0, 204.0, SMALL_SIZE, luma::DIM, 255, TextAlign::Left);
 }
 
+#[cfg(test)]
+mod fit_tests;
+#[cfg(test)]
+mod late_tests;
 #[cfg(test)]
 mod tests;

@@ -1,15 +1,17 @@
 #![no_std]
 //! Hardware Abstraction Layer (HAL) for BEST1700 on RayNeo iO.
 
+pub mod blame;
+pub mod calendar;
 pub mod clock;
 pub mod gpio;
 pub mod i2c;
 pub mod ispi;
 pub mod mic;
+pub mod mic_blocks;
 pub mod mic_dma;
 pub mod mic_stream;
-pub mod mic_vpu;
-pub mod mic_vpu2;
+pub mod mic_wearer;
 pub mod probe;
 // The memory's cold set-up, as stock makes it: a record, with its tests, and in no build.
 // BOOT2 has already made it by the time io-local starts (`psram_trial`).

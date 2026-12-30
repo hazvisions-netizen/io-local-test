@@ -147,7 +147,8 @@ struct FirstInstallView: View {
         } header: {
             Text("RayNeo's firmware file")
         } footer: {
-            Text("Lens takes only RayNeo's original file. It also fetches io-local itself from the project's page on GitHub, about 1 MB, and checks its signature. Both are deleted from this phone when the package is made.")
+            Text(flow.comesWithLens ? "Lens takes only RayNeo's original file, and deletes its copy when the package is made. io-local itself comes with this version of Lens."
+                : "Lens takes only RayNeo's original file. It also fetches io-local itself from the project's page on GitHub, about 1 MB, and checks its signature. Both are deleted from this phone when the package is made.")
         }
     }
 

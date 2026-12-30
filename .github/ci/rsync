@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# As ssh beside it: "localmac:path" is a path in the home folder of this machine.
+args=()
+for a in "$@"; do
+  case "$a" in localmac:*) a="$HOME/${a#localmac:}"; mkdir -p "$(dirname "$a")" ;; esac
+  args+=("$a")
+done
+exec /usr/bin/rsync "${args[@]}"

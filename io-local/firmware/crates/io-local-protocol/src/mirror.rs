@@ -158,6 +158,10 @@ impl<'a> Picture<'a> {
     }
 }
 
+/// The room for the frame on its way, which is whoever has the mirror's: the same one is given to
+/// [`Mirror::make`] and [`Mirror::piece`] each time. What it holds at first does not matter.
+pub type Frame = [u8; FRAME_MAX];
+
 /// The mirror, off until [`Mirror::start`].
 pub struct Mirror {
     on: bool,
@@ -183,7 +187,6 @@ pub struct Mirror {
     piece: u8,
     len: u16,
     gone: u16,
-    buf: [u8; FRAME_MAX],
     pub count: Count,
 }
 
@@ -225,7 +228,6 @@ impl Mirror {
             piece: 0,
             len: 0,
             gone: 0,
-            buf: [0; FRAME_MAX],
             count: Count { frames: 0, bytes: 0, passed: 0 },
         }
     }
@@ -347,7 +349,7 @@ impl Mirror {
 
     /// Make a frame of what the display shows, if one is due. `enough` is asked after each row
     /// that took work: true ends the frame there. True if there is now something to send.
-    pub fn make(&mut self, ms: u32, picture: Picture<'_>, mut enough: impl FnMut() -> bool) -> bool {
+    pub fn make(&mut self, buf: &mut Frame, ms: u32, picture: Picture<'_>, mut enough: impl FnMut() -> bool) -> bool {
         if !self.on || self.due_in_ms(ms) > 0 {
             return false;
         }
@@ -361,7 +363,7 @@ impl Mirror {
         }
         let first = self.next_row as usize;
         self.next_row = 0;
-        let mut out = Out { buf: &mut self.buf, len: 0 };
+        let mut out = Out { buf, len: 0 };
         out.repeat(first, 0x00, 128);
         let (mut same, mut like_above) = (0, 0);
         // The number of the row before, once there is one that whoever watches has.
@@ -409,7 +411,7 @@ impl Mirror {
 
     /// The next piece of the frame on its way, into `out`; its length, 0 if there is none. Call
     /// [`Self::sent`] once it has gone.
-    pub fn piece(&self, out: &mut [u8]) -> usize {
+    pub fn piece(&self, buf: &Frame, out: &mut [u8]) -> usize {
         let (from, len) = (self.gone as usize, self.len as usize);
         if from >= len || out.len() <= PIECE_HEAD {
             return 0;
@@ -418,7 +420,7 @@ impl Mirror {
         let last = if from + size == len { LAST } else { 0 };
         let [n0, n1] = self.number.to_le_bytes();
         out[..PIECE_HEAD].copy_from_slice(&[HEAD[0], HEAD[1], FRAME, n0, n1, self.piece, self.flags | last, self.passed]);
-        out[PIECE_HEAD..PIECE_HEAD + size].copy_from_slice(&self.buf[from..from + size]);
+        out[PIECE_HEAD..PIECE_HEAD + size].copy_from_slice(&buf[from..from + size]);
         PIECE_HEAD + size
     }
 
@@ -714,8 +716,41 @@ mod tests {
         Around { ms, settled: true, link: Some(7), update: false, folded: false, battery: Some(80), heat: false, dark: false }
     }
 
-    fn on(fps: u8) -> Box<Mirror> {
-        let mut mirror = Box::new(Mirror::new());
+    /// A mirror and its room, with the remains of something else in it as on the glasses.
+    struct Kept {
+        mirror: Mirror,
+        frame: Frame,
+    }
+
+    impl core::ops::Deref for Kept {
+        type Target = Mirror;
+        fn deref(&self) -> &Mirror {
+            &self.mirror
+        }
+    }
+
+    impl core::ops::DerefMut for Kept {
+        fn deref_mut(&mut self) -> &mut Mirror {
+            &mut self.mirror
+        }
+    }
+
+    impl Kept {
+        fn new() -> Box<Self> {
+            Box::new(Self { mirror: Mirror::new(), frame: [0xA5; FRAME_MAX] })
+        }
+
+        fn make(&mut self, ms: u32, picture: Picture<'_>, enough: impl FnMut() -> bool) -> bool {
+            self.mirror.make(&mut self.frame, ms, picture, enough)
+        }
+
+        fn piece(&self, out: &mut [u8]) -> usize {
+            self.mirror.piece(&self.frame, out)
+        }
+    }
+
+    fn on(fps: u8) -> Box<Kept> {
+        let mut mirror = Kept::new();
         mirror.start(2, fps, &around(100_000)).unwrap();
         mirror
     }
@@ -725,7 +760,7 @@ mod tests {
     }
 
     /// All pieces of the frame on its way, as `size` a piece at most.
-    fn pieces(mirror: &mut Mirror, size: usize) -> Vec<Vec<u8>> {
+    fn pieces(mirror: &mut Kept, size: usize) -> Vec<Vec<u8>> {
         let mut all = Vec::new();
         loop {
             let mut out = vec![0u8; size];
@@ -739,7 +774,7 @@ mod tests {
         }
     }
 
-    fn show(mirror: &mut Mirror, viewer: &mut Viewer, size: usize) -> Option<Seen> {
+    fn show(mirror: &mut Kept, viewer: &mut Viewer, size: usize) -> Option<Seen> {
         pieces(mirror, size).iter().filter_map(|piece| viewer.take(piece)).last()
     }
 
@@ -961,8 +996,8 @@ mod tests {
 
     #[test]
     fn it_does_not_begin_where_it_would_have_to_end_nor_soon_after_a_start() {
-        let mut mirror = Mirror::new();
-        let refused = |mirror: &mut Mirror, change: fn(&mut Around)| {
+        let mut mirror = Kept::new();
+        let refused = |mirror: &mut Kept, change: fn(&mut Around)| {
             let mut now = around(5);
             change(&mut now);
             let said = mirror.start(5, 5, &now);
@@ -1062,7 +1097,7 @@ mod tests {
 
     #[test]
     fn off_it_does_nothing_at_all() {
-        let mut mirror = Box::new(Mirror::new());
+        let mut mirror = Kept::new();
         let nothing = || panic!("not asked");
         // Not even the picture is looked at: there is none.
         for ms in [0, 1, 1_000, 100_000] {

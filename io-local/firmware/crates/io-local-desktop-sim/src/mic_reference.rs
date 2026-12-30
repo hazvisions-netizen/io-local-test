@@ -3,18 +3,27 @@
 //! the reference decoders. For the stand-in glasses and for trying recordings.
 
 use io_local_hal::mic_stream::{
-    Adpcm, BLOCK, CODEC_ADPCM, CODEC_OPUS, FLAG_FRESH, FRAME, FRAME_MS, PACKET_MOST, Pipeline, Ring, frames, header,
+    Adpcm, BLOCK, CODEC_ADPCM, CODEC_OPUS, FLAG_FRESH, FRAME, FRAME_MS, PACKET_MOST, Pipeline, Ring, Work, frames, header,
 };
 
 /// Put `pcm` (16 kHz) through the pipeline as codec `codec` (1 ADPCM, 2 Opus at `kbps`), the
 /// first sample at `start_ms`. Returns the ring holding every block, and the pipeline's counts.
 pub fn encode(pcm: &[i16], boot: u32, start_ms: u32, codec: u8, kbps: u32) -> (Ring, Pipeline) {
+    encode_picked(pcm, boot, start_ms, codec, kbps, None)
+}
+
+/// The same with the bone-conduction pickup open beside it: `picked` says in which frames it heard
+/// the wearer speak.
+pub fn encode_picked(pcm: &[i16], boot: u32, start_ms: u32, codec: u8, kbps: u32, picked: Option<fn(usize) -> bool>) -> (Ring, Pipeline) {
     // Enough for every frame as ADPCM.
     let blocks = pcm.len() / FRAME / 12 + 64;
-    let mut ring = Ring::new(Box::leak(vec![0u8; blocks * BLOCK].into_boxed_slice()), 0);
+    let mut ring = Ring::new(Box::leak(vec![0u8; blocks * BLOCK].into_boxed_slice()), Box::leak(Box::new(Work::new())), 0);
     let mut pipeline = Pipeline::new(boot);
     // As the glasses: frames loud enough to be the wearer's own speech are marked.
     pipeline.mark_by_loudness();
+    if picked.is_some() {
+        pipeline.mark_by_pickup();
+    }
     let mut opus = Box::new(io_local_celt::Encoder::new());
     let by_opus = codec == CODEC_OPUS && opus.start(kbps * 1000);
     let mut coder = |afresh: bool, frame: &[i16; FRAME], out: &mut [u8; PACKET_MOST]| {
@@ -27,6 +36,9 @@ pub fn encode(pcm: &[i16], boot: u32, start_ms: u32, codec: u8, kbps: u32) -> (R
         let mut frame: [i16; FRAME] = frame.try_into().unwrap();
         let coder: Option<io_local_hal::mic_stream::Coder> = if by_opus { Some(&mut coder) } else { None };
         pipeline.push_with(&mut frame, start_ms + at as u32 * FRAME_MS, &mut ring, coder);
+        if let Some(picked) = picked {
+            pipeline.pickup(picked(at));
+        }
     }
     pipeline.stop(&mut ring);
     (ring, pipeline)

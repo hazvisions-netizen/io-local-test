@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), no_std)]
 //! Unified Application SDK contract for io-local.
 //!
-//! Every built-in OS application (`io-local-app-hub`, `io-local-app-nav`, `io-local-app-reader`,
+//! Every built-in OS application (`io-local-app-hub`, `io-local-app-nav`, `io-local-app-hosted`,
 //! `io-local-app-music`, `io-local-app-settings`) lives in its own crate and implements
 //! [`IoLocalApp`], depending only on backend-agnostic primitives (`io-local-ui`, `io-local-anim`,
 //! `io-local-icons`, `io-local-protocol`) so the exact same code runs on Cortex-M55 + GC265
@@ -10,13 +10,14 @@
 use heapless::{String, Vec};
 use io_local_anim::DefaultAnimBank;
 use io_local_icons::Icon;
-use io_local_protocol::{AppPayload, HostedReply};
+use io_local_protocol::{AppPayload, HostedReply, PrompterWhere};
 use io_local_protocol::music::MusicControl;
 use io_local_protocol::notify::{NotificationToast, NotifyAppKind};
-use io_local_protocol::reader::ReaderProgress;
 use io_local_protocol::system::WakeMode;
 use io_local_ui::{HitTable, RenderBackend, StateHasher, StereoPainter, WidgetId};
 
+pub mod alarms;
+pub mod clock;
 pub mod edge;
 pub mod tilt;
 
@@ -31,8 +32,7 @@ pub enum AppId {
     Hub = 0,
     /// Amap 3D vector & light-disturbance navigation.
     Nav = 1,
-    /// Offline Chinese book reader (pitch-follow & roll-speed auto scroll).
-    Reader = 2,
+    // 2 was the Reader, taken out on 29 December 2026. It is not to be used again.
     /// QQ Music spring-scrolled char-by-char gradient lyrics & playback control.
     Music = 3,
     /// Virtual large-screen system settings.
@@ -41,17 +41,23 @@ pub enum AppId {
     Dashboard = 5,
     /// Apps that run on the phone: the list of them, and the screen of the open one.
     Hosted = 6,
+    /// The teleprompter: scripts from the phone, kept on the glasses.
+    Prompter = 7,
 }
 
 impl AppId {
+    /// Places in a table with one for each number an app has: numbers taken out leave a gap, so
+    /// this is more than `ALL.len()`.
+    pub const PLACES: usize = Self::Prompter as usize + 1;
+
     pub const ALL: [AppId; 7] = [
         AppId::Hub,
         AppId::Nav,
-        AppId::Reader,
         AppId::Music,
         AppId::Settings,
         AppId::Dashboard,
         AppId::Hosted,
+        AppId::Prompter,
     ];
 
     #[inline]
@@ -64,11 +70,11 @@ impl AppId {
         match v {
             0 => Some(Self::Hub),
             1 => Some(Self::Nav),
-            2 => Some(Self::Reader),
             3 => Some(Self::Music),
             4 => Some(Self::Settings),
             5 => Some(Self::Dashboard),
             6 => Some(Self::Hosted),
+            7 => Some(Self::Prompter),
             _ => None,
         }
     }
@@ -78,11 +84,11 @@ impl AppId {
         match self {
             Self::Hub => "Home",
             Self::Nav => "Nav",
-            Self::Reader => "Reader",
             Self::Music => "Music",
             Self::Settings => "Settings",
             Self::Dashboard => "Dashboard",
             Self::Hosted => "Apps",
+            Self::Prompter => "Prompter",
         }
     }
 
@@ -91,11 +97,11 @@ impl AppId {
         match self {
             Self::Hub => Icon::AppHome,
             Self::Nav => Icon::AppNav,
-            Self::Reader => Icon::AppReader,
             Self::Music => Icon::AppMusic,
             Self::Settings => Icon::AppSettings,
             Self::Dashboard => Icon::AppHome,
             Self::Hosted => Icon::AppHome,
+            Self::Prompter => Icon::AppHome,
         }
     }
 }
@@ -109,10 +115,10 @@ pub struct AppCapabilities {
     /// apps opt in selectively as needed.
     pub imu_pointer: bool,
     /// Whether head orientation changes (`ImuMotion`) affect visual layout or scrolling
-    /// (e.g., Spatial Hub, Settings list, 3D Nav parallax, Reader head scroll).
+    /// (e.g., Spatial Hub, Settings list, 3D Nav parallax).
     pub uses_imu_spatial: bool,
     /// Whether the app currently has live continuous motion requiring periodic redraws
-    /// (e.g., 3D nav advancing, music playing lyrics, reader auto-scrolling).
+    /// (e.g., 3D nav advancing, music playing lyrics).
     /// Returning `false` allows the OS to gate GPU & display clocks to zero power!
     pub continuous_render: bool,
     /// Whether a quick downward nod gesture should be delivered as `NodConfirm`.
@@ -156,6 +162,11 @@ pub struct SystemSnapshot {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
+    /// The time is known. Until it is, all of the above is 0 and a clock shows "--:--".
+    pub clock_known: bool,
+    /// The next alarm within a day, and one that nobody answered, in minutes after midnight.
+    pub alarm_next: Option<u16>,
+    pub alarm_missed: Option<u16>,
 
     pub battery_left_pct: u8,
     pub battery_right_pct: u8,
@@ -208,8 +219,12 @@ pub struct SystemSnapshot {
     /// "Extra memory": its clock is kept on, for apps to use it. On as it comes.
     pub extra_memory: bool,
     /// How that stands: 0 off, 1 ready, 2 not now, 3 switched off by itself, 4 in use by the
-    /// trial's step 5, 16 and up not available (`io_local_hal::psram_keep::Keep::note`).
+    /// test from Lens's Maintenance, 16 and up not available (`io_local_hal::psram_keep::Keep::note`).
     pub extra_memory_note: u8,
+    /// There are coding agents to show: the phone's relay has the program that runs them. Off as
+    /// it comes, told by the phone and saved. Without it nothing leads to the dashboard's Agents
+    /// page. The app menu looks at it only as it opens.
+    pub agents: bool,
     /// Whether things move now: the setting, and Reduced whatever it says while the wearer
     /// walks or the battery is low. The shell keeps this; apps only read it.
     pub motion: io_local_ui::motion::MotionPolicy,
@@ -230,6 +245,8 @@ pub struct SystemSnapshot {
     /// Apps that move with the head hold still: a banner is on the display, or the display is
     /// only now coming on or changing apps. The shell keeps this; apps only read it.
     pub hold_still: bool,
+    /// The quick panel is open over the app. The shell keeps this; apps only read it.
+    pub panel_open: bool,
     /// The dashboard that is home: 0 the built-in one, else the slot of one made in Lens (1 to
     /// 8); which slots are full, a bit each; and the name of the one that is home.
     pub dashboard: u8,
@@ -243,12 +260,20 @@ pub struct SystemSnapshot {
     /// A copy of the picture is going to the phone (`io_local_protocol::mirror`): the shell puts
     /// a mark in the top right corner of whatever is shown.
     pub mirroring: bool,
+    /// When the phone's alerts show, and how long a look lasts. Set in Lens and saved.
+    pub alerts: io_local_protocol::alerts::AlertRules,
+    /// What the wearer is doing that alerts can be held for (`io_local_protocol::alerts::HOLD_*`,
+    /// but the mirror), put here just before a banner is given to the shell.
+    pub doing: u8,
     /// Milliseconds of the glasses' own clock, right at each input and each tick, however long
     /// the display's loop slept before it. It comes round again after 49 days.
     pub now_ms: u32,
     /// `now_ms` when the crown last moved before this input, whatever that did: a turn that
     /// woke the display or went to a panel never reaches the app.
     pub crown_moved_ms: Option<u32>,
+    /// The crown stood still before this click: it begins a turn. Only from a host whose crown
+    /// says so (`ShellInput::CrownTurnBegins`).
+    pub crown_new_turn: bool,
 
     /// Active ear-touch handoff projection state & hardware telemetry.
     pub handoff_active: bool,
@@ -283,6 +308,9 @@ impl Default for SystemSnapshot {
             hour: 18,
             minute: 47,
             second: 0,
+            clock_known: true,
+            alarm_next: None,
+            alarm_missed: None,
             battery_left_pct: 82,
             battery_right_pct: 80,
             phone_battery_pct: 74,
@@ -310,6 +338,7 @@ impl Default for SystemSnapshot {
             crown_level: 1,
             extra_memory: true,
             extra_memory_note: 0,
+            agents: false,
             motion: io_local_ui::motion::MotionPolicy::Full,
             speech_level: 0,
             compass_deg: None,
@@ -317,14 +346,18 @@ impl Default for SystemSnapshot {
             compass_set_up: false,
             launch_view: None,
             hold_still: false,
+            panel_open: false,
             dashboard: 0,
             dashboards: 0,
             dashboard_name: String::new(),
             words_above: 0,
             covered_px: 0,
             mirroring: false,
+            alerts: io_local_protocol::alerts::AlertRules::DEFAULT,
+            doing: 0,
             now_ms: 0,
             crown_moved_ms: None,
+            crown_new_turn: false,
             handoff_active: false,
             font_ready: false,
             fps_x10: 600,
@@ -394,6 +427,7 @@ impl SystemSnapshot {
 
     /// Hash fields that commonly appear in status bars / app headers for `DirtyTracker`.
     pub fn hash_clock_and_power(&self, h: &mut StateHasher) {
+        h.write_bool(self.clock_known);
         h.write_u8(self.hour);
         h.write_u8(self.minute);
         h.write_u8(self.day);
@@ -466,17 +500,14 @@ pub enum ShellCmd {
     UpdateSetting(SettingDelta),
     /// Push a playback control command to the phone (QQ Music / MediaSession).
     SendMusicControl(MusicControl),
-    /// Sync reading progress back to phone Bookshelf.
-    SendReaderProgress(ReaderProgress),
-    /// Request the next UTF-8 text chunk from phone Bookshelf.
-    RequestReaderChunk {
-        book_id: u32,
-        offset: u32,
-    },
     /// Tell the phone what the wearer did in the dashboard (mark done, reply, speak...).
     SendDashboardAction(DashboardAction),
     /// Tell the phone about the hosted app: opened, the crown, what is on the display.
     SendHosted(HostedReply),
+    /// Tell the phone where the teleprompter is.
+    SendPrompter(PrompterWhere),
+    /// Press one of the two buttons a notification has on the phone. `uid` is the phone's number for it.
+    PressNotification { uid: u32, positive: bool },
     /// Surface a brief top-level preview notification toast.
     ShowToast(NotificationToast),
     /// Update background Glance/Hub summary hint for Nav or Music.
@@ -510,6 +541,8 @@ pub enum DashboardActionKind {
     /// Answer what agent `index` is waiting on. `arg` is the number the phone gave what it asked
     /// (0-63) times four, plus the answer: 0 yes, 1 continue, 2 no, 3 stop.
     AgentApprove,
+    /// A to-do ticked off while the phone was away. `index`, `rev` and `arg` are the bytes of its tag.
+    TodoLate,
 }
 
 impl DashboardActionKind {
@@ -527,6 +560,7 @@ impl DashboardActionKind {
             Self::Translate => "translate",
             Self::Pause => "pause",
             Self::AgentApprove => "approve",
+            Self::TodoLate => "todoLate",
         }
     }
 }
@@ -601,6 +635,12 @@ pub trait IoLocalApp {
         false
     }
 
+    /// A long press while this app is the home screen, before [`Self::go_home`]: `true` if the
+    /// page in front has a use of its own for it, which it has then been put to.
+    fn held(&mut self) -> bool {
+        false
+    }
+
     /// Whether a press of the crown must wait until it is known that no second press follows
     /// (about a third of a second), rather than act at once. True for what cannot be taken
     /// back: something is sent, or done for good. An app that says nothing waits.
@@ -612,6 +652,12 @@ pub trait IoLocalApp {
     /// put things back as they were before it. The app is still the one on the display.
     /// Called only after a press for which [`Self::press_waits`] was false.
     fn undo_press(&mut self) {}
+
+    /// Whether two taps on the temple mark the moment now. Only for an app in which one tap does
+    /// nothing, for each of the two is delivered as a [`AppInput::TempleTap`] all the same.
+    fn takes_mark(&self) -> bool {
+        false
+    }
 
     /// Contribute visible app state into `hasher` so `DirtyTracker` skips redundant frames
     /// and sleeps GPU/display clocks whenever nothing on screen has changed.
@@ -640,6 +686,10 @@ pub trait AppRegistry {
     fn go_home(&mut self, _id: AppId, _sys: &SystemSnapshot, _cmds: &mut ShellCmdQueue) -> bool {
         false
     }
+    /// See [`IoLocalApp::held`].
+    fn held(&mut self, _id: AppId) -> bool {
+        false
+    }
     /// The longest the open app may be left before its next [`Self::tick`], in milliseconds,
     /// when it keeps time of its own with nothing moving on the display. `None`: any time.
     fn look_in_ms(&self, _id: AppId) -> Option<u32> {
@@ -651,6 +701,10 @@ pub trait AppRegistry {
     }
     /// See [`IoLocalApp::undo_press`].
     fn undo_press(&mut self, _id: AppId) {}
+    /// See [`IoLocalApp::takes_mark`].
+    fn takes_mark(&self, _id: AppId) -> bool {
+        false
+    }
     fn on_enter(&mut self, id: AppId, sys: &SystemSnapshot);
     fn on_exit(&mut self, id: AppId);
     fn on_input(
@@ -690,8 +744,10 @@ mod tests {
     fn app_id_roundtrips_and_metadata_valid() {
         for app in AppId::ALL {
             assert_eq!(AppId::from_u8(app.as_u8()), Some(app));
+            assert!((app.as_u8() as usize) < AppId::PLACES);
             assert!(!app.label().is_empty());
         }
+        assert_eq!(AppId::from_u8(2), None, "the Reader's, not used again");
         assert_eq!(AppId::from_u8(99), None);
     }
 

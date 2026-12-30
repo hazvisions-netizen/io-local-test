@@ -138,6 +138,14 @@ enum NavMap {
         return parts.map { GlassesWire.text($0.0, bytes: $0.1) }.joined(separator: GlassesWire.separator)
     }
 
+    /// The words beside the map while there is no route to follow from here: what is the matter,
+    /// and where the wearer was going, with a ring in place of an arrow. The map goes on moving, with
+    /// the old route on it.
+    static func offRoute(_ words: String, destination: String) -> String {
+        [("", 12), (words, 96), ("", 40), ("", 48), (destination.isEmpty ? "" : "to " + destination, 28), ("arrive", 10)]
+            .map { GlassesWire.text($0.0, bytes: $0.1) }.joined(separator: GlassesWire.separator)
+    }
+
     /// Telling walking from riding, from the phone's speed alone. On foot until a speed no
     /// walker reaches is seen; after that, in a vehicle until three minutes have passed without
     /// one (a car stands at lights, a walker does not do 20 km/h).

@@ -8,10 +8,8 @@ use critical_section::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use io_local_display::DistancePreset;
-use io_local_hal::ispi::RtcDateTime;
 use io_local_protocol::music::MusicControl;
 use io_local_protocol::notify::NotifyMessage;
-use io_local_protocol::reader::ReaderProgress;
 use io_local_protocol::system::{GlassesStatus, OwnSettings, SettingsSync, SystemMessage};
 use io_local_protocol::AppPayload;
 
@@ -21,6 +19,8 @@ use io_local_protocol::AppPayload;
 pub enum OsEvent {
     // --- Optical crown, button & hall inputs ---
     CrownRotate(i16),
+    /// The crown stood still before the turn that follows.
+    CrownTurnBegins,
     /// A short press has ended; another may follow.
     CrownFirstPress,
     /// None followed.
@@ -37,6 +37,8 @@ pub enum OsEvent {
     ShakeSleep,
     NodConfirm,
     TempleTap,
+    /// Too soon after the last to be a tap of its own, too late to be its rebound.
+    TempleTapAgain,
     ImuMotion {
         yaw_deg: f32,
         pitch_deg: f32,
@@ -51,12 +53,13 @@ pub enum OsEvent {
     SystemMsg(SystemMessage),
     NotifyMsg(NotifyMessage),
     AppMsg(AppPayload),
+    /// The phone has the mark by this name.
+    MarkTaken(u32),
     /// What the phone plays is another (`io_local_app_dashboard::playing`).
     NowPlaying,
 
-    // --- Periodic sensor & PMU RTC telemetry ---
+    // --- Periodic sensor telemetry ---
     TelemetryUpdate {
-        rtc: RtcDateTime,
         bat_l: u8,
         bat_r: u8,
         bat_mv: u16,
@@ -66,7 +69,8 @@ pub enum OsEvent {
     /// Smooth W1160 ambient auto-brightness hardware PWM (`24..=255`).
     /// Applied directly to `IV654DSF` reg `0x3E` with ZERO GPU/framebuffer redraws.
     AmbientBrightness(u8),
-    /// A timer on the dashboard has a new second to show.
+    /// A timer on the dashboard has a new second to show, or the time or an alarm is news
+    /// (`clock::tell` has it).
     TimerTick,
     /// A dashboard is being made in Lens and is to be seen: it comes to the front, with the display
     /// on, when that begins, and the display stays on while it is being changed.
@@ -78,18 +82,29 @@ pub enum OsEvent {
 pub enum BleOutbound {
     /// Something the wearer did in the dashboard (`0xF2`, kind 7).
     DashboardAction(io_local_app_sdk::DashboardAction),
+    /// A moment the wearer marked (`0xF2`, kind 7).
+    Mark(io_local_shell::mark::Mark),
     /// About the hosted app (`0xF1`, app tag `0x04`).
     Hosted(io_local_protocol::HostedReply),
     MusicControl(MusicControl),
-    ReaderProgress(ReaderProgress),
-    RequestReaderChunk { book_id: u32, offset: u32 },
     GlassesStatus(GlassesStatus),
     SettingsSync(SettingsSync),
     OwnSettings(OwnSettings),
+    /// How the alarms stand, as they do when it is sent.
+    Alarms,
+    /// The rules for alerts, sent with how far up the wearer looks now.
+    AlertRules(io_local_protocol::alerts::AlertRules),
+    /// A button of one of the phone's notifications, for the phone itself.
+    PressNotification { uid: u32, positive: bool },
     /// About dashboards made in Lens (`0xF1`, app tag `0x05`): how things stand, half of the
     /// slots; and what became of a message.
     Dashboards { part: u8 },
     DashboardAnswer(io_local_layout::link::Answer),
+    /// About the teleprompter (`0xF1`, app tag `0x07`): two scripts of its list, what became of a
+    /// message, and where the open one is.
+    PrompterScripts { part: u8 },
+    PrompterAnswer(io_local_app_prompter::desk::Answer),
+    PrompterWhere(io_local_protocol::PrompterWhere),
     /// The microphone stream has blocks the phone has not read (`0xF3`, kind 34); `head` is
     /// the number of the next block to be finished.
     AudioReady { head: u32 },

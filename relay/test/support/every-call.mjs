@@ -51,7 +51,10 @@ export function modelAnswer({ system, user, tools = [], web = false }) {
   if (system.startsWith("Turn the note into a reminder")) return { text: '{"title": "Send Sam the report", "due": "2026-03-13T09:00:00+00:00"}' };
   if (/silent meeting copilot/.test(system)) return { text: "Ask: who pays for the crane?" };
   if (/quietly listen to the wearer's day/.test(system)) return { text: "Remember: crane on Thursday at nine" };
-  if (/You write up meetings/.test(system)) return { text: "Pump and crane\n\n## Summary\nThe pump was ordered.\n\n## Decisions\nOrder it.\n\n## Action items\nNone recorded.\n\n## Open questions\nNone recorded." };
+  if (/You write up meetings/.test(system)) return { text: JSON.stringify({
+    title: "Pump and crane", point: [{ text: "The crane has to come on Thursday.", lines: [1] }], summary: [{ text: "Nobody has said who pays for it.", lines: [1] }, { text: "It rained.", lines: [] }],
+    decisions: [], tasks: [{ who: "Priya", task: "Book the crane", due: "Thursday", when: "2026-03-12T09:00", lines: [1] }], questions: [],
+  }) };
   if (system.startsWith("From a meeting write-up")) return { text: '```json\n{"todos": [{"title": "Pay the pump invoice", "due": null}]}\n```' };
   if (system.startsWith("You condense a coding agent")) return { text: "The tests pass." };
   if (/asked about their own past/.test(system)) return { text: "1,240 euros. (Tue 9:00 AM)" };

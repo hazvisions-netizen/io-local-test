@@ -250,6 +250,12 @@ test("a to-do ticked off on the glasses closes the promise it was", async () => 
   assert.deepEqual((await get("/api/nudges")).body.nudges, []);
 });
 
+test("the phone is told what was ticked off lately, to complete the same in Apple Reminders", async () => {
+  const { todos, done } = (await get("/api/todos")).body;
+  assert.ok(done.some((one) => one.title === "Return the projector we borrowed" && Date.parse(one.at) > Date.now() - 60000));
+  assert.ok(!todos.some((one) => one.title === "Return the projector we borrowed"));
+});
+
 test("before a meeting: what was kept about it and its people, three lines at most", async () => {
   const before = asked.length;
   const start = new Date(Date.now() + 600000).toISOString();

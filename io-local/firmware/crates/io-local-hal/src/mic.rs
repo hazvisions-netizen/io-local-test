@@ -39,45 +39,8 @@ pub const PDM_CLOCK_PAD: u8 = 0x42;
 pub const PDM_DATA_PAD: u8 = 0x43;
 pub const PDM_PAD_FUNCTION: u8 = 1;
 
-/// Which microphone the codec's one channel listens to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    /// The left microphone, as always.
-    Left,
-    /// The bone-conduction pickup in the frame, which hears the wearer's own voice (stock calls
-    /// it the VPU). Only ever opened for its ten-second test (`mic_vpu`).
-    Vpu,
-    /// Both at once, for the test that sets one beside the other (`mic_vpu2`): the left
-    /// microphone on ADC channel 0, exactly as when it is alone, and the bone-conduction
-    /// pickup on ADC channel 1. The FIFO then gives a word of each in turn.
-    Both,
-}
-
-/// The bits of codec word 0xC8 that say which digital microphone ADC channel 0 takes.
-pub const SOURCE_BITS: u32 = 0x7;
-
-impl Source {
-    /// The digital microphone ADC channel 0 takes. Stock run in emulation with its channel map
-    /// 0x1000 (the left microphone) writes 0 here, and with 0x20000 (the VPU alone) writes 5;
-    /// nothing else in the codec differs between the two.
-    pub const fn input(self) -> u32 {
-        match self {
-            Self::Left | Self::Both => 0,
-            Self::Vpu => 5,
-        }
-    }
-
-    /// The pad that carries this microphone's clock out. Its data comes in on the next pad.
-    /// Both get function 1 and no pulls, in stock as here.
-    pub const fn clock_pad(self) -> u8 {
-        match self {
-            Self::Left | Self::Both => PDM_CLOCK_PAD,
-            Self::Vpu => VPU_CLOCK_PAD,
-        }
-    }
-}
-
-/// The bone-conduction pickup's clock pad; its data pad is the next.
+/// The bone-conduction pickup's clock pad (stock calls the pickup the VPU); its data pad is the
+/// next. Used only while it is open beside the left microphone (`two`, `mic_wearer`).
 pub const VPU_CLOCK_PAD: u8 = 0x46;
 /// The clock pad of a microphone these glasses do not listen to. With two microphones open
 /// stock makes it a plain input with its pull-up on (function 0; bit 4 of the pull-up word
@@ -159,58 +122,6 @@ pub mod two {
         M(0x0C4, 0x00000001, 0x00000000),
     ];
 
-    /// The field of an ADC channel's word (0x084 for channel 0, 0x088 for channel 1) that is
-    /// its digital gain: bits 10 to 29, a number with twelve bits after the point (0x1000 is
-    /// times one).
-    pub const GAIN_FIELD: u32 = 0x3FFF_FC00;
-    /// 12 dB in that field, as stock works it out. Stock's table of microphones (file offset
-    /// 0x1ea049) gives both of these volume 7; its table of volumes (0x260a69) makes 7 12 dB;
-    /// its own dB-to-ratio routine (0x2feba8, run in emulation with 12.0) gives 3.9810719;
-    /// times 4096 with the fraction dropped is 16,306 = 0x3FB2; and 0x3FB2 << 10 is this.
-    pub const GAIN_12_DB: u32 = 0x00FE_C800;
-    /// The bits of word 0x0B4 that make channels 0 and 1 take a new gain: stock clears a
-    /// channel's bit, waits 2 us and sets it (its writer at file offset 0x2fea24).
-    pub const GAIN_LATCH: [u32; 2] = [0x0040_0000, 0x0080_0000];
-    /// The three words the gain touches, as offsets in the codec: the two channels' words
-    /// and the word with the latch bits.
-    pub const GAIN_WORDS: [u32; 3] = [0x084, 0x088, 0x0B4];
-
-    /// Stock's steps for giving each channel a gain, one channel at a time as stock does
-    /// (`hal_codec_set_chan_vol`, file offset 0x2fed80, once for each microphone).
-    fn gain_steps(fields: [u32; 2]) -> [Op; 8] {
-        let channel = |at: usize| {
-            [M(GAIN_WORDS[at] as u16, GAIN_FIELD, fields[at] & GAIN_FIELD), M(0x0B4, GAIN_LATCH[at], 0), Us(2), M(0x0B4, 0, GAIN_LATCH[at])]
-        };
-        let (left, other) = (channel(0), channel(1));
-        [left[0], left[1], left[2], left[3], other[0], other[1], other[2], other[3]]
-    }
-
-    /// The three words as they stand, or `None` if one does not answer.
-    pub fn gain_read(bus: &mut impl super::Bus) -> Option<[u32; 3]> {
-        Some([
-            bus.read(super::CODEC + GAIN_WORDS[0])?,
-            bus.read(super::CODEC + GAIN_WORDS[1])?,
-            bus.read(super::CODEC + GAIN_WORDS[2])?,
-        ])
-    }
-
-    /// Give both channels stock's 12 dB. Returns the three words as they were and as they
-    /// are now; `None`, with nothing written, if one of them does not answer.
-    pub fn gain_on(bus: &mut impl super::Bus) -> Option<([u32; 3], [u32; 3])> {
-        let before = gain_read(bus)?;
-        super::run(bus, &gain_steps([GAIN_12_DB; 2])).ok()?;
-        Some((before, gain_read(bus)?))
-    }
-
-    /// Put the gains back to what `before` says they were, by the same steps, and then the
-    /// latch bits themselves. Returns the three words as they are after it.
-    pub fn gain_back(bus: &mut impl super::Bus, before: &[u32; 3]) -> Option<[u32; 3]> {
-        let both = GAIN_LATCH[0] | GAIN_LATCH[1];
-        super::run(bus, &gain_steps([before[0], before[1]])).ok()?;
-        super::run(bus, &[M(0x0B4, both, before[2] & both)]).ok()?;
-        gain_read(bus)
-    }
-
     /// Not stock's: the fields the second channel set, put back to what they are for the
     /// left microphone alone, once the stream is stopped. The codec loses its words with its
     /// power at the close in any case; this is so that nothing rests on that.
@@ -221,19 +132,6 @@ pub mod two {
         W(0x7C4, 0x00000000),
         M(0x088, 0x00000060, 0x00000000),
     ];
-}
-
-/// Stock's capture setup (`ops::SETUP`) for a microphone: the same steps in the same order,
-/// with the one field that names the microphone set for it. For the left microphone that is
-/// the list as it stands.
-pub fn setup_for(bus: &mut impl Bus, source: Source) -> Result<u32, Stopped> {
-    if source == Source::Both {
-        return run(bus, two::SETUP);
-    }
-    run_mapped(bus, ops::SETUP, |step| match step {
-        Op::M(0x0C8, SOURCE_BITS, _) => Op::M(0x0C8, SOURCE_BITS, source.input()),
-        other => other,
-    })
 }
 
 /// The pin that switches the microphones' regulator on. Stock's board start-up (fo 0x7ca4b0)
@@ -454,16 +352,11 @@ pub struct Stopped {
 /// Make the steps in order. A word is read before it is written, always: one that does not
 /// answer stops the run there, with nothing written to it. Returns how many words were written.
 pub fn run(bus: &mut impl Bus, steps: &[Op]) -> Result<u32, Stopped> {
-    run_mapped(bus, steps, |step| step)
-}
-
-/// As `run`, with each step passed through `map` first.
-fn run_mapped(bus: &mut impl Bus, steps: &[Op], map: impl Fn(Op) -> Op) -> Result<u32, Stopped> {
     let mut written = 0u32;
     let mut at = 0usize;
     while at < steps.len() {
         let stopped = |addr: u32| Stopped { step: at as u16, addr };
-        match map(steps[at]) {
+        match steps[at] {
             Op::W(offset, value) => {
                 let addr = CODEC + offset as u32;
                 bus.read(addr).ok_or(stopped(addr))?;
@@ -637,13 +530,15 @@ pub struct Journal {
     /// The microphone regulator's pin was changed; how it was before, as `PinBefore::pack` packs it.
     pub supply_pin: Option<u8>,
     /// A second pickup's pads were changed: the clock pad (0x44 or 0x46; the data pad is the
-    /// next) and how both were before, as `pads_pack` packs them. The bone-conduction
-    /// microphone's test sets this for its ten seconds (pads 0x46 and 0x47); so did the
-    /// two-microphone test of an older build, whose note is still read and put back.
+    /// next) and how both were before, as `pads_pack` packs them. Set, with `park`, while the
+    /// bone-conduction pickup is open beside the left microphone (and by the tests of older builds).
     pub pads2: Option<(u8, u16)>,
-    /// The pad parked while two microphones are open (`PARKED_PAD`) was changed: its function
+    /// The pad parked while two microphones were open (`PARKED_PAD`) was changed: its function
     /// and pulls before, as `park_pack` packs them.
     pub park: Option<u8>,
+    /// The sound is collected in blocks: the DMA unit and the words that say who asks on its lines
+    /// were changed. How they were is in the note beside this one (`mic_blocks::Before`).
+    pub blocks: bool,
 }
 
 /// A pad's function and pulls in six bits: the function, then pull-up, then pull-down.
@@ -710,6 +605,7 @@ impl Journal {
             && self.pads.is_none()
             && self.pads2.is_none()
             && self.park.is_none()
+            && !self.blocks
             && self.supply_pin.is_none()
             && self.spi.iter().all(|slot| slot.is_none())
     }
@@ -719,6 +615,8 @@ impl Journal {
         words[0] = JOURNAL_MAGIC;
         words[1] = (self.gate as u32)
             | ((self.pads.is_some() as u32) << 1)
+            // Always zero before there was such a thing: an earlier build's journal has none.
+            | ((self.blocks as u32) << 2)
             | ((self.tries as u32) << 8)
             | ((self.pads.unwrap_or(0) as u32) << 16);
         for (i, slot) in self.spi.iter().enumerate() {
@@ -757,6 +655,7 @@ impl Journal {
             pads2: (words[8] & 0x8000_0000 != 0)
                 .then_some((if words[8] & 0x4000_0000 != 0 { 0x46 } else { 0x44 }, ((words[8] >> 16) & 0xFFF) as u16)),
             park: (words[8] & 0x200 != 0).then_some(((words[8] >> 10) & 0x3F) as u8),
+            blocks: words[1] & 4 != 0,
         };
         for i in 0..3 {
             let (a, b) = (words[2 + 2 * i], words[3 + 2 * i]);
@@ -1264,72 +1163,6 @@ mod tests {
         }
     }
 
-    /// Every word written from the gate to a running stream, for one microphone.
-    fn writes_to_running(source: Source) -> Words {
-        let mut bus = Words::after_gate();
-        run(&mut bus, ops::OPEN).unwrap();
-        setup_for(&mut bus, source).unwrap();
-        run(&mut bus, ops::START_A).unwrap();
-        run(&mut bus, ops::START_B).unwrap();
-        bus
-    }
-
-    #[test]
-    fn the_left_microphone_is_set_up_by_the_list_as_it_stands() {
-        let mut plain = Words::after_gate();
-        let mut left = Words::after_gate();
-        assert_eq!(run(&mut plain, ops::SETUP), setup_for(&mut left, Source::Left));
-        assert_eq!(plain.writes, left.writes);
-        assert_eq!(Source::Left.input(), 0);
-        assert_eq!((Source::Left.clock_pad(), Source::Left.clock_pad() + 1), (PDM_CLOCK_PAD, PDM_DATA_PAD));
-        // One step names the microphone, and it is the first, as in stock.
-        let naming: Vec<usize> = ops::SETUP
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| matches!(step, Op::M(0x0C8, SOURCE_BITS, _)))
-            .map(|(at, _)| at)
-            .collect();
-        assert_eq!(naming, [0]);
-        assert_eq!(ops::SETUP[0], Op::M(0x0C8, SOURCE_BITS, 0));
-    }
-
-    #[test]
-    fn the_bone_conduction_microphone_differs_in_one_field_of_one_word() {
-        // Stock's own two runs in emulation (channel maps 0x1000 and 0x20000) write the same
-        // codec words in the same order, but for word 0xC8: 0 then 2AA80000 for the left
-        // microphone, 5 then 2AA80005 for the VPU.
-        let (left, vpu) = (writes_to_running(Source::Left), writes_to_running(Source::Vpu));
-        assert_eq!(left.writes.len(), vpu.writes.len());
-        let mut differing = Vec::new();
-        for (a, b) in left.writes.iter().zip(&vpu.writes) {
-            assert_eq!(a.0, b.0, "the same words in the same order");
-            if a.1 != b.1 {
-                differing.push((a.0, a.1, b.1));
-            }
-        }
-        assert_eq!(differing, [(CODEC + 0x0C8, 0, 5), (CODEC + 0x0C8, 0x2AA8_0000, 0x2AA8_0005)]);
-        assert_eq!(vpu.word(CODEC + 0x0C4), 0x0218_0A49, "the clock word is the left microphone's");
-        assert_eq!((Source::Vpu.clock_pad(), Source::Vpu.clock_pad() + 1), (0x46, 0x47));
-
-        // A failed step says which step of the list it was, as `run` does.
-        let mut bus = Words::after_gate();
-        bus.missing.push(CODEC + 0x744);
-        assert_eq!(setup_for(&mut bus, Source::Vpu).unwrap_err(), Stopped { step: 2, addr: CODEC + 0x744 });
-
-        // Stopped and closed by the same lists, nothing is left running, and the next setup
-        // for the left microphone puts the field back to 0 whatever it held.
-        let mut bus = vpu;
-        for steps in [ops::STOP_A, ops::STOP_B, ops::CLOSE] {
-            run(&mut bus, steps).unwrap();
-        }
-        assert_eq!(bus.word(CODEC + 0x0C4) & 1, 0);
-        assert_eq!(bus.word(CODEC + 0x700), 0);
-        setup_for(&mut bus, Source::Left).unwrap();
-        assert_eq!(bus.word(CODEC + 0x0C8) & SOURCE_BITS, 0);
-        run(&mut bus, ops::START_A).unwrap();
-        assert_eq!(bus.word(CODEC + 0x0C8), 0x2AA8_0000);
-    }
-
     /// Stock's own writes to the codec for both microphones (its channel map 0x21000, run in
     /// emulation from the words the glasses read after the gate): the setup, then the start
     /// less the DMA threshold and request, which the timer's start leaves out.
@@ -1356,7 +1189,7 @@ mod tests {
         let mut bus = Words::after_gate();
         run(&mut bus, ops::OPEN).unwrap();
         let from = bus.writes.len();
-        setup_for(&mut bus, Source::Both).unwrap();
+        run(&mut bus, two::SETUP).unwrap();
         run(&mut bus, ops::START_A).unwrap();
         run(&mut bus, two::START_B).unwrap();
         run(&mut bus, two::STOP_A).unwrap();
@@ -1412,15 +1245,13 @@ mod tests {
         start.remove(pauses[1]);
         assert_eq!(start, ops::START_B);
         assert_eq!(less(two::STOP_A, &[Op::M(0x780, 2, 0)], &[]), ops::STOP_A);
-        // The left microphone is channel 0 with both open, as alone.
-        assert_eq!((Source::Both.input(), Source::Both.clock_pad()), (0, PDM_CLOCK_PAD));
     }
 
     #[test]
     fn after_both_microphones_the_left_one_opens_as_it_always_does() {
         let mut bus = Words::after_gate();
         run(&mut bus, ops::OPEN).unwrap();
-        setup_for(&mut bus, Source::Both).unwrap();
+        run(&mut bus, two::SETUP).unwrap();
         for steps in [ops::START_A, two::START_B, two::STOP_A, ops::STOP_B, two::BACK] {
             run(&mut bus, steps).unwrap();
         }
@@ -1444,42 +1275,6 @@ mod tests {
         assert_eq!(bus.word(CODEC + 0x0C4), 0x0218_0A49);
         assert_eq!(bus.word(CODEC + 0x7C0), 0x0031_0000);
         assert_eq!(bus.word(CODEC + 0x700), 3);
-    }
-
-    #[test]
-    fn the_gain_is_stocks_12_db_latched_a_channel_at_a_time_and_goes_back_as_it_was() {
-        // 12 dB is a ratio of 3.981; twelve bits after the point, the fraction dropped.
-        assert_eq!(two::GAIN_12_DB, ((3.981_071_9_f64 * 4096.0) as u32) << 10);
-        assert_eq!(two::GAIN_12_DB & !two::GAIN_FIELD, 0);
-        for (left, other, latch) in [(0x0000_0260u32, 0x0000_0260u32, 0x3020_0000u32), (0x0040_0260, 0x0123_4660, 0x30E0_0000), (0xC000_03FF, 0, 0x0040_0000)] {
-            let mut bus = Words::after_gate();
-            for (offset, value) in [(0x084, left), (0x088, other), (0x0B4, latch)] {
-                bus.held.insert(CODEC + offset, value);
-            }
-            let (from, waited) = (bus.writes.len(), bus.waited_us);
-            let (before, during) = two::gain_on(&mut bus).unwrap();
-            assert_eq!(before, [left, other, latch]);
-            // Only the gain field changes in a channel's word; both latch bits end up set.
-            assert_eq!(during, [(left & !two::GAIN_FIELD) | 0x00FE_C800, (other & !two::GAIN_FIELD) | 0x00FE_C800, latch | 0x00C0_0000]);
-            // Stock's order: the word, its latch bit down, 2 us, the bit up; channel 0, then 1.
-            let wrote: Vec<(u32, u32)> = bus.writes[from..].iter().map(|(addr, value)| (addr - CODEC, *value)).collect();
-            let down0 = latch & !0x0040_0000;
-            let up0 = latch | 0x0040_0000;
-            assert_eq!(
-                wrote,
-                [(0x084, during[0]), (0x0B4, down0), (0x0B4, up0), (0x088, during[1]), (0x0B4, up0 & !0x0080_0000), (0x0B4, up0 | 0x0080_0000)]
-            );
-            assert_eq!(bus.waited_us - waited, 4);
-            // A word that does not answer: nothing is written at all.
-            let mut deaf = Words::after_gate();
-            deaf.missing.push(CODEC + 0x0B4);
-            assert!(two::gain_on(&mut deaf).is_none() && deaf.writes.is_empty());
-            // And back: every bit of all three words as it was found.
-            assert_eq!(two::gain_back(&mut bus, &before), Some(before));
-            assert_eq!([bus.word(CODEC + 0x084), bus.word(CODEC + 0x088), bus.word(CODEC + 0x0B4)], [left, other, latch]);
-            // Nothing but those three words was written.
-            assert!(bus.writes[from..].iter().all(|(addr, _)| two::GAIN_WORDS.contains(&(addr - CODEC))));
-        }
     }
 
     #[test]

@@ -74,8 +74,8 @@ final class LiveMicrophone: @unchecked Sendable {
     }
 
     /// A moment of sound, about 40 ms of it: the room's level is followed at that pace. `own`
-    /// is whether the wearer was speaking in each 20 ms of it, where the glasses said.
-    func add(_ chunk: [Int16], own: [Bool]? = nil) {
+    /// is whose each 20 ms of it was, where the glasses said (`GlassesAudio.mark`).
+    func add(_ chunk: [Int16], own: [UInt8]? = nil) {
         var sum = 0.0
         for sample in chunk { sum += Double(sample) * Double(sample) }
         let level = Float(10 * log10(max(sum / Double(max(chunk.count, 1)), 1) / (32768.0 * 32768.0)))
@@ -104,12 +104,12 @@ final class LiveMicrophone: @unchecked Sendable {
     }
 
     /// Called with the lock held.
-    private func keep(_ chunk: [Int16], speaking: Bool, own marks: [Bool]?) {
+    private func keep(_ chunk: [Int16], speaking: Bool, own marks: [UInt8]?) {
         // Whose each sample is goes beside it, and is cut at the front as the samples are.
         if !whole {
             for at in 0..<chunk.count {
                 let frame = at / GlassesAudio.frameSamples
-                own.append(marks.map { frame < $0.count && $0[frame] ? GlassesAudio.ownYes : GlassesAudio.ownNo } ?? GlassesAudio.ownUnknown)
+                own.append(marks.map { frame < $0.count ? $0[frame] : GlassesAudio.ownNo } ?? GlassesAudio.ownUnknown)
             }
         }
         defer {

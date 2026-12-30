@@ -5,18 +5,24 @@
 //! Once in each start, and only when [`Conditions`] allow it, the registers are looked at, the clock
 //! is taken and six words are tried ([`super::psram_trial::six_words`]). A register or a word
 //! that is not as expected ends it until the next start. A read that never ends hangs the
-//! glasses, and no watchdog helps; so before the first touch the saved setting is made
-//! [`TRYING`], and a start that finds it so switches the setting off and tries nothing.
+//! glasses, and no watchdog helps; so before anything of the memory is looked at the saved setting
+//! is made [`TRYING`], and it stays so until the clock has been held for a minute
+//! ([`STEADY_AFTER_MS`]). A start that finds it so switches the setting off and tries nothing.
+//! While it is so a crash starts io-local again and not stock ([`Side::blame`]): [`check`] has the
+//! order.
 
-use crate::psram_trial::{Conditions, Step, Trial, Values, Why};
+use crate::psram_trial::{Conditions, Trial, Values, Why};
 
 /// The saved setting, one byte.
 pub const OFF: u8 = 0;
 pub const ON: u8 = 1;
-/// On, and the six words are being tried: found at a start, that never came to an end.
+/// On, and being tried: found at a start, the glasses stopped during that or in the minute after.
 pub const TRYING: u8 = 2;
 /// Off, switched off by a start that found [`TRYING`].
 pub const CUT: u8 = 3;
+
+/// How long the clock is held after the six words before the setting is trusted.
+pub const STEADY_AFTER_MS: u64 = 60_000;
 
 /// Held no longer below this.
 pub const DROP_BATTERY_PCT: u8 = 10;
@@ -37,6 +43,45 @@ pub fn as_tested(values: &Values) -> Result<(), Why> {
         Some([Some(first), .., Some(last)]) if (first, last) == AS_SEEN => Ok(()),
         _ => Err(Why::NotSetUp),
     }
+}
+
+/// What [`check`] does on the glasses.
+#[allow(async_fn_in_trait)]
+pub trait Side {
+    /// Save [`TRYING`]. Whether the storage chip gives it back.
+    fn mark(&mut self) -> bool;
+    /// Save the setting again in its place, unless the wearer has changed it meanwhile.
+    fn unmark(&mut self);
+    /// Whether a crash from here on is put down to the memory, and starts io-local.
+    fn blame(&mut self, on: bool);
+    /// Look at the registers, and hold the clock if they are right.
+    fn take(&mut self) -> Result<(), Why>;
+    /// The six words. `false`: not touched, for something that passes.
+    async fn words(&mut self) -> Result<bool, Why>;
+}
+
+/// The check: the note first, and nothing of the memory is read, held or touched without it.
+/// `Ok(true)`: passed. The note then stays, and [`steady`] takes it away.
+pub async fn check(side: &mut impl Side) -> Result<bool, Why> {
+    if !side.mark() {
+        return Err(Why::NoMark);
+    }
+    side.blame(true);
+    let result = match side.take() {
+        Ok(()) => side.words().await,
+        Err(why) => Err(why),
+    };
+    if result != Ok(true) {
+        steady(side);
+    }
+    result
+}
+
+/// It is over, or has been held for [`STEADY_AFTER_MS`]: a restart from here on says nothing
+/// against it. The note goes last, so that a crash never finds blame without a note.
+pub fn steady(side: &mut impl Side) {
+    side.blame(false);
+    side.unmark();
 }
 
 /// How things stand at one look.
@@ -123,16 +168,15 @@ impl Keep {
 
     /// At every round of the sensors, and whenever something it depends on has changed.
     pub fn look(&mut self, around: &Around, trial: &Trial) -> Act {
-        // Steps 1 and 5 of the trial need to see the clock go off.
-        let aside = trial.going() == Some(Step::Read) || trial.parted();
         if self.held {
-            if self.on && self.failed.is_none() && !aside && around.allows(DROP_BATTERY_PCT) {
+            // The test needs to see the clock go off.
+            if self.on && self.failed.is_none() && !trial.parted() && around.allows(DROP_BATTERY_PCT) {
                 return Act::Nothing;
             }
             self.held = false;
             return Act::Drop;
         }
-        if !self.on || self.failed.is_some() || self.checking || trial.going().is_some() {
+        if !self.on || self.failed.is_some() || self.checking || trial.going() {
             return Act::Nothing;
         }
         if self.checked {
@@ -193,6 +237,13 @@ impl Keep {
         (self.failed, self.checking, self.checked, self.held) = (Some(why), false, false, false);
     }
 
+    /// The storage chip can be written from now on: what failed only for want of that may begin.
+    pub fn storage_ready(&mut self) {
+        if self.failed == Some(Why::NoMark) {
+            self.failed = None;
+        }
+    }
+
     pub const fn checking(&self) -> bool {
         self.checking
     }
@@ -219,6 +270,7 @@ impl Keep {
 mod tests {
     extern crate std;
     use super::*;
+    use core::future::Future;
     use crate::psram_trial::{AON, CMU, CONTROLLER, LEAST_BATTERY_PCT, Outcome, PSC, QUIET_MS};
 
     const FINE: Around = Around {
@@ -363,6 +415,111 @@ mod tests {
         assert_eq!(keep.look(&FINE, &trial), Act::Nothing);
     }
 
+    /// The glasses as [`check`] sees them: what they are asked, in order, and where they stop.
+    struct Glasses {
+        saved: u8,
+        stores: bool,
+        blamed: bool,
+        registers: Result<(), Why>,
+        words: Result<bool, Why>,
+        did: std::vec::Vec<&'static str>,
+    }
+
+    impl Glasses {
+        fn new() -> Self {
+            Self { saved: ON, stores: true, blamed: false, registers: Ok(()), words: Ok(true), did: std::vec![] }
+        }
+        /// Wherever the memory is looked at, a crash costs no more than the setting.
+        fn near_it(&mut self, what: &'static str) {
+            assert!(self.blamed && self.saved == TRYING, "{what} without the note");
+            self.did.push(what);
+        }
+    }
+
+    impl Side for Glasses {
+        fn mark(&mut self) -> bool {
+            self.did.push("mark");
+            if self.stores {
+                self.saved = TRYING;
+            }
+            self.stores
+        }
+        fn unmark(&mut self) {
+            assert!(!self.blamed, "a crash here would start io-local with nothing to say why");
+            self.did.push("unmark");
+            self.saved = ON;
+        }
+        fn blame(&mut self, on: bool) {
+            assert!(!on || self.saved == TRYING, "blamed with no note");
+            self.blamed = on;
+        }
+        fn take(&mut self) -> Result<(), Why> {
+            self.near_it("take");
+            self.registers
+        }
+        async fn words(&mut self) -> Result<bool, Why> {
+            self.near_it("words");
+            self.words
+        }
+    }
+
+    fn checked(glasses: &mut Glasses) -> Result<bool, Why> {
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        match core::pin::pin!(check(glasses)).poll(&mut context) {
+            core::task::Poll::Ready(result) => result,
+            core::task::Poll::Pending => panic!("nothing waits here"),
+        }
+    }
+
+    #[test]
+    fn the_memory_is_looked_at_only_with_the_note_saved_which_stays_until_it_has_been_steady() {
+        let mut glasses = Glasses::new();
+        assert_eq!(checked(&mut glasses), Ok(true));
+        assert_eq!(glasses.did, ["mark", "take", "words"]);
+        // A crash in the minute after: io-local starts, and leaves the memory alone.
+        assert!(glasses.blamed);
+        let mut next = Keep::new();
+        assert!(next.start(Some(glasses.saved)) && !next.on());
+        // None in that minute: the next start tries it as before.
+        steady(&mut glasses);
+        assert!(!glasses.blamed);
+        assert!(!next.start(Some(glasses.saved)) && next.on());
+    }
+
+    #[test]
+    fn a_check_that_fails_or_is_put_off_takes_its_note_back_and_without_one_nothing_is_done() {
+        for (registers, words, did) in [
+            (Err(Why::NotSetUp), Ok(true), &["mark", "take", "unmark"][..]),
+            (Err(Why::Unclocked), Ok(true), &["mark", "take", "unmark"]),
+            (Ok(()), Err(Why::Word), &["mark", "take", "words", "unmark"]),
+            (Ok(()), Ok(false), &["mark", "take", "words", "unmark"]),
+        ] {
+            let mut glasses = Glasses { registers, words, ..Glasses::new() };
+            assert_eq!(checked(&mut glasses), registers.and(words));
+            assert_eq!(glasses.did, did);
+            assert!(!glasses.blamed && glasses.saved == ON);
+        }
+        let mut glasses = Glasses { stores: false, ..Glasses::new() };
+        assert_eq!(checked(&mut glasses), Err(Why::NoMark));
+        assert_eq!(glasses.did, ["mark"]);
+        assert!(!glasses.blamed);
+    }
+
+    #[test]
+    fn a_check_with_nowhere_to_save_its_note_begins_once_there_is() {
+        let mut keep = Keep::new();
+        keep.start(None);
+        assert_eq!(keep.look(&FINE, &Trial::new()), Act::Check);
+        keep.fail(Why::NoMark);
+        assert_eq!(keep.look(&FINE, &Trial::new()), Act::Nothing);
+        keep.storage_ready();
+        assert_eq!(keep.look(&FINE, &Trial::new()), Act::Check);
+        // Nothing else is forgiven by it.
+        keep.fail(Why::Word);
+        keep.storage_ready();
+        assert_eq!((keep.look(&FINE, &Trial::new()), keep.note()), (Act::Nothing, 16 + Why::Word as u8));
+    }
+
     #[test]
     fn it_is_let_go_for_each_reason_and_taken_again_after() {
         let trial = Trial::new();
@@ -406,30 +563,21 @@ mod tests {
     }
 
     #[test]
-    fn it_steps_aside_for_the_trial_where_the_clock_has_to_go_off() {
+    fn it_steps_aside_for_the_test_where_the_clock_has_to_go_off() {
         let mut keep = ready();
         let mut trial = Trial::new();
-        trial.ask(Step::Read, &FINE.now).unwrap();
+        // Held while the pattern is written, let go for the wait.
+        trial.ask(&Conditions { kept: true, ..FINE.now }).unwrap();
+        assert_eq!(keep.look(&FINE, &trial), Act::Nothing);
+        trial.part(false);
         assert_eq!(keep.look(&FINE, &trial), Act::Drop);
+        trial.part(true);
         assert_eq!(keep.look(&FINE, &trial), Act::Nothing);
-        trial.finish(Step::Read, Outcome::Passed);
-        assert_eq!(keep.look(&FINE, &trial), Act::Take);
-        keep.take();
-        // Its own hold is no matter; a check does not begin beside a step.
-        trial.ask(Step::Hold, &FINE.now).unwrap();
-        assert_eq!(keep.look(&FINE, &trial), Act::Nothing);
+        // A check does not begin beside it.
         let mut fresh = Keep::new();
         fresh.start(None);
         assert_eq!(fresh.look(&FINE, &trial), Act::Nothing);
-        trial.finish(Step::Hold, Outcome::Passed);
-        // Step 5: held while the pattern is written, let go for the wait.
-        trial.ask(Step::Retain, &Conditions { kept: true, ..FINE.now }).unwrap();
-        assert_eq!(keep.look(&FINE, &trial), Act::Nothing);
-        trial.part(Some(false));
-        assert_eq!(keep.look(&FINE, &trial), Act::Drop);
-        trial.part(Some(true));
-        assert_eq!(keep.look(&FINE, &trial), Act::Nothing);
-        trial.finish(Step::Retain, Outcome::Passed);
+        trial.finish(Outcome::Passed);
         assert_eq!(keep.look(&FINE, &trial), Act::Take);
     }
 

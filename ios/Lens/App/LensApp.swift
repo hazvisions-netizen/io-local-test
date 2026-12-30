@@ -3,27 +3,60 @@ import UIKit
 
 @main
 struct LensApp: App {
+    @UIApplicationDelegateAdaptor(LensLaunch.self) private var launch
     @State private var trouble: Bool
 
     init() {
         Crumbs.begin()
         // Before anything asks whether to listen: a phone that was listening goes on as it was.
         ListeningConsent.settle()
+        RelayAddress.sort()
         _trouble = State(initialValue: Crumbs.endedWhileOpening)
         Theme.install()
-        LinkJournal.keep(at: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("link-journal.txt"))
-        LinkJournal.deliver = { text in try? await Relay.current?.savePhoneLog(Data(text.utf8)) }
-        LinkJournal.note("Lens started")
+        LinkJournal.keep(at: Self.journal)
+        Self.keepPrivate()
+        LinkJournal.deliver { await Relay.current?.sendJournal($0) }
+        // Before iOS hands over a Stop or Snooze pressed on an alarm, which can be what started Lens.
+        AlarmNotices.shared.install()
         // iOS starts Lens again in the background when the glasses answer after it had to end
         // Lens. No screen comes up then, so what the first screen starts is started from here.
         // Not after an opening that went wrong: nothing is started then until it is asked for.
         if !Crumbs.endedWhileOpening {
             BluetoothCentral.restored = { Task { @MainActor in await LensApp.open() } }
+            NotificationCenter.default.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { LensApp.unlocked() }
+            }
+        } else {
+            // Nobody else would tell the wearer that their glasses are not looked for.
+            LostGlasses.shared.down()
         }
         // The central is made now so that iOS can hand back what it kept; only with the link
         // switched on, since making it is what asks for leave to use Bluetooth.
         if GlassesLink.shared.enabled { BluetoothCentral.shared.wake() }
         Crumbs.mark("set up")
+    }
+
+    private static let journal = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("link-journal.txt")
+
+    /// The iPhone was unlocked. Started by iOS before the first unlock, Lens could read neither its settings nor its files:
+    /// what waited for that starts now. At any later unlock all of it is running, and nothing happens.
+    private static func unlocked() {
+        LinkJournal.keep(at: journal)
+        keepPrivate()
+        guard GlassesLink.shared.enabled else { return }
+        BluetoothCentral.shared.wake()
+        guard opened else {
+            Task { await open() }
+            return
+        }
+        GlassesLink.shared.start()
+        ProactiveCards.shared.follow()
+    }
+
+    /// What an older Lens left where iPhone backups take it is out of them from now on.
+    private static func keepPrivate() {
+        KeptFolder.keepAllOut()
+        _ = try? DayTitles.shared.now()
     }
 
     private static var opened = false
@@ -34,16 +67,22 @@ struct LensApp: App {
     static func open() async {
         guard !opened else { return }
         opened = true
-        Crumbs.mark("first screen up; reminders")
+        // The glasses first: in the background there may be time for little else, and reminders can
+        // take twenty seconds when the relay does not answer.
+        Crumbs.mark("first screen up; glasses link")
+        RelayRoute.shared.start()
+        GlassesLink.shared.start()
+        Crumbs.mark("reminders")
         await RemindersBridge.shared.sync()
         Crumbs.mark("dashboard feed")
         DashboardFeed.shared.start()
-        Crumbs.mark("glasses link")
-        GlassesLink.shared.start()
+        DayKeeper.shared.start()
         // A pause set before Lens was last closed still runs, and ends on time.
         _ = ListeningPause.shared
         // So do timers: the ones still running are counted on, the rest forgotten.
         _ = Timers.shared
+        // The alarms' notifications are laid out again, in case iOS lost them.
+        WakeAlarms.shared.open()
         // What wakes it, told to the desktop.
         WakePhrase.shared.start()
         // The morning briefing, the nudge and the card before a meeting.
@@ -52,6 +91,7 @@ struct LensApp: App {
         await PhoneMicrophone.shared.hold()
         // Listening that was on stays on across a restart or an update of Lens.
         ProactiveCards.shared.follow()
+        PhoneMeetings.shared.resume()
         MeetingRecorder.shared.keepListening()
         Crumbs.mark("opened")
         if UIApplication.shared.applicationState == .background { Crumbs.settled("opened in the background") }
@@ -118,13 +158,7 @@ struct RootView: View {
                 .tabItem { Label("Drive", systemImage: "car") }
                 .tag(Tab.drive)
             // Made afresh when the first relay address is saved, so that they load.
-            Group {
-                if alone {
-                    NeedsRelayView(title: "Memory", symbol: "calendar", words: "On this phone alone Lens keeps nothing of what is said, so there is nothing to look back at. With your own relay each day and each meeting is written up here.")
-                } else {
-                    MemoryView().id(relayAddress.isEmpty)
-                }
-            }
+            MemoryView().id("\(relayAddress.isEmpty) \(alone)")
                 .tabItem { Label("Memory", systemImage: "calendar") }
                 .tag(Tab.meetings)
             GlassesView()
@@ -152,8 +186,13 @@ struct RootView: View {
         }
         .onAppear { if !askRelay { consent.atOpening() } }
         .firstQuestions(waiting: askRelay || consent.showing)
+        .onChange(of: WakeAlarms.shared.showPage, initial: true) { _, show in if show { tab = .glasses } }
         // Started by iOS before the phone was first unlocked, Lens could not read its settings.
-        .onChange(of: scene) { _, now in if now == .active { ProactiveCards.shared.follow() } }
+        .onChange(of: scene) { _, now in
+            guard now == .active else { return }
+            ProactiveCards.shared.follow()
+            RelayRoute.shared.front()
+        }
         .onOpenURL { link in
             // An app file from Files or the share sheet: taken in, and its page shown.
             if link.isFileURL, link.pathExtension.lowercased() == "iodash" {
@@ -172,7 +211,13 @@ struct RootView: View {
                 FirstQuestions.shared.askCompass(compass)
                 return
             }
-            // A place shared to "Drive with Lens": show the Drive tab, where what happens next is said.
+            // Words shared to Lens to be read aloud: a new script, for the owner to save.
+            if let script = SharedScript(link: link) {
+                Teleprompter.shared.take(script)
+                tab = .glasses
+                return
+            }
+            // A place shared to Lens: show the Drive tab, where what happens next is said.
             guard let place = SharedPlace(link: link) else { return }
             tab = .drive
             Task { await Navigator.shared.start(place) }

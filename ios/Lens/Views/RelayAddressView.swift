@@ -1,55 +1,109 @@
 import SwiftUI
 
-/// The field for the relay's address with Check and Save: on the first opening and in Settings.
+/// The fields for the relay's addresses with Check and Save: on the first opening and in Settings.
 struct RelayAddressFields: View {
     var saved: () -> Void = {}
-    @AppStorage(RelayAddress.key) private var address = ""
-    @State private var typed = ""
-    @State private var says = ""
+    @State private var kept = RelayAddress.Pair()
+    @State private var home = ""
+    @State private var away = ""
+    @State private var says: [String] = []
     @State private var checking = false
 
     var body: some View {
-        TextField("Relay address", text: $typed, prompt: Text("computer.example.ts.net:8460"))
-            .keyboardType(.URL)
-            .textContentType(.URL)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .submitLabel(.done)
-            .onAppear { if typed.isEmpty { typed = address } }
-            .onChange(of: typed) { if typed != address { says = "" } }
+        field("At home", $home, prompt: "192.168.1.20:8460")
+            .onAppear(perform: load)
+        field("Away", $away, prompt: "relay.example:8460")
         Button(checking ? "Checking" : "Check") { Task { await check() } }
             .disabled(checking || blank)
         Button("Save") { save() }
-            .disabled(blank || typed == address)
-        if !says.isEmpty { Text(says).font(.callout) }
+            .disabled(blank || !changed)
+        ForEach(says, id: \.self) { Text($0).font(.callout) }
     }
 
-    private var blank: Bool { typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private func field(_ name: String, _ typed: Binding<String>, prompt: String) -> some View {
+        LabeledContent(name) {
+            TextField(name, text: typed, prompt: Text(prompt))
+                .multilineTextAlignment(.trailing)
+                .keyboardType(.URL)
+                .textContentType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.done)
+                .onChange(of: typed.wrappedValue) { if changed { says = [] } }
+        }
+    }
+
+    private var blank: Bool { Self.empty(home) && Self.empty(away) }
+    private var changed: Bool { home != kept.home?.absoluteString ?? "" || away != kept.away?.absoluteString ?? "" }
+    private static func empty(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private func load() {
+        guard blank else { return }
+        show(RelayAddress.pair())
+    }
+
+    private func show(_ pair: RelayAddress.Pair) {
+        kept = pair
+        (home, away) = (pair.home?.absoluteString ?? "", pair.away?.absoluteString ?? "")
+    }
+
+    /// What was typed, or nil with the reason shown when one of them is no address.
+    private func typed() -> RelayAddress.Pair? {
+        let pair = RelayAddress.Pair(home: RelayAddress.normal(home), away: RelayAddress.normal(away))
+        let wrong = [("At home", home, pair.home), ("Away", away, pair.away)].filter { !Self.empty($0.1) && $0.2 == nil }
+        guard wrong.isEmpty else {
+            says = wrong.map { "\($0.0): \(RelayAddress.unusable)" }
+            return nil
+        }
+        return pair
+    }
 
     private func check() async {
-        guard let url = RelayAddress.normal(typed) else {
-            says = RelayAddress.unusable
-            return
-        }
-        let asked = typed
+        guard let pair = typed() else { return }
+        let asked = (home, away)
         checking = true
-        let answer = await RelayAddress.check(url)
+        async let near = Self.answer("At home", pair.home)
+        async let far = Self.answer("Away", pair.away)
+        let answers = await [near, far].compactMap { $0 }
         checking = false
         // Typed over meanwhile: the answer is about another address.
-        if typed == asked { says = answer.words }
+        if (home, away) == asked { says = answers }
+    }
+
+    private static func answer(_ name: String, _ url: URL?) async -> String? {
+        guard let url else { return nil }
+        return "\(name): \(await RelayAddress.check(url).words)"
     }
 
     private func save() {
-        guard let url = RelayAddress.normal(typed) else {
-            says = RelayAddress.unusable
-            return
-        }
+        guard let pair = typed() else { return }
         ListeningConsent.addressComing()
-        address = url.absoluteString
-        typed = address
-        says = "Saved."
+        RelayAddress.save(pair)
+        show(RelayAddress.pair())
+        says = ["Saved."]
         Task { await LensApp.relaySet() }
         saved()
+    }
+}
+
+/// Which address is used now, and when the relay last answered. Opening the page asks once; after that it only shows what is known.
+struct RelayStandingRow: View {
+    @AppStorage(RelayAddress.key) private var main = ""
+    @AppStorage(RelayAddress.homeKey) private var home = ""
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            let now = RelayRoute.shared.standing
+            if now.place != nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(now.words)
+                    Text(now.answered.map { "Last answer: \($0.formatted(date: Calendar.current.isDateInToday($0) ? .omitted : .abbreviated, time: .shortened))" } ?? "No answer yet since Lens started")
+                        .font(.footnote).foregroundStyle(Theme.dim)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .task(id: "\(main) \(home)") { if !main.isEmpty { await RelayRoute.shared.look() } }
     }
 }
 
@@ -69,7 +123,7 @@ struct RelayPromptView: View {
                 Section {
                     RelayAddressFields { dismiss() }
                 } footer: {
-                    Text("Type the computer's name (its full Tailscale name, if you use Tailscale), with the port if it has one. No relay yet? Follow \u{201C}Start the relay\u{201D} in the project's README.")
+                    Text("One address is enough. Type the computer's name (its full Tailscale name, if you use Tailscale), with the port if it has one. No relay yet? Follow \u{201C}Start the relay\u{201D} in the project's README.")
                 }
                 Section {
                     Button("Not now") { dismiss() }

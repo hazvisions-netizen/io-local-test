@@ -101,8 +101,8 @@ pub const PROTECTED_NOR_RANGES: [(u32, u32, &str); 3] = [
     (0x00FF_8000, 0x0100_0000, "factory"),
 ];
 
-/// The only NOR bytes the running firmware may erase or program, `[start, end)`: the two package
-/// slots of `io_local_bt::app_store`. Everything else is refused by [`check_nor_write_range`],
+/// The only NOR bytes the running firmware may erase or program, `[start, end)`: 1 MiB that neither
+/// update path touches. It held dashboard packages; nothing writes it now. Everything else is refused by [`check_nor_write_range`],
 /// whatever it is. An update is written by `io_local_boot::fast_ota`, which has its own bounds.
 pub const WRITABLE_NOR_RANGE: (u32, u32) = (0x00C0_0000, 0x00D0_0000);
 

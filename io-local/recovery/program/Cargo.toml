@@ -1,0 +1,60 @@
+[package]
+name = "recovery-program"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The recovery program: radio, charger, NAND, the package check, a new io-local, stock written back"
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "recovery-a"
+path = "src/bin/a.rs"
+test = false
+
+[[bin]]
+name = "recovery-b"
+path = "src/bin/b.rs"
+test = false
+
+[workspace]
+
+# Parts, so that tools/sizes.py can count them one by one. The program is all of them.
+[features]
+default = ["restore", "radio", "update"]
+nand = ["dep:recovery-package", "dep:recovery-plan", "dep:io-local-storage"]
+restore = ["nand", "charger", "dep:recovery-restore"]
+charger = ["dep:io-local-sensors"]
+radio = ["dep:io-local-bt", "dep:embassy-futures"]
+update = ["radio"]
+log-codes = ["io-local-hal/log-codes"]
+
+[dependencies]
+recovery-choice = { path = "../choice" }
+recovery-chip = { path = "../chip" }
+recovery-package = { path = "../package", optional = true }
+recovery-plan = { path = "../plan", optional = true }
+recovery-restore = { path = "../restore", optional = true }
+io-local-boot = { path = "../../firmware/crates/io-local-boot" }
+io-local-hal = { path = "../../firmware/crates/io-local-hal" }
+io-local-pac = { path = "../../firmware/crates/io-local-pac" }
+io-local-storage = { path = "../../firmware/crates/io-local-storage", optional = true }
+io-local-sensors = { path = "../../firmware/crates/io-local-sensors", optional = true }
+io-local-bt = { path = "../../firmware/crates/io-local-bt", optional = true }
+cortex-m = { version = "0.7.10", features = ["critical-section-single-core"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread"] }
+embassy-time = { version = "0.5.2", features = ["tick-hz-1_000_000"] }
+embassy-futures = { version = "0.1.2", optional = true }
+embassy-sync = "0.9.0"
+heapless = "0.9.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = 2
+panic = "abort"
+overflow-checks = false

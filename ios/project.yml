@@ -57,10 +57,10 @@ targets:
         UILaunchScreen: {}
         UIBackgroundModes: [bluetooth-central, location]
         NSBluetoothAlwaysUsageDescription: Lens connects to your glasses over Bluetooth to show your dashboard, directions and notifications on them, and to receive the sound of their microphone when you record, ask something or let Lens listen.
-        NSCalendarsFullAccessUsageDescription: Lens shows your next calendar entries on your glasses. If you use your own relay, they are sent to it, and it can use them when it asks your AI provider something for you.
+        NSCalendarsFullAccessUsageDescription: Lens shows your next calendar entries on your glasses. If you use your own relay, they are sent to it.
         NSLocationWhenInUseUsageDescription: Lens uses your location to get the weather, drive times and directions from Apple, and to set the compass of your glasses. If you use your own relay, it is asked for the streets around you during a route, also with the phone locked, and gets the name of your town with the weather. Without a relay, the name of your town and the weather go with your questions to the AI provider you set, if any.
         NSSpeechRecognitionUsageDescription: Lens turns what your glasses hear into text on this iPhone. The phone's own microphone is not used.
-        NSRemindersFullAccessUsageDescription: Lens adds reminders for things you say you will do, and shows your next reminders on your glasses. If you use your own relay, they are sent to it, and it can use them when it asks your AI provider something for you.
+        NSRemindersFullAccessUsageDescription: Lens adds reminders for things you say you will do, and shows your next reminders on your glasses, where you can tick them off. If you use your own relay and show Apple Reminders as your to-dos, the lists you choose are sent to it.
         # A relay may be on the home network. A Tailscale name does not bring up this question.
         NSLocalNetworkUsageDescription: Lens reaches your own relay, or an AI server of your own, on this network. It also lets apps you install talk to devices on your home network, such as a home hub, only after you allow each one.
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
@@ -96,13 +96,14 @@ targets:
     # project-public.yml leaves this out of the build that Apple reviews.
     dependencies:
       - target: LensShare
-  # "Drive with Lens" in the share sheet of Apple Maps and other maps apps.
+  # "Send to Lens" in the share sheet: a place from a maps app, or a text for the teleprompter.
   LensShare:
     type: app-extension
     platform: iOS
     sources:
       - LensShare
       - Lens/Link/SharedPlace.swift
+      - Lens/Link/SharedScript.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).glasses.share
@@ -110,7 +111,7 @@ targets:
     info:
       path: LensShare/Info.plist
       properties:
-        CFBundleDisplayName: Drive with Lens
+        CFBundleDisplayName: Send to Lens
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:

@@ -44,6 +44,12 @@ pub const FLAG_FRESH: u8 = 8;
 /// that reads blocks looks at them, so whoever does not know the flag hears the same sound.
 /// It is a hint, not who is speaking: someone else close and loud is marked too.
 pub const FLAG_MARKS: u8 = 0x10;
+/// The block also says in which of its frames the bone-conduction pickup heard the wearer speak
+/// (`mic_wearer`, only while that is switched on): one bit a frame in the same seven bytes, from
+/// bit `PICKUP_AT` up, so such a block has no more frames than that. Always beside `FLAG_MARKS`.
+/// (An ADPCM block holds twelve frames.) Whoever does not know the flag reads the marks below it.
+pub const FLAG_PICKUP: u8 = 0x20;
+pub const PICKUP_AT: u32 = 28;
 
 /// The wearer's own speech by how loud it is at the microphone, which sits on the wearer's
 /// head. Measured on the glasses (RMS of a 20 ms frame, out of 32,768, before the gain): the
@@ -144,6 +150,13 @@ pub fn marks(block: &[u8]) -> Option<u64> {
         bits[4..7].copy_from_slice(&block[21..24]);
         u64::from_le_bytes(bits)
     })
+}
+
+/// Which frames of a block the pickup heard the wearer speak in, the first frame in bit 0;
+/// `None` for a block that does not say.
+pub fn pickup_marks(block: &[u8]) -> Option<u32> {
+    let said = header(block)?.flags & FLAG_PICKUP != 0;
+    marks(block).filter(|_| said).map(|bits| (bits >> PICKUP_AT) as u32)
 }
 
 /// An encoder from outside, for codec 2: given whether to start afresh and one frame, it
@@ -292,10 +305,33 @@ const OPEN_OF: u32 = 10;
 /// sure, so that what is kept still starts 300 ms before the first loud frame. 360 ms.
 pub const HOLD_FRAMES: usize = LEAD_FRAMES + OPEN_NEED as usize - 1;
 
+/// The frames a [`Gate`] holds back.
+pub type Held = [[i16; FRAME]; HOLD_FRAMES];
+
+/// The two large pieces of a [`Pipeline`]: the frames its gate holds and the block being filled.
+/// They lie beside the ring ([`Ring::new`]) and not in the pipeline, so on the glasses they take no
+/// memory of their own, and are out of reach when the ring is. What they hold at first does not
+/// matter: nothing is read from them that the same pipeline has not written.
+pub struct Work {
+    held: Held,
+    block: [u8; BLOCK],
+}
+
+impl Work {
+    pub const fn new() -> Self {
+        Self { held: [[0; FRAME]; HOLD_FRAMES], block: [0; BLOCK] }
+    }
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The silence gate. Frames go in as they are recorded and come out 360 ms later, each with
 /// whether it is kept.
 pub struct Gate {
-    held: [[i16; FRAME]; HOLD_FRAMES],
     at: usize,
     filled: usize,
     /// The room's power: drops at once, rises slowly (about 0.8 dB a second).
@@ -314,7 +350,7 @@ pub struct Gate {
 
 impl Gate {
     pub const fn new() -> Self {
-        Self { held: [[0; FRAME]; HOLD_FRAMES], at: 0, filled: 0, room: u64::MAX, seen: 0, keep: 0, heard: 0, power: 0, recent: 0, opened: 0 }
+        Self { at: 0, filled: 0, room: u64::MAX, seen: 0, keep: 0, heard: 0, power: 0, recent: 0, opened: 0 }
     }
 
     /// The power of a frame around its own mean.
@@ -344,7 +380,8 @@ impl Gate {
 
     /// Put the newest frame in and take out the one from 360 ms ago, in place. `None` while the
     /// first 360 ms are still filling; otherwise whether the frame that came out is kept.
-    pub fn push(&mut self, frame: &mut [i16; FRAME]) -> Option<bool> {
+    /// `held` is the same one each time.
+    pub fn push(&mut self, held: &mut Held, frame: &mut [i16; FRAME]) -> Option<bool> {
         self.power = Self::power(frame);
         let loud = self.speech(self.power);
         self.recent = ((self.recent << 1) | loud as u32) & ((1 << OPEN_OF) - 1);
@@ -361,7 +398,7 @@ impl Gate {
             // even as the 300 ms before something said straight away.
             frame.fill(0);
         }
-        core::mem::swap(&mut self.held[self.at], frame);
+        core::mem::swap(&mut held[self.at], frame);
         self.at = (self.at + 1) % HOLD_FRAMES;
         if self.filled < HOLD_FRAMES {
             self.filled += 1;
@@ -427,9 +464,8 @@ pub fn frames(block: &[u8]) -> impl Iterator<Item = Result<&[u8], u8>> {
     })
 }
 
-/// The block being filled.
+/// How far the block being filled is; the block itself is [`Work`]'s.
 struct Writer {
-    bytes: [u8; BLOCK],
     used: usize,
     /// Frames in the block so far.
     frames: u32,
@@ -437,26 +473,22 @@ struct Writer {
 
 impl Writer {
     const fn new() -> Self {
-        Self { bytes: [0; BLOCK], used: 0, frames: 0 }
+        Self { used: 0, frames: 0 }
     }
 
     fn is_empty(&self) -> bool {
         self.used == 0
     }
 
-    fn codec(&self) -> u8 {
-        self.bytes[3]
-    }
-
-    fn open(&mut self, codec: u8, boot: u32, seq: u32, t0_ms: u32, flags: u8) {
-        self.bytes = [0; BLOCK];
-        self.bytes[..2].copy_from_slice(&MAGIC.to_le_bytes());
-        self.bytes[2] = VERSION;
-        self.bytes[3] = codec;
-        self.bytes[4..8].copy_from_slice(&boot.to_le_bytes());
-        self.bytes[8..12].copy_from_slice(&seq.to_le_bytes());
-        self.bytes[12..16].copy_from_slice(&t0_ms.to_le_bytes());
-        self.bytes[20] = flags;
+    fn open(&mut self, bytes: &mut [u8; BLOCK], codec: u8, boot: u32, seq: u32, t0_ms: u32, flags: u8) {
+        bytes.fill(0);
+        bytes[..2].copy_from_slice(&MAGIC.to_le_bytes());
+        bytes[2] = VERSION;
+        bytes[3] = codec;
+        bytes[4..8].copy_from_slice(&boot.to_le_bytes());
+        bytes[8..12].copy_from_slice(&seq.to_le_bytes());
+        bytes[12..16].copy_from_slice(&t0_ms.to_le_bytes());
+        bytes[20] = flags;
         self.used = 0;
         self.frames = 0;
     }
@@ -465,38 +497,39 @@ impl Writer {
         FRAMES_AT + self.used + 1 + len <= FRAMES_END
     }
 
-    fn frame(&mut self, frame: &[u8]) {
+    fn frame(&mut self, bytes: &mut [u8; BLOCK], frame: &[u8]) {
         let at = FRAMES_AT + self.used;
-        self.bytes[at] = frame.len() as u8;
-        self.bytes[at + 1..at + 1 + frame.len()].copy_from_slice(frame);
+        bytes[at] = frame.len() as u8;
+        bytes[at + 1..at + 1 + frame.len()].copy_from_slice(frame);
         self.used += 1 + frame.len();
         self.frames += 1;
     }
 
-    /// The frame just put in was the wearer's speech. Only in a block opened with `FLAG_MARKS`.
-    fn mark_last(&mut self) {
-        let bit = self.frames as usize - 1;
+    /// The frame just put in was the wearer's speech: by its loudness (`from` 0), or by the
+    /// pickup (`from` `PICKUP_AT`). Only in a block opened with the flag for it.
+    fn mark_last(&self, bytes: &mut [u8; BLOCK], from: u32) {
+        let bit = (from + self.frames) as usize - 1;
         if bit < MARK_FRAMES as usize {
-            self.bytes[if bit < 32 { 16 } else { 17 } + bit / 8] |= 1 << (bit % 8);
+            bytes[if bit < 32 { 16 } else { 17 } + bit / 8] |= 1 << (bit % 8);
         }
     }
 
-    fn close(&mut self, early: bool) -> &[u8; BLOCK] {
+    fn close(&mut self, bytes: &mut [u8; BLOCK], early: bool) {
         if early {
-            self.bytes[20] |= FLAG_EARLY;
+            bytes[20] |= FLAG_EARLY;
         }
-        self.bytes[FRAMES_AT + self.used..FRAMES_END].fill(0xFF);
-        self.bytes[FRAMES_END..FRAMES_END + 2].copy_from_slice(&(self.used as u16).to_le_bytes());
-        let crc = crc16(&self.bytes[..BLOCK - 2]);
-        self.bytes[BLOCK - 2..].copy_from_slice(&crc.to_le_bytes());
+        bytes[FRAMES_AT + self.used..FRAMES_END].fill(0xFF);
+        bytes[FRAMES_END..FRAMES_END + 2].copy_from_slice(&(self.used as u16).to_le_bytes());
+        let crc = crc16(&bytes[..BLOCK - 2]);
+        bytes[BLOCK - 2..].copy_from_slice(&crc.to_le_bytes());
         self.used = 0;
-        &self.bytes
     }
 }
 
 /// Finished blocks, oldest first, in memory someone else owns. Blocks `tail..head` are held.
 pub struct Ring {
     storage: &'static mut [u8],
+    work: &'static mut Work,
     blocks: u32,
     tail: u32,
     head: u32,
@@ -505,10 +538,11 @@ pub struct Ring {
 }
 
 impl Ring {
-    /// A ring over `storage`, whose first block will be number `first`.
-    pub fn new(storage: &'static mut [u8], first: u32) -> Self {
+    /// A ring over `storage`, whose first block will be number `first`, and the room for the one
+    /// pipeline that fills it.
+    pub fn new(storage: &'static mut [u8], work: &'static mut Work, first: u32) -> Self {
         let blocks = (storage.len() / BLOCK) as u32;
-        Self { storage, blocks, tail: first, head: first, lost: 0 }
+        Self { storage, work, blocks, tail: first, head: first, lost: 0 }
     }
 
     pub fn tail(&self) -> u32 {
@@ -528,20 +562,35 @@ impl Ring {
         at..at + BLOCK
     }
 
-    /// Add the block numbered `head`. `true` if the oldest block had to go to make room.
-    pub fn push(&mut self, block: &[u8; BLOCK]) -> bool {
-        if self.blocks == 0 {
-            return false;
-        }
+    /// Where the block numbered `head` goes, and `true` if the oldest block had to
+    /// go to make room.
+    fn make_room(&mut self) -> (core::ops::Range<usize>, bool) {
         let full = self.head - self.tail >= self.blocks;
         if full {
             self.tail += 1;
             self.lost += 1;
         }
         let slot = self.slot(self.head);
-        self.storage[slot].copy_from_slice(block);
         self.head += 1;
+        (slot, full)
+    }
+
+    /// Add the block numbered `head`. `true` if the oldest block had to go to make room.
+    pub fn push(&mut self, block: &[u8; BLOCK]) -> bool {
+        if self.blocks == 0 {
+            return false;
+        }
+        let (slot, full) = self.make_room();
+        self.storage[slot].copy_from_slice(block);
         full
+    }
+
+    /// Add the block that was being filled.
+    fn push_work(&mut self) {
+        if self.blocks != 0 {
+            let (slot, _) = self.make_room();
+            self.storage[slot].copy_from_slice(&self.work.block);
+        }
     }
 
     /// The phone has every block below `below`: they are given up.
@@ -592,6 +641,9 @@ pub struct Pipeline {
     loud: Option<Loud>,
     marking: bool,
     marks_held: u32,
+    /// Whether the pickup is open beside this microphone, and its marks, kept in the same way.
+    picking: bool,
+    pickup_held: u32,
     /// Frames kept that came with a mark, and those of them marked the wearer's, for the log.
     pub marks_kept: u32,
     pub marks_own: u32,
@@ -615,6 +667,8 @@ impl Pipeline {
             loud: None,
             marking: false,
             marks_held: 0,
+            picking: false,
+            pickup_held: 0,
             marks_kept: 0,
             marks_own: 0,
         }
@@ -624,6 +678,22 @@ impl Pipeline {
     /// blocks carry `FLAG_MARKS`. It costs nothing: the gate has the frame's power already.
     pub fn mark_by_loudness(&mut self) {
         self.loud = Some(Loud::new());
+    }
+
+    /// From here on blocks also carry `FLAG_PICKUP`, with what `pickup` says of each frame. For
+    /// a pipeline that marks by loudness.
+    pub fn mark_by_pickup(&mut self) {
+        self.picking = true;
+    }
+
+    /// After each frame is put in: whether the pickup heard the wearer speak in it.
+    pub fn pickup(&mut self, own: bool) {
+        self.pickup_held |= own as u32;
+    }
+
+    /// The power of the last frame put in, after the gain.
+    pub fn last_power(&self) -> u64 {
+        self.gate.power
     }
 
     /// Whether the last frame put in was marked.
@@ -666,6 +736,7 @@ impl Pipeline {
         self.keeping = false;
         self.afresh = true;
         self.marks_held = 0;
+        self.pickup_held = 0;
         if self.loud.is_some() {
             self.loud = Some(Loud::new());
         }
@@ -675,7 +746,8 @@ impl Pipeline {
     /// numbers (its oldest block moves on, `lost` rises), not in a block's flags.
     fn finish(&mut self, ring: &mut Ring, early: bool) {
         if !self.writer.is_empty() {
-            ring.push(self.writer.close(early));
+            self.writer.close(&mut ring.work.block, early);
+            ring.push_work();
         }
     }
 
@@ -706,12 +778,15 @@ impl Pipeline {
         }
         // What comes out was recorded 360 ms before what went in.
         let out_ms = at_ms.wrapping_sub(HOLD_FRAMES as u32 * FRAME_MS);
-        let out = self.gate.push(frame);
+        let out = self.gate.push(&mut ring.work.held, frame);
         if let Some(loud) = &mut self.loud {
             // The frame that went in, not the one that came out: its mark waits with it.
             let on = loud.frame(self.gate.power.isqrt() as u32 / GAIN as u32);
             self.marking = true;
             self.marks_held = (self.marks_held << 1) | on as u32;
+        }
+        if self.picking {
+            self.pickup_held <<= 1;
         }
         match out {
             Some(true) => {
@@ -736,32 +811,35 @@ impl Pipeline {
                 }
                 // Where the encoder starts afresh a block starts, so that the block can say so.
                 // A block either says whose speech each of its frames is or does not.
-                let marked = self.writer.bytes[20] & FLAG_MARKS != 0;
+                let marked = ring.work.block[20] & FLAG_MARKS != 0;
                 if !self.writer.is_empty()
-                    && (self.writer.codec() != codec
+                    && (ring.work.block[3] != codec
                         || started
                         || !self.writer.fits(len)
                         || marked != self.marking
-                        || (marked && self.writer.frames >= MARK_FRAMES))
+                        || (marked && self.writer.frames >= if self.picking { PICKUP_AT } else { MARK_FRAMES }))
                 {
                     self.finish(ring, false);
                 }
                 if self.writer.is_empty() {
                     let gap = if core::mem::take(&mut self.gap) { FLAG_GAP } else { 0 };
                     let fresh = if started || codec == CODEC_ADPCM { FLAG_FRESH } else { 0 };
-                    let marks = if self.marking { FLAG_MARKS } else { 0 };
-                    self.writer.open(codec, self.boot, ring.head(), out_ms, gap | fresh | marks);
+                    let marks = if self.marking { FLAG_MARKS } else { 0 } | if self.picking { FLAG_PICKUP } else { 0 };
+                    self.writer.open(&mut ring.work.block, codec, self.boot, ring.head, out_ms, gap | fresh | marks);
                 }
                 self.bytes = self.bytes.wrapping_add(len as u32);
-                self.writer.frame(&encoded[..len]);
+                self.writer.frame(&mut ring.work.block, &encoded[..len]);
                 if self.marking {
                     // The frame that came out went in `HOLD_FRAMES` frames ago; so did its mark.
                     let own = self.marks_held & (1 << HOLD_FRAMES) != 0;
                     self.marks_kept += 1;
                     self.marks_own += own as u32;
                     if own {
-                        self.writer.mark_last();
+                        self.writer.mark_last(&mut ring.work.block, 0);
                     }
+                }
+                if self.picking && self.pickup_held & (1 << HOLD_FRAMES) != 0 {
+                    self.writer.mark_last(&mut ring.work.block, PICKUP_AT);
                 }
                 if self.most != 0 && self.writer.frames >= self.most {
                     self.finish(ring, false);
@@ -1013,7 +1091,43 @@ mod tests {
     }
 
     fn ring(blocks: usize, first: u32) -> Ring {
-        Ring::new(Box::leak(vec![0u8; blocks * BLOCK].into_boxed_slice()), first)
+        Ring::new(Box::leak(vec![0u8; blocks * BLOCK].into_boxed_slice()), Box::leak(Box::new(Work::new())), first)
+    }
+
+    /// On the glasses the working room is a part of the update staging buffer: it may hold the
+    /// remains of an update, or of what was heard before.
+    #[test]
+    fn what_the_working_room_held_before_is_in_no_block() {
+        let blocks = |dirt: Option<i16>| {
+            let mut work = Work::new();
+            if let Some(dirt) = dirt {
+                (work.held, work.block) = ([[dirt; FRAME]; HOLD_FRAMES], [dirt as u8; BLOCK]);
+            }
+            let mut ring = Ring::new(Box::leak(vec![0u8; 64 * BLOCK].into_boxed_slice()), Box::leak(Box::new(work)), 5);
+            // Twice, as when listening stops and starts again: the second finds the first's remains.
+            let mut out = Vec::new();
+            for turn in 0..2usize {
+                let mut pipeline = Pipeline::new(9);
+                pipeline.mark_by_loudness();
+                for at in 0..400usize {
+                    let mut frame = if (15 + turn..200).contains(&at) { tone(at, 900.0) } else { hiss(at, 12) };
+                    pipeline.push(&mut frame, at as u32 * FRAME_MS, &mut ring);
+                }
+                pipeline.stop(&mut ring);
+                let first = ring.tail();
+                for seq in first..ring.head() {
+                    let mut block = [0u8; BLOCK];
+                    assert_eq!(ring.read(seq, 0, &mut block), (seq, 0, BLOCK));
+                    assert!(header(&block).is_some());
+                    out.push(block);
+                }
+                ring.ack(ring.head());
+            }
+            out
+        };
+        let clean = blocks(None);
+        assert!(clean.len() > 20);
+        assert!(blocks(Some(-21_555)) == clean && blocks(Some(-1)) == clean);
     }
 
     #[test]
@@ -1065,13 +1179,13 @@ mod tests {
 
     #[test]
     fn quiet_is_let_go_and_speech_is_kept_with_what_came_just_before_and_after() {
-        let mut gate = Gate::new();
+        let (mut gate, mut held) = (Gate::new(), Work::new().held);
         let mut out = Vec::new();
         // 2 s of the microphone's quiet, 1 s of something at ten times that, 4 s of quiet.
         for at in 0..350usize {
             // As the gate sees them, after the gain: quiet at an RMS of about 70, talk at 1,700.
             let mut frame = if (100..150).contains(&at) { tone(at, 2400.0) } else { hiss(at, 120) };
-            out.push(gate.push(&mut frame));
+            out.push(gate.push(&mut held, &mut frame));
         }
         assert!(out[..HOLD_FRAMES].iter().all(|kept| kept.is_none()));
         // What comes out at `at` went in at `at - 15`.
@@ -1102,9 +1216,9 @@ mod tests {
             let mut bang = [i16::MAX; FRAME];
             gate_only.push(&mut bang, at as u32 * FRAME_MS, &mut ring);
         }
-        assert!(gate_only.gate.held[..8].iter().all(|frame| frame.iter().all(|sample| *sample == 0)));
+        assert!(ring.work.held[..8].iter().all(|frame| frame.iter().all(|sample| *sample == 0)));
         gate_only.push(&mut loud, 9 * FRAME_MS, &mut ring);
-        assert_eq!((gate_only.gate.held[9][0], gate_only.gate.held[9][1]), (i16::MAX, i16::MIN));
+        assert_eq!((ring.work.held[9][0], ring.work.held[9][1]), (i16::MAX, i16::MIN));
     }
 
     #[test]
@@ -1112,7 +1226,7 @@ mod tests {
         // Glasses in a drawer: the microphone's own noise (an RMS near 4), and every two seconds
         // a knock as loud as the loudest seen there (1,980), one frame long, then two, then three
         // with a frame of quiet in the middle. (All as the gate sees them, eight times louder.)
-        let mut gate = Gate::new();
+        let (mut gate, mut held) = (Gate::new(), Work::new().held);
         let mut kept = 0;
         for at in 0..3000usize {
             let knock = match (at / 100) % 3 {
@@ -1121,7 +1235,7 @@ mod tests {
                 _ => [50, 51, 53].contains(&(at % 100)),
             };
             let mut frame = if knock { hiss(at, 27_000) } else { hiss(at, 55) };
-            kept += (gate.push(&mut frame) == Some(true)) as usize;
+            kept += (gate.push(&mut held, &mut frame) == Some(true)) as usize;
         }
         assert_eq!((gate.opened, kept), (0, 0));
         // Someone across a table (an RMS of 30 at the microphone), in syllables of 100 ms with
@@ -1130,7 +1244,7 @@ mod tests {
         for at in 3000..3400usize {
             let said = (3100..3200).contains(&at) && (at / 5) % 2 == 0;
             let mut frame = if said { hiss(at, 415) } else { hiss(at, 55) };
-            out.push(gate.push(&mut frame) == Some(true));
+            out.push(gate.push(&mut held, &mut frame) == Some(true));
         }
         assert_eq!(gate.opened, 1);
         let first = out.iter().position(|kept| *kept).unwrap() + 3000 - HOLD_FRAMES;
@@ -1140,13 +1254,13 @@ mod tests {
 
     #[test]
     fn a_steady_noise_is_let_go_once_the_room_has_risen_to_it_and_the_start_is_never_speech() {
-        let mut gate = Gate::new();
+        let (mut gate, mut held) = (Gate::new(), Work::new().held);
         // A loud start (the microphone settling), then a steady hum well above the floor.
         let mut last = None;
         let mut kept = 0;
         for at in 0..3000usize {
             let mut frame = if at < 5 { tone(at, 6000.0) } else { hiss(at, 400) };
-            last = gate.push(&mut frame);
+            last = gate.push(&mut held, &mut frame);
             kept += (last == Some(true)) as usize;
         }
         assert_eq!(last, Some(false));
@@ -1271,6 +1385,48 @@ mod tests {
             assert_eq!(bits >> frames(block).count(), 0);
         }
         // The frames' own times (a kept frame's time is when it was recorded).
+        assert_eq!(found, (60..70).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn the_pickups_marks_ride_beside_the_loudness_and_change_nothing_else() {
+        // Loud from 50 to 89; the pickup hears the wearer in 60 to 69.
+        let run = |picking: bool| {
+            let mut ring = ring(16, 0);
+            let mut pipeline = Pipeline::new(7);
+            pipeline.mark_by_loudness();
+            if picking {
+                pipeline.mark_by_pickup();
+            }
+            for at in 0..200usize {
+                let mut frame = if (50..90).contains(&at) { tone(at, 3000.0) } else { hiss(at, 20) };
+                pipeline.push(&mut frame, at as u32 * FRAME_MS, &mut ring);
+                if picking {
+                    assert_eq!(crate::mic_wearer::rms(pipeline.last_power()), pipeline.last_rms());
+                    pipeline.pickup((60..70).contains(&at));
+                }
+            }
+            (ring.tail()..ring.head())
+                .map(|seq| {
+                    let mut block = [0u8; BLOCK];
+                    ring.read(seq, 0, &mut block);
+                    block
+                })
+                .collect::<Vec<_>>()
+        };
+        let (plain, picked) = (run(false), run(true));
+        assert_eq!(plain.len(), picked.len());
+        let mut found = Vec::new();
+        for (block, before) in picked.iter().zip(&plain) {
+            assert!(frames(block).eq(frames(before)));
+            let (head, old) = (header(block).unwrap(), header(before).unwrap());
+            assert_eq!((head.t0_ms, head.used, head.flags), (old.t0_ms, old.used, old.flags | FLAG_PICKUP));
+            assert_eq!(marks(block).unwrap() & 0x0FFF_FFFF, marks(before).unwrap(), "the loudness marks are as they were");
+            assert_eq!((pickup_marks(before), marks(before).unwrap() >> PICKUP_AT), (None, 0));
+            let (bits, count) = (pickup_marks(block).unwrap(), frames(block).count() as u32);
+            assert!(count <= PICKUP_AT && bits >> count == 0);
+            found.extend((0..count).filter(|n| bits & (1 << n) != 0).map(|n| head.t0_ms / FRAME_MS + n));
+        }
         assert_eq!(found, (60..70).collect::<Vec<u32>>());
     }
 

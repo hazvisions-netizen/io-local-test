@@ -8,8 +8,18 @@ final class PhoneSetup: @unchecked Sendable {
         var ai = AISettings()
         var cards = false
         var terms: [String]?
+        /// The text of all that is heard is kept on this phone too, not only of what the glasses held while it was away.
+        var keepsText: Bool?
+        /// The text of a day may go to the account once, to be written up for the briefing, the evening summary and what goes with them.
+        var usesWords: Bool?
         /// What the wearer speaks.
         var language = "en-US"
+
+        /// The line to keep of a sentence that was heard as it was said, or nil when it is let go. Who answers has no part in it.
+        func line(_ made: JSONValue, at: Date, sound: MediaLine? = nil, own: Bool? = nil) -> KeptText.Line? {
+            guard keepsText == true, let heard = made["heard"]?.string, !heard.isEmpty else { return nil }
+            return .init(at: at, text: heard, heard: sound, own: own)
+        }
     }
 
     static let key = "onPhoneSetup"
@@ -36,6 +46,15 @@ final class PhoneSetup: @unchecked Sendable {
                 now = newValue
                 defaults.set(try? JSONEncoder().encode(newValue), forKey: Self.key)
             }
+        }
+    }
+
+    /// Takes from a page's copy who answers, and what goes with that. The rest is set in other places too, and an old copy must
+    /// not put it back: choosing Apple's model switched the keeping of text off that had been switched on in the Memory tab.
+    func answer(as page: Kept) {
+        lock.withLock {
+            (now.account, now.ai, now.cards, now.language) = (page.account, page.ai, page.cards, page.language)
+            defaults.set(try? JSONEncoder().encode(now), forKey: Self.key)
         }
     }
 

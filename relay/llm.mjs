@@ -18,6 +18,7 @@ export function misfit(schema, value, at = "the answer") {
     if (typeof value !== "string") return `${at} must be a string`;
     return schema.enum && !schema.enum.includes(value) ? `${at} must be one of ${schema.enum.join(", ")}` : "";
   }
+  if (schema.type === "integer") return Number.isInteger(value) ? "" : `${at} must be a whole number`;
   if (schema.type === "array") {
     if (!Array.isArray(value)) return `${at} must be a list`;
     for (const [index, item] of value.entries()) {

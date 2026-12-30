@@ -23,21 +23,25 @@
 //! ## Sub-app tags on `CHANNEL_APP` (`0xF1`)
 //! - [`APP_TAG_NAV`] = `0x01` (`nav::NavMessage`: `0x01` Summary, `0x02` VectorFrame, `0x03` Stop)
 //! - [`APP_TAG_MUSIC`] = `0x02` (`music::MusicMessage`: `0x01` Meta, `0x02` LyricLine, `0x03` ClearLyrics, `0x04` Control, `0x05` StyleConfig)
-//! - [`APP_TAG_READER`] = `0x03` (`reader::ReaderMessage`: `0x01` Meta, `0x02` Chunk, `0x03` Progress, `0x04` RequestChunk)
+//! - `0x03` was the Reader. It is not to be used again.
 //! - [`APP_TAG_HOSTED`] = `0x04` (`hosted::HostedMessage` in, `hosted::HostedReply` out: apps that run on the phone)
 //! - `0x05`: dashboards made in Lens (`io_local_layout::link`)
 //! - `0x06`: a copy of the picture for the phone ([`mirror`])
+//! - [`APP_TAG_PROMPTER`] = `0x07` ([`prompter`]: the teleprompter; its scripts are `io_local_app_prompter::desk`'s)
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod alarms;
+pub mod alerts;
 pub mod hosted;
 pub mod mirror;
 pub mod music;
 pub mod nav;
 pub mod notify;
-pub mod reader;
+pub mod prompter;
 pub mod system;
+pub mod time;
 pub mod wire;
 
 /// Protocol magic / version byte leading every `io-local-protocol` payload.
@@ -66,7 +70,7 @@ pub use notify::{
     CHANNEL_NOTIFY, NOTIFY_ICON_16X16_BYTES, NotificationDismiss, NotificationToast, NotifyAppKind,
     NotifyMessage,
 };
-pub use reader::{APP_TAG_READER, BookMeta, BookTextChunk, ReaderMessage, ReaderProgress};
+pub use prompter::{APP_TAG_PROMPTER, PrompterMessage, PrompterWhere};
 pub use system::{
     CHANNEL_SYSTEM, ClockSync, GlassesStatus, HandoffCmd, OwnSettings, PhoneState, SYSTEM_PROTO_VERSION,
     SettingsSync, SystemMessage, WakeMode,
@@ -86,10 +90,10 @@ pub enum AppPayload {
     Nav(NavMessage),
     /// `app_tag = 0x02` ([`APP_TAG_MUSIC`]).
     Music(MusicMessage),
-    /// `app_tag = 0x03` ([`APP_TAG_READER`]).
-    Reader(ReaderMessage),
     /// `app_tag = 0x04` ([`APP_TAG_HOSTED`]).
     Hosted(HostedMessage),
+    /// `app_tag = 0x07` ([`APP_TAG_PROMPTER`]).
+    Prompter(PrompterMessage),
 }
 
 impl AppPayload {
@@ -99,8 +103,8 @@ impl AppPayload {
         match self {
             Self::Nav(_) => APP_TAG_NAV,
             Self::Music(_) => APP_TAG_MUSIC,
-            Self::Reader(_) => APP_TAG_READER,
             Self::Hosted(_) => APP_TAG_HOSTED,
+            Self::Prompter(_) => APP_TAG_PROMPTER,
         }
     }
 
@@ -112,8 +116,8 @@ impl AppPayload {
         match self {
             Self::Nav(m) => m.encode_body(&mut w)?,
             Self::Music(m) => m.encode_body(&mut w)?,
-            Self::Reader(m) => m.encode_body(&mut w)?,
             Self::Hosted(m) => m.encode_body(&mut w)?,
+            Self::Prompter(m) => m.encode_body(&mut w)?,
         }
         Ok(w.pos())
     }
@@ -129,8 +133,8 @@ impl AppPayload {
         match app_tag {
             APP_TAG_NAV => Ok(Self::Nav(NavMessage::decode_body(&mut r)?)),
             APP_TAG_MUSIC => Ok(Self::Music(MusicMessage::decode_body(&mut r)?)),
-            APP_TAG_READER => Ok(Self::Reader(ReaderMessage::decode_body(&mut r)?)),
             APP_TAG_HOSTED => Ok(Self::Hosted(HostedMessage::decode_body(&mut r)?)),
+            APP_TAG_PROMPTER => Ok(Self::Prompter(PrompterMessage::decode_body(&mut r)?)),
             _ => Err(ProtoError::InvalidTag),
         }
     }
@@ -242,6 +246,23 @@ mod tests {
     }
 
     #[test]
+    fn the_time_and_zone_on_the_wire() {
+        use crate::system::TimeSync;
+        use crate::time::Zone;
+        let zone = Zone { offset_min: -300, change_utc: 0x6BF4_1234, after_min: -240 };
+        let sync = SystemMessage::TimeSync(TimeSync { utc: 0x6B34_0102, ms: 750, zone });
+        let bytes = [1, 0x08, 0x02, 0x01, 0x34, 0x6B, 0xEE, 0x02, 0xD4, 0xFE, 0x34, 0x12, 0xF4, 0x6B, 0x10, 0xFF];
+        let mut buf = [0u8; 32];
+        let n = sync.encode(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &bytes);
+        assert_eq!(SystemMessage::decode(&bytes), Ok(sync));
+        assert!((2..bytes.len()).all(|n| SystemMessage::decode(&bytes[..n]).is_err()));
+        let mut wrong = bytes;
+        (wrong[8], wrong[9]) = (0xA0, 0x05); // 1440 minutes
+        assert_eq!(SystemMessage::decode(&wrong), Err(ProtoError::InvalidTag));
+    }
+
+    #[test]
     fn system_all_messages_roundtrip() {
         let cases = [
             SystemMessage::ClockSync(ClockSync {
@@ -310,7 +331,6 @@ mod tests {
             }),
             SystemMessage::HandoffCmd(HandoffCmd::StartNav),
             SystemMessage::HandoffCmd(HandoffCmd::StartMusic),
-            SystemMessage::HandoffCmd(HandoffCmd::StartReader),
             SystemMessage::HandoffCmd(HandoffCmd::WakeHome),
             SystemMessage::HandoffCmd(HandoffCmd::PauseByPhoneWake),
             SystemMessage::HandoffCmd(HandoffCmd::StopProjection),
@@ -815,82 +835,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // reader.rs tests (CHANNEL_APP = 0xF1, APP_TAG_READER = 0x03)
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn reader_all_messages_and_max_chunk_roundtrip() {
-        let mut buf = [0u8; MAX_PAYLOAD_BYTES];
-
-        let meta = ReaderMessage::Meta(BookMeta {
-            book_id: 42,
-            total_bytes: 512_000,
-            cur_offset: 12_288,
-            title: hs("《三体》"),
-            chapter: hs("第一章 科学边界"),
-        });
-        let n = meta.encode(&mut buf).unwrap();
-        assert!(n <= MAX_PAYLOAD_BYTES);
-        assert_eq!(
-            AppPayload::decode(&buf[..n]).unwrap(),
-            AppPayload::Reader(meta)
-        );
-
-        // Chinese prose chunk (> 255 bytes to explicitly test u16 length prefix!)
-        let mut prose: String<360> = String::new();
-        let sentence = "《三体》：给岁月以文明，而不是给文明以岁月。"; // 66 UTF-8 bytes
-        for _ in 0..5 {
-            prose.push_str(sentence).unwrap(); // 330 UTF-8 bytes (> 255!)
-        }
-        assert!(prose.len() > 255 && prose.len() <= 360);
-
-        let chunk = ReaderMessage::Chunk(BookTextChunk {
-            book_id: 42,
-            offset: 12_288,
-            text: prose,
-        });
-        let n = chunk.encode(&mut buf).unwrap();
-        assert!(n <= MAX_PAYLOAD_BYTES);
-        assert_eq!(ReaderMessage::decode(&buf[..n]).unwrap(), chunk);
-
-        // Absolute max 360-byte text chunk
-        let max_chunk = ReaderMessage::Chunk(BookTextChunk {
-            book_id: 7,
-            offset: 0,
-            text: hs(&"X".repeat(360)),
-        });
-        let max_n = max_chunk.encode(&mut buf).unwrap();
-        assert_eq!(max_n, 373);
-        assert!(max_n <= MAX_PAYLOAD_BYTES);
-        assert_eq!(ReaderMessage::decode(&buf[..max_n]).unwrap(), max_chunk);
-
-        // Progress (Glasses -> Phone)
-        let progress = ReaderMessage::Progress(ReaderProgress {
-            book_id: 42,
-            offset: 12_618,
-            progress_permille: 246,
-        });
-        let n = progress.encode(&mut buf).unwrap();
-        assert_eq!(n, 13);
-        assert_eq!(
-            AppPayload::decode(&buf[..n]).unwrap(),
-            AppPayload::Reader(progress)
-        );
-
-        // RequestChunk (Glasses -> Phone)
-        let req = ReaderMessage::RequestChunk {
-            book_id: 42,
-            offset: 12_648,
-        };
-        let n = req.encode(&mut buf).unwrap();
-        assert_eq!(n, 11);
-        assert_eq!(
-            AppPayload::decode(&buf[..n]).unwrap(),
-            AppPayload::Reader(req)
-        );
-    }
-
-    // -------------------------------------------------------------------------
     // AppPayload cross-app error dispatch checks
     // -------------------------------------------------------------------------
 
@@ -904,11 +848,13 @@ mod tests {
             AppPayload::decode(&[PROTOCOL_VERSION, 0xFF, 0x01]),
             Err(ProtoError::InvalidTag)
         );
+        // The Reader's old tag and hand-off command.
+        assert_eq!(AppPayload::decode(&[PROTOCOL_VERSION, 0x03, 0x01]), Err(ProtoError::InvalidTag));
+        assert_eq!(HandoffCmd::from_u8(2), Err(ProtoError::InvalidTag));
         // Cross-decoding Music payload via NavMessage::decode must fail with InvalidTag
         let mut buf = [0u8; 16];
         let n = MusicMessage::ClearLyrics.encode(&mut buf).unwrap();
         assert_eq!(NavMessage::decode(&buf[..n]), Err(ProtoError::InvalidTag));
-        assert_eq!(ReaderMessage::decode(&buf[..n]), Err(ProtoError::InvalidTag));
     }
 
     #[test]
@@ -968,27 +914,6 @@ mod tests {
         ];
         assert_eq!(
             MusicMessage::decode(&bad_syls),
-            Err(ProtoError::BufferTooSmall)
-        );
-
-        // Invalid ReaderMessage tag & oversized BookTextChunk (> 360 bytes)
-        assert_eq!(
-            ReaderMessage::decode(&[PROTOCOL_VERSION, APP_TAG_READER, 0x7F]),
-            Err(ProtoError::InvalidTag)
-        );
-        let mut oversized_chunk = [0u8; 380];
-        oversized_chunk[0] = PROTOCOL_VERSION;
-        oversized_chunk[1] = APP_TAG_READER;
-        oversized_chunk[2] = reader::TAG_CHUNK;
-        // book_id = 0, offset = 0 (bytes 3..11)
-        // text len = 361 (0x0169 -> LE [0x69, 0x01])
-        oversized_chunk[11] = 0x69;
-        oversized_chunk[12] = 0x01;
-        for b in &mut oversized_chunk[13..13 + 361] {
-            *b = b'a';
-        }
-        assert_eq!(
-            ReaderMessage::decode(&oversized_chunk[..13 + 361]),
             Err(ProtoError::BufferTooSmall)
         );
 

@@ -48,7 +48,7 @@
 | | `io-local-gpu-backend` | `RenderBackend` adapter bridging `io-local-ui` + `io-local-icons` + `io-local-font` to `Gpu25DRecorder` (batched `A8` runs) |
 | | `io-local-storage` | Read-only NOR/OTAV/Factory audit, SPI NAND driver, `nand_map` `NandBbt`, LittleFS `v2.0/v2.1` + `LfsFileStreamer` |
 | | `io-local-font` | Zero-heap `no_std` TrueType (`glyf`) rasterizer + 64B-aligned `GlyphAtlas<512,256,256>` `A8` Clock-LRU + ASCII fallback |
-| | `io-local-imu` | `LSM6DSO`/`ICM42688` driver, `MountMatrix` calibration, `SpatialStabilizer`, `GestureEngine`, `ReaderHeadControl` |
+| | `io-local-imu` | `LSM6DSO`/`ICM42688` driver, `MountMatrix` calibration, `SpatialStabilizer`, `GestureEngine` |
 | | `io-local-sensors` | `MixoOts` optical crown (`0x74`), button click/double/hold, Hall temple fold, dual fuel gauges, `W1160` ALS, `AW21104` LED |
 | **UI & Protocol** | `io-local-anim` | `no_std` `Spring1D`/`Spring2D`, easings, `Tween`, `DefaultAnimBank` |
 | | `io-local-icons` | Normalized `24×24` `no_std` vector icon library for HUD, nav maneuvers, media, status |
@@ -58,7 +58,6 @@
 | | `io-local-shell` | `PowerState` (`Off`/`Glance`/`Active`), `TransitionDirector`, `QuickPanel`, `ToastOverlay`, `LongPressCharge`, Handoff |
 | **5 OS Apps** | `io-local-app-hub` | Spatial Hub (`AppId::Hub = 0`): center clock + surrounding vector app ring |
 | `crates/apps/*` | `io-local-app-nav` | Amap 3D vector & Lite maneuver HUD (`AppId::Nav = 1`) with near-junction banner |
-| | `io-local-app-reader` | Offline CJK book reader (`AppId::Reader = 2`) with pitch-follow & roll-speed control |
 | | `io-local-app-music` | QQ Music spring-scrolled char-by-char sweep lyrics & remote controls (`AppId::Music = 3`) |
 | | `io-local-app-settings` | System settings (`AppId::Settings = 4`): optics, gestures, diagnostics, Stock rollback |
 | **Binaries** | `io-local-firmware` | Cortex-M55 binary running 5 Embassy tasks: `watchdog_task`, `bluetooth_task`, `display_ui_task`, `imu_task`, `sensors_task` |
@@ -82,12 +81,9 @@
 | **HeadUp / HeadDown** | Pitch past `±wake_angle_deg` (`12°..32°`, default `19°`), `8°` hysteresis, `|roll| < 20°`, `2.0 s` cooldown | Wakes `Off` -> split-slide **`Glance`** (`-48 px`/`+48 px` `EaseOutExpo`, `4.5 s` idle auto-sleep) |
 | **Nod Confirm** | Pitch `gx < -45 dps` then `> +35 dps` within `550 ms` | Dismisses active `ToastOverlay`; else routes to app if `AppCapabilities::allow_nod_confirm` |
 
-### Spatial Pointer, Reader Head Control & Ear-Touch Handoff
+### Spatial Pointer & Ear-Touch Handoff
 
 - **IMU Radial Dimming Pointer (`ImuPointer`)**: Disabled globally by default; activates on the **Quick Control Panel** (`3×2`: 亮度 `40%/70%/95%`, 焦距 `1.5m/2.5m/5.0m`, 自动亮屏 `抬头/低头/关闭`, 轻打扰, 设置, 立即熄屏) or apps setting `AppCapabilities::imu_pointer`. Uses a hysteretic angular micro-deadzone (`0.28°` wake / `0.06°` track / `300 ms` settle), magnetic pull (`0.48`), an `L8` radial dimming mask (`outer_r = 25 px`, `inner_factor = 0.20`), crisp cursor ring (`r = 7.2 px`, center dot `1.4 px`) on `depth::CURSOR`, and binocular hover parallax lift (`depth::SURFACE -> depth::HOVER`).
-- **Reader Pitch-Follow & Roll-Speed Control (`ReaderHeadControl`)**:
-  - *Pitch velocity* (relative to neutral zero): deadzone `[-6.0°, +3.0°]` -> `0.0`; pitch down to `-20.0°` -> `+1.0` (`u²` convex scroll); pitch up to `+15.0°` -> `-0.55` (`-0.55·u²` rewind).
-  - *Roll auto-scroll multiplier*: deadzone `[-4.0°, +4.0°]` -> `1.0×`; right tilt `+4°..+20°` -> `1.0×..2.6×` (`smoothstep`); left tilt `-4°..-14°` -> `1.0×..0.0×`; pause plateau `[-17.0°, -14.0°]` -> `0.0×`; reverse `-17°..-24°` -> `0.0×..-0.35×`.
 - **Ear-Touch Handoff (`EarTouchFusionEngine` + `HandoffLifecycleController`)**:
   - *4-Gate Trigger*: Proximity NEAR (`<= 2.0 cm`) **AND** upright phone-to-ear gravity (`gy > 5.5`, `|gz| < 6.5`) **AND** BLE RSSI EMA `>= threshold` (default `-54 dBm`, rising or `>= threshold + 3 dBm`) **AND** `2500 ms` cooldown -> haptic confirm -> `su -c input keyevent 223` sleeps phone -> sends `0x0F HandoffCmd::Start{Nav|Music|Reader}`.
   - *All 3 Exit Paths*:
@@ -139,9 +135,9 @@ Transport: BLE GATT Service `0xB81D` (Write `EA8B70D5-2BD3-49AB-9C31-9C38B2C3C4F
 
 | Channel (`Biz`) | Envelope | Messages & Direction |
 |---|---|---|
-| **`0x0F` System** | `[0x01, tag]` | `0x01` `ClockSync` (P->G, 10 B) · `0x02` `PhoneState` (P->G, 6 B) · `0x03` `SettingsSync` (Bi-dir, 9 B) · `0x04` `HandoffCmd` (P->G, 3 B: `StartNav/Music/Reader`, `WakeHome`, `PauseByPhoneWake`, `StopProjection`) · `0x05` `GlassesStatus` (G->P, 10 B) |
+| **`0x0F` System** | `[0x01, tag]` | `0x01` `ClockSync` (P->G, 10 B) · `0x02` `PhoneState` (P->G, 6 B) · `0x03` `SettingsSync` (Bi-dir, 9 B) · `0x04` `HandoffCmd` (P->G, 3 B: `StartNav/Music`, `WakeHome`, `PauseByPhoneWake`, `StopProjection`) · `0x05` `GlassesStatus` (G->P, 10 B) |
 | **`0x15` Notify** | `[0x01, tag]` | `0x01` `NotificationToast` (P->G, `<= 181 B`, wakes `PowerState::Off` cleanly) · `0x02` `NotificationDismiss` (P->G, 6 B) |
-| **`0xF1` App** | `[0x01, app, tag]` | **`0x01` Nav**: `0x01` `NavSummary`, `0x02` `NavVectorFrame` (<=24 route pts, <=20 buildings, <=4 POIs, `<= 468 B`), `0x03` `Stop` · **`0x02` Music**: `0x01` `MusicMeta`, `0x02` `MusicLyricLine` (<=32 syllables), `0x03` `ClearLyrics`, `0x04` `MusicControl` (G->P) · **`0x03` Reader**: `0x01` `BookMeta`, `0x02` `BookTextChunk` (<=360 B UTF-8), `0x03` `ReaderProgress` (G->P), `0x04` `RequestChunk` (G->P) |
+| **`0xF1` App** | `[0x01, app, tag]` | **`0x01` Nav**: `0x01` `NavSummary`, `0x02` `NavVectorFrame` (<=24 route pts, <=20 buildings, <=4 POIs, `<= 468 B`), `0x03` `Stop` · **`0x02` Music**: `0x01` `MusicMeta`, `0x02` `MusicLyricLine` (<=32 syllables), `0x03` `ClearLyrics`, `0x04` `MusicControl` (G->P) |
 | **`0xF3` Diag & Fast OTA** | Protobuf-lite (`kind`, JSON, raw) | `kind=1` LinkReport · `3` BootStatus · `4` RAM Log (`256 B` chunks) · `5` LiveTelemetry · `6` `{"end":1}` Stock Rollback · `10` Fast OTA Begin (`size/crc32/sha256`) · `11` Data (`200 B` chunks, window `8`) · `12` Commit & ITCM Flash |
 | **`0x09` OTA Preflight** | Protobuf-lite | `kind=1` `OsVersion` · `2` `BatteryLevel` · `3/4/11` rejected read-only during trial |
 
@@ -170,7 +166,7 @@ Run Rust commands from `D:\RayNeoOrange\RayNeoOrange` and Gradle commands from `
 cargo test --target x86_64-pc-windows-msvc `
   -p io-local-anim -p io-local-icons -p io-local-font -p io-local-protocol -p io-local-ui `
   -p io-local-gpu-backend -p io-local-app-sdk -p io-local-shell `
-  -p io-local-app-hub -p io-local-app-nav -p io-local-app-reader -p io-local-app-music -p io-local-app-settings `
+  -p io-local-app-hub -p io-local-app-nav -p io-local-app-music -p io-local-app-settings `
   -p io-local-desktop-sim -p io-local-storage
 cargo test --target x86_64-pc-windows-msvc -p io-local-gpu --no-default-features
 

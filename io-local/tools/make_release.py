@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Make the files of a GitHub release from the last audited build. See RELEASING.md.
 
-It writes the project's own two files, a description of the release and a signature over it, and
-nothing of RayNeo's. It stops, and leaves nothing, if a file holds a private name, more of RayNeo's
+It writes the project's own two files, the words of the glasses' log, a description of the release
+and a signature over it, and nothing of RayNeo's. It stops, and leaves nothing, if a file holds a private name, more of RayNeo's
 bytes than the few hardware tables that are in the source too, or if the package that Lens would
 build from the pieces is not the audited one. It sends nothing anywhere.
 
@@ -38,7 +38,7 @@ import pack_dual_10822 as pack  # noqa: E402
 LAYOUT = "1.0.8.22"
 VERSION = re.compile(r"io-local \d{6}\.\d{4}")
 HOME_PATH = re.compile(rb"/(?:home|Users)/[^/\x00-\x1f]{1,64}/")
-FILES = ("io-local-mux.bin", "io-local-payload.bin", "release.json", "release.json.sig")
+FILES = ("io-local-mux.bin", "io-local-payload.bin", "log-words.json", "release.json", "release.json.sig")
 # How much may be the same as in any one of RayNeo's files: the longest run, and all runs of 32 bytes
 # or more. What there is are register, filter and gain tables, and public ones such as AES and CRC.
 LONGEST_RUN, ALL_RUNS, ALL_RADIO_RUNS = 1024, 6 * 1024, 512
@@ -66,6 +66,21 @@ def scrub(payload):
     need(len(clean) == len(payload) and all(i in allowed for i in range(len(clean)) if clean[i] != payload[i]),
          "more than the paths would change in the payload")
     return bytes(clean), count
+
+
+def log_words(folder, version, payload):
+    """The words of the log of this one build, which the firmware itself has only as codes. The
+    folder has those of every build made here."""
+    found = []
+    for path in sorted(folder.glob("*.json")):
+        table = json.loads(path.read_text("utf-8"))
+        if table.get("version") == version:
+            found.append((path, table))
+    need(len(found) == 1, f"{folder} has {len(found)} files with the log's words of {version}, not one")
+    path, table = found[0]
+    need(re.fullmatch(r"[a-z0-9]{6}", table["id"]) and path.stem == table["id"] and table["lines"], f"{path} is not a file of words")
+    need(table["id"].encode() in payload, f"the payload does not name its log's words {table['id']}: they are of another build")
+    return table["id"], path.read_bytes()
 
 
 def private_names():
@@ -187,6 +202,38 @@ def earlier_versions(path, version):
     return versions[:10]
 
 
+def audited(build, candidate):
+    """The boot switcher, the payload and the version of the last build, if they are from the audited package."""
+    mux, built = (build / "io-local-mux.bin").read_bytes(), (build / "io-local-payload.bin").read_bytes()
+    version = json.loads((build / "io-local-payload.json").read_text())["version"]
+    need(VERSION.fullmatch(version), "the build has no version in its description. Run build-candidate.sh to its end")
+    report = json.loads(candidate.with_name(candidate.stem + "-audit.json").read_text())
+    need(report["offlineAudit"] == "PASS" and report["candidateSha256"] == piece(candidate.read_bytes())["sha256"],
+         "the package is not the audited one")
+    need(report["mux"]["sha256"] == piece(mux)["sha256"] and report["ioLocal"]["sha256"] == piece(built)["sha256"],
+         "the two files are not from the audited package")
+    return mux, built, version
+
+
+def package_facts(stock_zip, mux, payload, whole, audit):
+    """What Lens needs to build the package `whole` itself and to know that it did, as in release.json."""
+    with zipfile.ZipFile(whole) as package:
+        members = [{"name": m.filename, **piece(package.read(m))} for m in package.infolist()]
+        manifest = package.read("OtaFileInfo.json")
+    image = {
+        "patches": [{"at": at, "was": was.hex(), "bytes": new.hex()} for at, was, new in patches()],
+        "size": audit["dualAp"]["size"], "sha256": audit["dualAp"]["sha256"], "md5": audit["dualAp"]["md5"],
+        "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+    }
+    need(piece(from_recipe(stock_zip, mux, payload, image))["sha256"] == image["sha256"],
+         "Lens would not build the audited firmware from these pieces")
+    return {
+        "payload": {**piece(payload), "crc32": struct.unpack_from("<I", payload, 0x20)[0]}, "mux": piece(mux),
+        "stock": {"version": audit["stockVersion"], **piece(stock_zip.read_bytes())},
+        "image": image, "result": piece(whole.read_bytes()), "members": members,
+    }
+
+
 def make(args):
     build, out, key = args.build, args.out.resolve(), args.key.expanduser()
     need(ROOT != out and ROOT not in out.parents, "the output folder must be outside this repository")
@@ -194,16 +241,10 @@ def make(args):
     keep = args.keep_package.resolve() if args.keep_package else None
     need(keep is None or out not in keep.parents, "the whole package holds RayNeo's firmware: keep it out of the output folder")
 
-    mux, built = (build / "io-local-mux.bin").read_bytes(), (build / "io-local-payload.bin").read_bytes()
-    version = json.loads((build / "io-local-payload.json").read_text())["version"]
-    need(VERSION.fullmatch(version), "the build has no version in its description. Run build-candidate.sh to its end")
-    report = json.loads(args.candidate.with_name(args.candidate.stem + "-audit.json").read_text())
-    need(report["offlineAudit"] == "PASS" and report["candidateSha256"] == piece(args.candidate.read_bytes())["sha256"],
-         "the package is not the audited one")
-    need(report["mux"]["sha256"] == piece(mux)["sha256"] and report["ioLocal"]["sha256"] == piece(built)["sha256"],
-         "the two files are not from the audited package")
+    mux, built, version = audited(build, args.candidate)
 
     payload, paths = scrub(built)
+    words_id, words = log_words(build / "log-words", version, payload)
     work = Path(tempfile.mkdtemp(prefix="io-local-release-"))
     try:
         # The audited package again, with the changed payload in it, through the same tool and audit.
@@ -213,25 +254,15 @@ def make(args):
         whole = work / "package.zip"
         candidate_tool.repack(args.stock_zip, bytes(main), whole)
         audit = candidate_tool.audit(args.stock_zip, whole)
-        with zipfile.ZipFile(whole) as package:
-            members = [{"name": m.filename, **piece(package.read(m))} for m in package.infolist()]
-            manifest = package.read("OtaFileInfo.json")
-        image = {
-            "patches": [{"at": at, "was": was.hex(), "bytes": new.hex()} for at, was, new in patches()],
-            "size": audit["dualAp"]["size"], "sha256": audit["dualAp"]["sha256"], "md5": audit["dualAp"]["md5"],
-            "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
-        }
-        need(piece(from_recipe(args.stock_zip, mux, payload, image))["sha256"] == image["sha256"],
-             "Lens would not build the audited firmware from these pieces")
+        facts = package_facts(args.stock_zip, mux, payload, whole, audit)
         release = {
             "format": 1, "version": version, "layout": LAYOUT, "min_lens": args.min_lens, "notes": args.notes,
-            "payload": {**piece(payload), "crc32": struct.unpack_from("<I", payload, 0x20)[0]}, "mux": piece(mux),
-            "stock": {"version": audit["stockVersion"], **piece(args.stock_zip.read_bytes())},
-            "image": image, "result": piece(whole.read_bytes()), "members": members,
+            "payload": facts["payload"], "mux": facts["mux"], "log_words": {"id": words_id, **piece(words)},
+            "stock": facts["stock"], "image": facts["image"], "result": facts["result"], "members": facts["members"],
             "earlier": earlier_versions(args.earlier, version),
         }
         text = (json.dumps(release, indent=2, ensure_ascii=False) + "\n").encode()
-        ours = {"io-local-mux.bin": mux, "io-local-payload.bin": payload, "release.json": text}
+        ours = {"io-local-mux.bin": mux, "io-local-payload.bin": payload, "log-words.json": words, "release.json": text}
         check_private(ours, private_names())
         shared = check_rayneo({name: ours[name] for name in FILES[:2]}, args.stock_zip)
         signature, public = sign(key, text)
@@ -251,7 +282,7 @@ def main():
     built = HERE.parent / "firmware/target"
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stock-zip", type=Path, default=os.environ.get("STOCK_ZIP"), help="RayNeo's update file; or STOCK_ZIP")
-    parser.add_argument("--build", type=Path, default=built / "dual-10822", help="folder with the boot switcher and the payload")
+    parser.add_argument("--build", type=Path, default=built / "dual-10822", help="folder with the boot switcher, the payload and log-words/")
     parser.add_argument("--candidate", type=Path, default=built / "candidate/io-local-dual-1.0.8.22.zip", help="the audited package")
     parser.add_argument("--key", type=Path, required=True, help="the Ed25519 private key, outside this repository")
     parser.add_argument("--min-lens", type=int, required=True, help="the lowest build number of Lens that may use this release")

@@ -31,7 +31,8 @@ pub const FIELD_RECENT_SUMMARY: u8 = 7;
 pub const FIELD_LAST_QUESTION: u8 = 8;
 pub const FIELD_LAST_ANSWER: u8 = 9;
 pub const FIELD_TODOS: u8 = 10;
-/// List row: `title SEP due`.
+/// List row: `title SEP due SEP tag`. The tag is six hex digits by which the phone knows that to-do
+/// again whatever its place or its words (see [`TODO_LATE`]); an older Lens sends none.
 pub const FIELD_TODO: u8 = 11;
 /// List row: `when SEP title SEP summary`.
 pub const FIELD_MEETING: u8 = 12;
@@ -114,8 +115,28 @@ pub const NEEDS_BYTES: usize = 240;
 pub const FIELD_TIMERS: u8 = 37;
 pub const TIMERS_BYTES: usize = 48;
 pub const MAX_TIMERS: usize = 3;
+/// Whether there are coding agents to show: `1`, or `0` when the phone works without a relay or
+/// the relay has no program that runs them. It says what can be, not whether any agent runs now.
+/// The glasses save it, and have the Agents page in their app menu only after a `1`.
+pub const FIELD_HAS_AGENTS: u8 = 38;
+/// What on this board the phone can no longer vouch for, in words for the lens, parts separated by
+/// [`SEPARATOR`]: the calendar, then the to-dos. `Calendar: no access␟`, `␟Reminders: not up to date`.
+/// Empty when all of it is as it should be.
+pub const FIELD_STALE: u8 = 39;
+/// Where the next event is: the minute it starts, as in `agenda`, a space, and the place. Or empty.
+pub const FIELD_EVENT_PLACE: u8 = 40;
+/// How old what the phone last sent is, in whole minutes by the phone's own knowledge, spaces
+/// between: the weather, the calendar, the to-dos, the agents, the phone's battery. `-` says
+/// nothing about one. Sent after what changed was sent, and every few minutes when nothing did:
+/// the other fields are sent only when they change, so without this the glasses could not tell
+/// "still so" from "not asked". The glasses count on from there by their own clock.
+pub const FIELD_FRESH: u8 = 45;
 
-const NAMES: [(&str, u8); 37] = [
+/// The phone has a moment the wearer marked: its name, as [`encode_mark`] gave it, in digits. The
+/// glasses then let it go and send the next. Not something to show.
+pub const FIELD_MARKED: u8 = 41;
+
+const NAMES: [(&str, u8); 42] = [
     ("nextEvent", FIELD_NEXT_EVENT),
     ("weather", FIELD_WEATHER),
     ("nextReminder", FIELD_NEXT_REMINDER),
@@ -153,6 +174,11 @@ const NAMES: [(&str, u8); 37] = [
     ("pause", FIELD_PAUSE),
     ("agentNeeds", FIELD_AGENT_NEEDS),
     ("timers", FIELD_TIMERS),
+    ("hasAgents", FIELD_HAS_AGENTS),
+    ("stale", FIELD_STALE),
+    ("eventPlace", FIELD_EVENT_PLACE),
+    ("marked", FIELD_MARKED),
+    ("fresh", FIELD_FRESH),
 ];
 
 pub fn field_id(name: &str) -> Option<u8> {
@@ -171,6 +197,10 @@ pub const fn is_indexed(field: u8) -> bool {
     )
 }
 
+/// The action for a to-do ticked off while the phone was away: `index`, `rev` and `arg` are the three
+/// bytes of its tag, highest first, and no place in a list. The phone answers it with its list.
+pub const TODO_LATE: &str = "todoLate";
+
 /// The payload of a kind 7 frame, ready for `Business::AppUpdate`.
 pub fn encode_action(
     action: &str,
@@ -187,6 +217,23 @@ pub fn encode_action(
     )
     .map_err(|_| RnLinkError::BufferTooSmall)?;
     rnlink::encode_envelope(KIND_ACTION, json.as_bytes(), &[], out)
+}
+
+/// The payload of a kind 7 frame for a moment the wearer marked: `at`, its name (seconds from the
+/// start of 2020 on the glasses' clock), and `age`, how many seconds ago it was, left out when
+/// that is not known. It is sent again, after each connection, until [`FIELD_MARKED`] names it.
+pub fn encode_mark(at: u32, age_s: Option<u32>, out: &mut [u8]) -> Result<usize, RnLinkError> {
+    let mut json = String::<96>::new();
+    let wrote = write!(json, "{{\"action\":\"mark\",\"index\":0,\"rev\":0,\"arg\":0,\"at\":{}", at)
+        .and_then(|()| age_s.map_or(Ok(()), |age| write!(json, ",\"age\":{}", age)))
+        .and_then(|()| json.write_str("}"));
+    wrote.map_err(|_| RnLinkError::BufferTooSmall)?;
+    rnlink::encode_envelope(KIND_ACTION, json.as_bytes(), &[], out)
+}
+
+/// The name in a [`FIELD_MARKED`].
+pub fn marked(value: &[u8]) -> Option<u32> {
+    core::str::from_utf8(value).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -213,6 +260,18 @@ mod tests {
             br#"{"action":"todoDone","index":3,"rev":200,"arg":0}"#
         );
         assert!(envelope.binary.is_empty());
+    }
+
+    #[test]
+    fn a_mark_says_when_it_was_and_how_long_ago() {
+        let mut out = [0u8; 128];
+        let len = encode_mark(220_500_000, Some(7), &mut out).unwrap();
+        let envelope = rnlink::decode_envelope(&out[..len]).unwrap();
+        assert_eq!((envelope.kind, envelope.meta_json), (KIND_ACTION, br#"{"action":"mark","index":0,"rev":0,"arg":0,"at":220500000,"age":7}"#.as_slice()));
+        let len = encode_mark(5, None, &mut out).unwrap();
+        assert_eq!(rnlink::decode_envelope(&out[..len]).unwrap().meta_json, br#"{"action":"mark","index":0,"rev":0,"arg":0,"at":5}"#);
+        assert!(encode_mark(u32::MAX, Some(u32::MAX), &mut out).unwrap() <= 128);
+        assert_eq!((marked(b"220500000"), marked(b""), marked(b"x")), (Some(220_500_000), None, None));
     }
 
     #[test]

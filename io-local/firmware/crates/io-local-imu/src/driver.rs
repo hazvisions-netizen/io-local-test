@@ -538,6 +538,10 @@ fn init_icm45608_apex_tap_bus<B: IcmBus>(i2c: &B, sensitivity: u8) -> Result<(),
 /// rebound never emit duplicate `TempleTap` actions.
 pub const HW_TAP_COOLDOWN_US: u64 = 320_000;
 
+/// A tap that is suppressed but came at least this long after the one accepted is not that one's
+/// rebound: it may be the second of two quick taps ([`HardwareTapDebouncer::is_second`]).
+pub const HW_TAP_REBOUND_US: u64 = 180_000;
+
 /// Event emitted by the IMU's on-chip hardware tap detector (ICM-45608 APEX / LSM6DSR/O Tap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardwareTapEvent {
@@ -594,6 +598,13 @@ impl HardwareTapDebouncer {
     #[inline]
     pub fn reset(&mut self) {
         self.last_accepted_us = None;
+    }
+
+    /// For a tap [`accept`](Self::accept) has just refused: whether it is far enough from the last
+    /// one accepted to be another tap and not its rebound.
+    #[inline]
+    pub fn is_second(&self, now_us: u64) -> bool {
+        self.last_accepted_us.is_some_and(|last| now_us.saturating_sub(last) >= HW_TAP_REBOUND_US)
     }
 
     /// Evaluate a hardware tap detected at `now_us`.
@@ -1756,6 +1767,8 @@ mod tests {
         assert!(!deb.accept(110_000));
         assert!(!deb.accept(220_000));
         assert!(!deb.accept(419_999));
+        // Only the last of them can be the second of two quick taps.
+        assert_eq!([110_000, 220_000, 419_999].map(|at| deb.is_second(at)), [false, false, true]);
 
         // Intentional next tap once 320 ms cooldown has elapsed fires cleanly.
         assert!(deb.accept(420_000));

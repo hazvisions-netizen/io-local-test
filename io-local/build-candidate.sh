@@ -21,10 +21,20 @@ cd "$here/firmware"
 cargo build --offline --locked --release -p io-local-mux
 # Each build names itself, so Lens can tell whether the glasses already run this one.
 version="io-local $(date -u +%y%m%d.%H%M)"
-IO_LOCAL_OS_VERSION="$version" IO_LOCAL_LINKER_SCRIPT=link-mux-10822.ld IO_LOCAL_BT_RADIO_EXTERNAL=1 \
-  cargo build --offline --locked --release -p io-local-firmware --target thumbv8m.main-none-eabihf
+# The firmware names its source files in crash messages. Without these it holds the builder's home
+# folder too, and is 1 KB larger. Not in .cargo/config.toml: there it would change the switcher's bytes.
+paths=("$(rustc --print sysroot)/lib/rustlib/src/rust=" "crates=" "crates/apps=")
+for folder in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/; do paths+=("${folder%/}="); done
+short="$(printf "'--remap-path-prefix=%s'," "${paths[@]}")"
+# The log leaves the glasses as codes. Their words are kept beside the payload under this build's
+# own name, where the relay finds them. Without the feature and the last line the log is plain text.
+log_id="$(python3 -I -c 'import secrets; print("".join(secrets.choice("abcdefghijkmnpqrstuvwxyz23456789") for _ in range(6)))')"
+IO_LOCAL_LOG_ID="$log_id" IO_LOCAL_OS_VERSION="$version" IO_LOCAL_LINKER_SCRIPT=link-mux-10822.ld IO_LOCAL_BT_RADIO_EXTERNAL=1 \
+  cargo build --offline --locked --release -p io-local-firmware --features log-codes --target thumbv8m.main-none-eabihf \
+  --config "target.'thumbv8m.main-none-eabihf'.rustflags=[$short]"
 
 release=target/thumbv8m.main-none-eabihf/release
+python3 "$here/tools/log_words.py" "$release/io-local-firmware" "$work/log-words" "$version"
 python3 tools/pack_dual_10822.py --stock-ap "$work/stock_nuttx_ap.bin" --bt-radio "$work/bt_radio.bin" \
   --mux-elf "$release/io-local-mux" --io-local-elf "$release/io-local-firmware" --out-dir "$work"
 python3 "$here/tools/make_candidate.py" --stock-zip "$STOCK_ZIP" --dual-ap "$work/nuttx_ap.bin" --out "$OUT"

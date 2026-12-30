@@ -6,6 +6,8 @@ struct Segment: Codable, Sendable, Hashable {
     let text: String
     /// Who said it, when the desktop knew the voice. Older relays leave it out.
     var speaker: String?
+    /// It was taken for television, radio or a recording (true), or the wearer said it was real (false).
+    var media: Bool?
 }
 
 /// A voice the desktop can tell apart: a named person, or one heard often enough to be worth naming.
@@ -48,6 +50,11 @@ struct Meeting: Codable, Sendable, Identifiable, Hashable {
     var segments: [Segment]
     var notes: [Note]
     var summary: String
+    /// "ambient" for a stretch of all-day listening, and the id of the one a write-up was cut from.
+    var kind: String?
+    var heardBy: String?
+    /// The write-up with where each line is from. Older relays, and meetings written up before, leave it out.
+    var writeUp: WriteUp?
 
     var transcript: String { segments.map(\.text).joined(separator: "\n") }
 }
@@ -116,6 +123,7 @@ extension ISO8601DateFormatter {
 /// Client for the relay on the desktop. There is no key: `tailscale serve` tells the relay which Tailscale
 /// account is calling, and the relay only answers its owner.
 struct Relay: Sendable {
+    /// With two addresses, one of them: which is called is chosen for each request (`RelayRoute`).
     let base: URL
 
     /// The relay at the address typed on this phone, or nil while there is none, or Lens is set to work without it.
@@ -164,6 +172,9 @@ struct Relay: Sendable {
         return (request, try JSONEncoder().encode(payload))
     }
 
+    /// What it says of itself.
+    func health() async throws -> RelayAddress.Health { try await send(request("/api/health"), timeout: 10) }
+
     func glassesSettings() async throws -> GlassesSettingsState {
         try await send(request("/api/glasses/settings"), timeout: 20)
     }
@@ -198,6 +209,8 @@ struct Relay: Sendable {
         var cancel: Bool?
         var all: Bool?
         var at: String?
+        /// Not a timer but an alarm: to set, take away or put off.
+        var alarm: WakeAlarmSaid?
     }
 
     /// What `/api/ask` says. Only the answer is always there.
@@ -220,6 +233,27 @@ struct Relay: Sendable {
             captured = try? parts.decodeIfPresent(ReminderItem.self, forKey: .captured)
             timer = try? parts.decodeIfPresent(TimerSaid.self, forKey: .timer)
         }
+    }
+
+    private struct Marked: Decodable, Sendable { let marks: [MarkedMoment] }
+    private struct MarkTaken: Decodable, Sendable { let mark: MarkedMoment }
+
+    /// A moment marked on the glasses. Sent again it is still one mark.
+    func mark(id: String, at: Date) async throws {
+        let (request, body) = try json("/api/marks", ["id": id, "at": ISO8601DateFormatter.relay.string(from: at)])
+        let _: MarkTaken = try await send(request, body: body, timeout: 20)
+    }
+
+    /// The moments marked on a day (`2026-12-24`), with what was being said at each. None from a relay before there were any.
+    func marked(on day: String) async throws -> [MarkedMoment] {
+        do {
+            let reply: Marked = try await send(request("/api/marks/\(day)"), timeout: 20)
+            return reply.marks
+        } catch RelayError.server(404, _) { return [] }
+    }
+
+    func unmark(_ id: String) async throws {
+        let _: [String: Bool] = try await send(request("/api/marks/\(id)", method: "DELETE"), timeout: 20)
     }
 
     /// The days of a month (`2026-12`) that have anything recorded, and the to-dos open now.
@@ -279,31 +313,39 @@ struct Relay: Sendable {
         return try await send(request, body: body, timeout: 20)
     }
 
-    /// One piece of a meeting, as a WAV file of what the glasses heard.
-    func upload(_ audio: Data, to id: String, seq: Int, notes: Bool) async throws -> ChunkResult {
-        let query = [URLQueryItem(name: "seq", value: String(seq)), URLQueryItem(name: "notes", value: notes ? "1" : "0")]
+    /// One piece of a meeting, as a WAV file of what the glasses heard, with when it began. Sent
+    /// twice, it is in the transcript once.
+    func upload(_ audio: Data, to id: String, seq: Int, notes: Bool, at: Date? = nil) async throws -> ChunkResult {
+        var query = [URLQueryItem(name: "seq", value: String(seq)), URLQueryItem(name: "notes", value: notes ? "1" : "0"),
+                     URLQueryItem(name: "clip", value: "\(id)-\(seq)")]
+        if let at { query.append(URLQueryItem(name: "at", value: ISO8601DateFormatter.relay.string(from: at))) }
         var request = try request("/api/meetings/\(id)/audio", query: query, method: "POST")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        return try await send(request, body: audio, timeout: 300)
+        return try await send(request, body: PackedSound.packed(audio), timeout: 300)
     }
 
     /// Sound the glasses kept while the phone was away, as a WAV file, with when it was recorded.
     /// The desktop puts it into the day's transcript where it belongs in time and does nothing
     /// else about it: no card, no answer, no reminder.
     /// `own` says where in it the wearer was speaking, by the glasses (`GlassesAudio.ownQuery`).
-    func uploadLate(_ audio: Data, to id: String, at: Date, known: Bool = false, own: String? = nil) async throws -> ChunkResult {
-        var query = [URLQueryItem(name: "at", value: ISO8601DateFormatter().string(from: at)),
+    /// `clip` is Lens's name for a sentence that may have reached the desktop already.
+    func uploadLate(_ audio: Data, to id: String, at: Date, known: Bool = false, own: String? = nil, clip: String? = nil) async throws -> ChunkResult {
+        var query = [URLQueryItem(name: "at", value: ISO8601DateFormatter.relay.string(from: at)),
                      URLQueryItem(name: "late", value: "1"), URLQueryItem(name: "notes", value: "0")]
+        if let clip { query.append(URLQueryItem(name: "clip", value: clip)) }
         if known { query.append(URLQueryItem(name: "known", value: "1")) }
-        if let own { query.append(URLQueryItem(name: "own", value: own)) }
+        query += GlassesAudio.ownItems(own)
+        query += await MediaHere.query(audio)
         var request = try request("/api/meetings/\(id)/audio", query: query, method: "POST")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        return try await send(request, body: audio, timeout: 300)
+        return try await send(request, body: PackedSound.packed(audio), timeout: 300)
     }
 
     /// Ends the meeting and has the relay write the summary. Can take a minute or two for a long meeting.
-    func finish(_ id: String) async throws -> Meeting {
-        try await send(request("/api/meetings/\(id)/finish", method: "POST"), body: Data(), timeout: 600)
+    /// `at` is when it ended, for one whose last pieces went only afterwards.
+    func finish(_ id: String, at: Date? = nil) async throws -> Meeting {
+        let query = at.map { [URLQueryItem(name: "at", value: ISO8601DateFormatter.relay.string(from: $0))] } ?? []
+        return try await send(request("/api/meetings/\(id)/finish", query: query, method: "POST"), body: Data(), timeout: 600)
     }
 
     func vocabulary() async throws -> [String] {
@@ -339,9 +381,27 @@ struct Relay: Sendable {
         "/api/agents/\(pane)/\(action)"
     }
 
+    /// The dashboard, the agents and the latest meetings in one answer, or word that nothing in it is
+    /// different. An older relay gives the dashboard alone, without a mark.
     func glance() async throws -> GlanceFeed {
-        try await send(request("/api/glance"), timeout: 20)
+        let from = base.absoluteString, both = [URLQueryItem(name: "with", value: "agents,recent")]
+        let mark = GlanceMemory.shared.mark(from: from).map { [URLQueryItem(name: "mark", value: $0)] } ?? []
+        let answer: GlanceFeed = try await send(request("/api/glance", query: both + mark), timeout: 20)
+        if let feed = GlanceMemory.shared.take(answer, from: from) { return feed }
+        let whole: GlanceFeed = try await send(request("/api/glance", query: both), timeout: 20)
+        return GlanceMemory.shared.take(whole, from: from) ?? whole
     }
+
+    /// Whether the relay has Herdr, whether that runs, and how many agents are in it. Numbers only.
+    struct AgentsState: Decodable, Sendable, Equatable {
+        let herdr: Bool
+        let running: Bool
+        let agents: Int
+        let needsYou: Int
+        let working: Int
+    }
+
+    func agentsState() async throws -> AgentsState { try await send(request("/api/agents/state"), timeout: 20) }
 
     func agents() async throws -> [AgentInfo] {
         struct Reply: Decodable, Sendable { let agents: [AgentInfo] }
@@ -352,6 +412,22 @@ struct Relay: Sendable {
     func recent() async throws -> [RecentMeeting] {
         let reply: [String: [RecentMeeting]] = try await send(request("/api/recent"), timeout: 20)
         return reply["meetings"] ?? []
+    }
+
+    /// Its own to-dos, and those ticked off there lately, which an older relay does not tell.
+    func todos() async throws -> (open: [RelayTodos.Todo], done: [RelayTodos.Todo]) {
+        struct Row: Decodable, Sendable {
+            let title: String
+            let due: String?
+            let at: String
+            var todo: RelayTodos.Todo? { RemindersBridge.date(at).map { .init(title: title, due: due, at: $0) } }
+        }
+        struct Reply: Decodable, Sendable {
+            let todos: [Row]
+            let done: [Row]?
+        }
+        let reply: Reply = try await send(request("/api/todos"), timeout: 20)
+        return (reply.todos.compactMap(\.todo), (reply.done ?? []).compactMap(\.todo))
     }
 
     func todoDone(_ title: String) async throws {
@@ -479,7 +555,8 @@ struct Relay: Sendable {
             query.append(URLQueryItem(name: "two", value: "1"))
             query.append(URLQueryItem(name: "session", value: session))
         }
-        if let own { query.append(URLQueryItem(name: "own", value: own)) }
+        // Not the pickup's marks: who says which half of a conversation is settled as it was.
+        query += GlassesAudio.ownItems(own).prefix(1)
         var request = try request("/api/translate", query: query, method: "POST")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
         // A draft is replaced within the second, so one that has not come by then is not waited for.
@@ -511,12 +588,19 @@ struct Relay: Sendable {
     /// desktop leave out anything not said by a named voice.
     /// `own` says where in it the wearer was speaking, by the glasses (`GlassesAudio.ownQuery`).
     func proactive(_ audio: Data, meeting: String?, known: Bool = false, own: String? = nil) async throws -> Proactive {
+        try await proactive(audio, meeting: meeting, known: known, own: own, clip: nil)
+    }
+
+    /// The same with Lens's name for the sentence, so that it is kept once if it has to go again.
+    func proactive(_ audio: Data, meeting: String?, known: Bool, own: String?, clip: String?) async throws -> Proactive {
         var query = meeting.map { [URLQueryItem(name: "meeting", value: $0)] } ?? []
+        if let clip { query.append(URLQueryItem(name: "clip", value: clip)) }
         if known { query.append(URLQueryItem(name: "known", value: "1")) }
-        if let own { query.append(URLQueryItem(name: "own", value: own)) }
+        query += GlassesAudio.ownItems(own)
+        query += await MediaHere.query(audio)
         var request = try request("/api/proactive", query: query, method: "POST")
         request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
-        return try await send(request, body: audio, timeout: 20)
+        return try await send(request, body: PackedSound.packed(audio), timeout: 20)
     }
 
     /// The rest of a sentence's reply, once the desktop has it. It waits there, not here.

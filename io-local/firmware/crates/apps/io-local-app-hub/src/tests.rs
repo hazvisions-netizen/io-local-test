@@ -14,10 +14,14 @@ const LIVE: MenuTarget = MenuTarget::View(DashboardView::Live);
 const AGENTS: MenuTarget = MenuTarget::View(DashboardView::Agents);
 const DAY: MenuTarget = MenuTarget::View(DashboardView::Day);
 const NAV: MenuTarget = MenuTarget::App(AppId::Nav);
-const READER: MenuTarget = MenuTarget::App(AppId::Reader);
 const SETTINGS: MenuTarget = MenuTarget::App(AppId::Settings);
 const APPS: MenuTarget = MenuTarget::App(AppId::Hosted);
-const ORDER: [MenuTarget; 9] = [DASH, TODOS, LIVE, AGENTS, DAY, NAV, READER, APPS, SETTINGS];
+const PROMPTER: MenuTarget = MenuTarget::App(AppId::Prompter);
+const ORDER: [MenuTarget; 9] = [NAV, APPS, PROMPTER, SETTINGS, DASH, TODOS, LIVE, AGENTS, DAY];
+/// The row where there are no coding agents to show.
+const WITHOUT: [MenuTarget; 8] = [NAV, APPS, PROMPTER, SETTINGS, DASH, TODOS, LIVE, DAY];
+/// Where the Dashboard stands in the row, and the menu opens.
+const START: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Cmd {
@@ -125,11 +129,21 @@ struct Rig {
 }
 
 impl Rig {
+    /// With coding agents to show, so with all eight items.
     fn new() -> Self {
-        let mut rig = Self { hub: HubApp::new(), sys: SystemSnapshot::default(), anim: DefaultAnimBank::new(), cmds: ShellCmdQueue::new(), yaw: 30.0 };
+        Self::told(true)
+    }
+
+    fn told(agents: bool) -> Self {
+        let mut rig = Self { hub: HubApp::new(), sys: SystemSnapshot { agents, ..SystemSnapshot::default() }, anim: DefaultAnimBank::new(), cmds: ShellCmdQueue::new(), yaw: 30.0 };
         rig.hub.on_enter(&rig.sys);
         rig.read(0.0);
         rig
+    }
+
+    /// The whole row, by going along it.
+    fn row(&self) -> Vec<MenuTarget> {
+        (0..self.hub.count()).map(|index| self.hub.item(index).target).collect()
     }
 
     fn with_dwell() -> Self {
@@ -203,16 +217,128 @@ impl Rig {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn the_one_menu_lists_home_the_dashboards_views_the_apps_and_settings_last() {
+fn the_one_menu_lists_the_apps_then_home_then_the_dashboards_views() {
     let targets: Vec<MenuTarget> = MENU_ITEMS.iter().map(|item| item.target).collect();
     assert_eq!(targets, ORDER);
     let labels: Vec<&str> = MENU_ITEMS.iter().map(|item| item.label).collect();
-    assert_eq!(labels, ["Dashboard", "To-dos", "Live", "Agents", "Day", "Navigation", "Reader", "Apps", "Settings"]);
+    assert_eq!(labels, ["Navigation", "Apps", "Teleprompter", "Settings", "Dashboard", "To-dos", "Live", "Agents", "Day"]);
     // No speaker, no Music; and the menu does not list itself.
     assert!(!targets.contains(&MenuTarget::App(AppId::Music)));
     assert!(!targets.contains(&MenuTarget::App(AppId::Hub)));
-    // It always opens on the first item, the way home.
-    assert_eq!(Rig::new().at(), DASH);
+}
+
+#[test]
+fn the_menu_opens_on_the_dashboard_in_the_middle_of_the_row() {
+    let rig = Rig::new();
+    assert_eq!(usize::from(MENU_START), START);
+    assert_eq!(rig.hub.selected_index(), START);
+    assert_eq!(rig.hub.menu().position(), START as f32);
+    assert_eq!(rig.at(), DASH);
+    // Four items either way; without Agents three to its right.
+    assert_eq!((START, ORDER.len() - 1 - START, WITHOUT.len() - 1 - START), (4, 4, 3));
+}
+
+// ---------------------------------------------------------------------------------------
+// With and without Agents
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn agents_is_in_the_row_only_where_there_are_agents_to_show() {
+    assert!(!SystemSnapshot::default().agents, "glasses that were never told have none");
+    for (rig, row) in [(Rig::told(true), &ORDER[..]), (Rig::told(false), &WITHOUT[..])] {
+        assert_eq!(rig.row(), row);
+        assert_eq!(rig.at(), DASH);
+        assert_eq!(rig.hub.selected_index(), START);
+        assert_eq!(rig.hub.item_x(START), VIEWPORT_CX);
+    }
+    assert!(Rig::told(true).hub.focus(AGENTS));
+    assert!(!Rig::told(false).hub.focus(AGENTS));
+}
+
+#[test]
+fn without_agents_the_head_reaches_both_ends_from_the_middle_in_one_turn() {
+    for (deg, row) in [(-7.0, &[SETTINGS, PROMPTER, APPS, NAV][..]), (7.0, &[TODOS, LIVE, DAY])] {
+        let mut rig = Rig::told(false);
+        for target in row {
+            rig.turn(deg, 20.0);
+            assert_eq!(rig.at(), *target);
+        }
+        // And there it stops.
+        let end = row[row.len() - 1];
+        rig.turn(deg * 3.0, 20.0);
+        assert_eq!(rig.at(), end);
+        let mut rig = Rig::told(false);
+        rig.turn(deg * row.len() as f32 - deg.signum() * 2.5, 20.0);
+        assert_eq!(rig.at(), end);
+    }
+}
+
+#[test]
+fn without_agents_the_crown_walks_the_row_and_comes_round_its_ends() {
+    let mut rig = Rig::told(false);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        seen.push(rig.at());
+        rig.input(AppInput::CrownRotate(1));
+    }
+    assert_eq!(seen, [DASH, TODOS, LIVE, DAY, NAV, APPS, PROMPTER, SETTINGS]);
+    assert_eq!(rig.at(), DASH);
+    for (steps, target) in [(-4, NAV), (4, NAV), (3, DAY), (-5, DAY)] {
+        let mut rig = Rig::told(false);
+        rig.input(AppInput::CrownRotate(steps));
+        assert_eq!(rig.at(), target, "{steps} steps");
+    }
+    for (index, target) in WITHOUT.iter().enumerate() {
+        let mut rig = Rig::told(false);
+        rig.input(AppInput::CrownRotate(index as i16 - START as i16));
+        rig.input(AppInput::CrownPress);
+        assert_eq!(rig.opened(), Some(*target));
+    }
+}
+
+/// The phone may say so at any moment: the row stays as it opened until it is opened again.
+#[test]
+fn what_the_phone_says_changes_the_row_at_the_next_opening_only() {
+    for (before, after) in [(false, true), (true, false)] {
+        let mut rig = Rig::told(before);
+        let row = rig.row();
+        rig.input(AppInput::CrownRotate(3));
+        rig.rest(0.8);
+        let (at, picture) = (rig.at(), rig.draw().cmds);
+        rig.sys.agents = after;
+        rig.rest(0.5);
+        assert_eq!((rig.row(), rig.at()), (row.clone(), at));
+        assert_eq!(rig.draw().cmds, picture);
+        // It still comes round the ends as it did, and opens what it shows.
+        rig.input(AppInput::CrownRotate(row.len() as i16));
+        assert_eq!(rig.at(), at);
+        rig.input(AppInput::CrownPress);
+        assert_eq!(rig.opened(), Some(at));
+
+        rig.hub.on_exit();
+        rig.hub.on_enter(&rig.sys);
+        assert_eq!(rig.row(), if after { &ORDER[..] } else { &WITHOUT[..] });
+        assert_eq!(rig.at(), DASH);
+    }
+}
+
+/// The one item and its stop go, and the stops stand a little further apart to fill the rail.
+#[test]
+fn without_agents_the_picture_keeps_its_distances() {
+    let mut rig = Rig::told(false);
+    rig.input(AppInput::CrownRotate(2));
+    rig.rest(0.8);
+    let frame = rig.draw();
+    assert_eq!(frame.text("Live"), Some((270.0, 132.0, 22, 255)));
+    assert_eq!(frame.text("Day"), Some((420.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("Agents"), None);
+    assert!(frame.cmds.contains(&Cmd::Line { x0: 60.0, y0: 186.0, x1: 480.0, y1: 186.0, w: 2.0, luma: 68 }));
+    let stops: Vec<f32> = frame.cmds.iter().filter_map(|cmd| match cmd {
+        Cmd::Dot { cx, cy, r, luma: 119 } if *cy == 186.0 && *r == 3.5 => Some(*cx),
+        _ => None,
+    }).collect();
+    assert_eq!(stops, [60.0, 120.0, 180.0, 240.0, 300.0, 360.0, 480.0]);
+    assert_eq!(frame.caret_x(), Some(420.0));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -228,9 +354,11 @@ fn crown_steps_walk_the_row_both_ways_and_come_round_its_ends() {
         rig.input(AppInput::CrownRotate(1));
         seen.push(rig.at());
     }
-    assert_eq!(seen[..9], ORDER);
-    assert_eq!(seen[9], DASH, "round the end to the start");
-    // One step back from the first item is Settings: press, one step back, press.
+    // To the right end, Day, then round to the left end, Navigation, and on to the Dashboard.
+    assert_eq!(seen[..5], ORDER[START..]);
+    assert_eq!(seen[5..9], ORDER[..START]);
+    assert_eq!(seen[9], DASH, "all the way round to where it opened");
+    // One step back from the Dashboard is Settings: press, one step back, press.
     rig.input(AppInput::CrownRotate(-1));
     assert_eq!(rig.at(), SETTINGS);
     rig.input(AppInput::CrownRotate(-3));
@@ -243,10 +371,10 @@ fn crown_steps_walk_the_row_both_ways_and_come_round_its_ends() {
 /// does not now.
 #[test]
 fn a_press_or_a_tap_opens_what_is_chosen_and_a_nod_does_not() {
-    for (steps, target) in ORDER.iter().enumerate() {
+    for (index, target) in ORDER.iter().enumerate() {
         for input in [AppInput::CrownPress, AppInput::TempleTap] {
             let mut rig = Rig::new();
-            rig.input(AppInput::CrownRotate(steps as i16));
+            rig.input(AppInput::CrownRotate(index as i16 - START as i16));
             rig.input(AppInput::NodConfirm);
             assert_eq!(rig.opened(), None, "a nod opens nothing");
             rig.input(input);
@@ -275,7 +403,7 @@ fn a_step_makes_the_head_the_middle_of_the_new_item() {
     assert_eq!(rig.at(), DASH);
     rig.input(AppInput::CrownRotate(1));
     assert_eq!(rig.at(), TODOS);
-    assert_eq!(rig.hub.menu().position(), 1.0);
+    assert_eq!(rig.hub.menu().position(), 5.0);
     // The rest of the old way to To-dos no longer counts toward Live.
     rig.turn(3.5, 20.0);
     assert_eq!(rig.at(), TODOS);
@@ -293,7 +421,7 @@ fn a_step_makes_the_head_the_middle_of_the_new_item() {
 fn turning_the_head_chooses_with_hysteresis_seven_degrees_an_item() {
     let mut rig = Rig::new();
     rig.turn(1.4, 10.0);
-    assert_eq!(rig.hub.menu().position(), 0.0, "inside the dead zone nothing moves");
+    assert_eq!(rig.hub.menu().position(), 4.0, "inside the dead zone nothing moves");
     rig.turn(2.7, 10.0); // 4.1 degrees: 59 %
     assert_eq!(rig.at(), DASH);
     rig.turn(0.2, 10.0); // 4.3 degrees: 61 %
@@ -303,35 +431,106 @@ fn turning_the_head_chooses_with_hysteresis_seven_degrees_an_item() {
     rig.turn(-0.2, 10.0); // 2.7: 39 %
     assert_eq!(rig.at(), DASH);
     // The head does not come round the end as steps do.
-    rig.turn(-14.0, 10.0);
-    assert_eq!(rig.at(), DASH);
+    for _ in 0..3 {
+        rig.turn(-14.0, 10.0);
+        rig.rest(0.8);
+    }
+    assert_eq!(rig.at(), NAV);
     assert_eq!(rig.opened(), None, "turning the head opens nothing");
 }
 
-/// The row is 49 degrees long: the head moves the choice two items at most from where it
-/// last rested, and after 0.6 s of rest that place is the new middle.
+/// The head moves the choice four items at most from where it last rested, so both ends are
+/// one turn from the Dashboard; after 0.6 s of rest that place is the new middle.
 #[test]
-fn the_head_reaches_two_items_from_where_it_rested_and_no_further() {
+fn the_head_reaches_four_items_from_where_it_rested_and_no_further() {
     let mut rig = Rig::new();
-    rig.turn(40.0, 30.0);
-    assert_eq!(rig.at(), LIVE);
+    rig.turn(-40.0, 30.0);
+    assert_eq!(rig.at(), NAV);
     rig.rest(0.8);
-    assert_eq!(rig.hub.menu().position(), 2.0);
-    rig.turn(40.0, 30.0);
+    assert_eq!(rig.hub.menu().position(), 0.0);
+    // A long turn goes four items and stops.
+    rig.turn(60.0, 30.0);
+    assert_eq!(rig.at(), DASH);
+    rig.rest(0.8);
+    rig.turn(60.0, 30.0);
     assert_eq!(rig.at(), DAY);
-    rig.rest(0.8);
-    rig.turn(-8.0, 30.0);
-    assert_eq!(rig.at(), AGENTS);
+}
+
+/// From the Dashboard each end is one move of the head, with no rest on the way: four items
+/// to Navigation and four to Day. The angles are little more than the least that will do (60 %
+/// of the way to the last item).
+#[test]
+fn the_head_reaches_both_ends_from_the_middle_in_one_turn() {
+    let mut rig = Rig::new();
+    rig.turn(-25.5, 20.0);
+    assert_eq!(rig.at(), NAV);
+
+    let mut rig = Rig::new();
+    rig.turn(25.5, 20.0);
+    assert_eq!(rig.at(), DAY);
+
+    // Every item between is passed on the way, one at a time.
+    let mut rig = Rig::new();
+    for target in [TODOS, LIVE, AGENTS, DAY] {
+        rig.turn(7.0, 20.0);
+        assert_eq!(rig.at(), target);
+    }
+}
+
+#[test]
+fn the_crown_reaches_both_ends_from_the_middle_either_way_round() {
+    for (steps, target) in [(-4, NAV), (5, NAV), (4, DAY), (-5, DAY)] {
+        // In one go, and a step at a time.
+        let mut rig = Rig::new();
+        rig.input(AppInput::CrownRotate(steps));
+        assert_eq!(rig.at(), target, "{steps} steps");
+        let mut rig = Rig::new();
+        for _ in 0..steps.abs() {
+            rig.input(AppInput::CrownRotate(steps.signum()));
+        }
+        assert_eq!(rig.at(), target, "{steps} single steps");
+    }
+}
+
+/// At either end the head stops, and turning back answers at once; the crown comes round to
+/// the other end.
+#[test]
+fn at_each_end_the_head_stops_and_the_crown_comes_round() {
+    for (out, end, inward, other) in [(-1i16, NAV, APPS, DAY), (1, DAY, AGENTS, NAV)] {
+        let at_end = || {
+            let mut rig = Rig::new();
+            while rig.at() != end {
+                rig.input(AppInput::CrownRotate(out));
+            }
+            rig.rest(0.8);
+            rig
+        };
+        let mut rig = at_end();
+        let index = rig.hub.menu().position();
+        rig.turn(f32::from(out) * 40.0, 30.0);
+        assert_eq!(rig.at(), end);
+        assert_eq!(rig.hub.menu().position(), index, "the row does not go past its end");
+        rig.turn(f32::from(-out) * 4.5, 30.0);
+        assert_eq!(rig.at(), inward);
+
+        let mut rig = at_end();
+        rig.input(AppInput::CrownRotate(out));
+        assert_eq!(rig.at(), other);
+        rig.input(AppInput::CrownRotate(-out));
+        assert_eq!(rig.at(), end);
+    }
 }
 
 /// Was `hub_virtual_screen_wall_reanchoring_moves_back_immediately`.
 #[test]
 fn past_the_reach_turning_back_answers_at_once() {
     let mut rig = Rig::new();
-    rig.turn(40.0, 30.0);
-    assert_eq!(rig.at(), LIVE);
+    rig.turn(-40.0, 30.0);
+    rig.rest(0.8);
+    rig.turn(60.0, 30.0);
+    assert_eq!(rig.at(), DASH);
     rig.turn(-4.5, 30.0);
-    assert_eq!(rig.at(), TODOS);
+    assert_eq!(rig.at(), SETTINGS);
 }
 
 #[test]
@@ -369,7 +568,7 @@ fn under_a_banner_the_head_moves_nothing_and_is_zeroed_again_after() {
     assert_eq!(rig.at(), DASH);
     rig.sys.hold_still = false;
     rig.read(0.0);
-    assert_eq!(rig.hub.menu().position(), 0.0);
+    assert_eq!(rig.hub.menu().position(), 4.0);
     rig.turn(4.5, 20.0);
     assert_eq!(rig.at(), TODOS);
 }
@@ -388,7 +587,7 @@ fn yaw_wraps_across_the_seam_without_a_jump() {
         rig.tick();
     }
     assert_eq!(rig.at(), TODOS);
-    assert!(rig.hub.menu().position() < 1.0, "4.5 degrees, not 355");
+    assert!(rig.hub.menu().position() < 5.0, "4.5 degrees, not 355");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -512,7 +711,7 @@ fn a_step_or_a_choice_made_with_the_head_starts_the_eight_seconds_again() {
     rig.input(AppInput::CrownRotate(1));
     rig.rest(6.0);
     assert_eq!(rig.went_home(), 0);
-    rig.turn(-7.0, 20.0); // back to the first item by head
+    rig.turn(-7.0, 20.0); // back to the Dashboard by head
     assert_eq!(rig.at(), DASH);
     rig.rest(6.0);
     assert_eq!(rig.went_home(), 0);
@@ -536,7 +735,7 @@ fn nothing_is_redrawn_while_the_menu_rests() {
     assert!(rig.hub.capabilities().continuous_render, "the row eases to the new item");
     rig.rest(0.6);
     assert!(!rig.hub.capabilities().continuous_render);
-    assert_eq!(rig.hub.item_x(1), VIEWPORT_CX);
+    assert_eq!(rig.hub.item_x(START + 1), VIEWPORT_CX);
 }
 
 /// Was `state_hash_is_stable_when_idle_and_sensitive_to_visible_changes`.
@@ -557,14 +756,14 @@ fn the_state_hash_is_still_at_rest_and_moves_with_what_is_seen() {
 
 /// Was `on_enter_resets_focus_to_center_clock_and_targets_origin`.
 #[test]
-fn coming_back_to_the_menu_starts_it_again_on_the_first_item() {
+fn coming_back_to_the_menu_starts_it_again_on_the_dashboard() {
     let mut rig = Rig::new();
     rig.input(AppInput::CrownRotate(2));
     rig.rest(0.5);
     rig.hub.on_exit();
     rig.hub.on_enter(&rig.sys);
     assert_eq!(rig.at(), DASH);
-    assert_eq!(rig.hub.item_x(0), VIEWPORT_CX);
+    assert_eq!(rig.hub.item_x(START), VIEWPORT_CX);
     assert!(rig.hub.focus(SETTINGS));
     assert_eq!(rig.at(), SETTINGS);
     assert!(!rig.hub.focus(MenuTarget::App(AppId::Music)));
@@ -574,23 +773,23 @@ fn coming_back_to_the_menu_starts_it_again_on_the_first_item() {
 #[test]
 fn at_rest_the_chosen_item_is_centred_in_brackets_with_its_neighbours_dimmer() {
     let mut rig = Rig::new();
-    rig.input(AppInput::CrownRotate(5));
+    rig.input(AppInput::CrownRotate(2));
     rig.rest(0.8);
     let frame = rig.draw();
 
     // The chosen item: centre, 22 px, peak; brackets 148 x 140 round it.
-    assert_eq!(frame.text("Navigation"), Some((270.0, 132.0, 22, 255)));
+    assert_eq!(frame.text("Live"), Some((270.0, 132.0, 22, 255)));
     let mut corners = frame.bracket_corners();
     corners.sort_by(|a, b| a.partial_cmp(b).unwrap());
     assert_eq!(corners, [(201.0, 23.0), (201.0, 153.0), (339.0, 23.0), (339.0, 153.0)]);
 
     // Its neighbours: 150 px either side, 19 px, the quiet tier.
-    assert_eq!(frame.text("Day"), Some((120.0, 132.0, 19, 119)));
-    assert_eq!(frame.text("Reader"), Some((420.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("To-dos"), Some((120.0, 132.0, 19, 119)));
+    assert_eq!(frame.text("Agents"), Some((420.0, 132.0, 19, 119)));
     // Those beyond the key column are only a trace at the edge, and the rest are not drawn.
-    assert_eq!(frame.text("Apps"), Some((570.0, 132.0, 19, 68)));
-    assert_eq!(frame.text("Agents"), Some((-30.0, 132.0, 19, 68)));
-    assert_eq!(frame.text("Live"), None);
+    assert_eq!(frame.text("Day"), Some((570.0, 132.0, 19, 68)));
+    assert_eq!(frame.text("Dashboard"), Some((-30.0, 132.0, 19, 68)));
+    assert_eq!(frame.text("Settings"), None);
 
     // The rail: a rule, one stop an item (a ring for the chosen one), the caret on that stop.
     assert!(frame.cmds.contains(&Cmd::Line { x0: 58.0, y0: 186.0, x1: 482.0, y1: 186.0, w: 2.0, luma: 68 }));
@@ -598,39 +797,40 @@ fn at_rest_the_chosen_item_is_centred_in_brackets_with_its_neighbours_dimmer() {
         Cmd::Dot { cx, cy, r, luma: 119 } if *cy == 186.0 && *r == 3.5 => Some(*cx),
         _ => None,
     }).collect();
-    assert_eq!(stops, [58.0, 111.0, 164.0, 217.0, 270.0, 376.0, 429.0, 482.0]);
-    assert!(frame.cmds.contains(&Cmd::Circle { cx: 323.0, cy: 186.0, r: 6.0, w: 2.0, luma: 255 }));
-    assert_eq!(frame.caret_x(), Some(323.0));
+    assert_eq!(stops, [58.0, 111.0, 164.0, 217.0, 270.0, 323.0, 429.0, 482.0]);
+    assert!(frame.cmds.contains(&Cmd::Circle { cx: 376.0, cy: 186.0, r: 6.0, w: 2.0, luma: 255 }));
+    assert_eq!(frame.caret_x(), Some(376.0));
     assert_eq!(frame.text("Press: open  \u{b7}  press twice: dashboard").map(|t| (t.2, t.3)), Some((16, 187)));
 }
 
 #[test]
-fn the_menu_opens_with_the_first_item_centred_and_the_caret_on_the_first_stop() {
+fn the_menu_opens_with_the_dashboard_centred_and_the_caret_on_its_stop() {
     let mut rig = Rig::new();
     let frame = rig.draw();
     assert_eq!(frame.text("Dashboard"), Some((270.0, 132.0, 22, 255)));
     assert_eq!(frame.text("To-dos"), Some((420.0, 132.0, 19, 119)));
-    assert_eq!(frame.caret_x(), Some(58.0));
+    assert_eq!(frame.text("Settings"), Some((120.0, 132.0, 19, 119)));
+    assert_eq!(frame.caret_x(), Some(270.0));
 }
 
 #[test]
 fn mid_tilt_the_caret_is_between_two_stops_and_the_row_has_moved_with_the_head() {
     let mut rig = Rig::new();
-    rig.input(AppInput::CrownRotate(5));
+    rig.input(AppInput::CrownRotate(2));
     rig.rest(0.8);
-    rig.turn(3.85, 10.0); // 55 % of the way to Reader
+    rig.turn(3.85, 10.0); // 55 % of the way to Agents
     // The row follows the head smoothed, a moment behind it.
     rig.rest(0.3);
-    assert_eq!(rig.at(), NAV);
+    assert_eq!(rig.at(), LIVE);
     let frame = rig.draw();
     let caret = frame.caret_x().unwrap();
-    assert!(caret > 342.0 && caret < 364.0, "between the stops at 323 and 376: {caret}");
-    let (x, ..) = frame.text("Navigation").unwrap();
+    assert!(caret > 395.0 && caret < 417.0, "between the stops at 376 and 429: {caret}");
+    let (x, ..) = frame.text("Live").unwrap();
     assert!(x < 200.0, "the row has gone left under the head: {x}");
     // The brackets stay with the chosen item.
     assert!(frame.bracket_corners().iter().all(|(cx, _)| (cx - x).abs() < 75.0));
-    // And Apps has come into view.
-    assert!(frame.text("Apps").unwrap().0 < 500.0);
+    // And Day has come into view.
+    assert!(frame.text("Day").unwrap().0 < 500.0);
 }
 
 /// Nothing the panel cannot show well: no filled boxes, no bitmaps, no stroke under 2 px, and
@@ -669,7 +869,7 @@ fn the_picture_keeps_to_the_panels_rules() {
 #[test]
 fn the_brackets_glide_to_the_item_chosen_and_the_caret_does_not_shake_with_the_head() {
     let mut rig = Rig::new();
-    rig.input(AppInput::CrownRotate(5));
+    rig.input(AppInput::CrownRotate(2));
     rig.rest(0.8);
     let bracket_x = |rig: &mut Rig| -> f32 {
         let corners = rig.draw().bracket_corners();
@@ -685,9 +885,9 @@ fn the_brackets_glide_to_the_item_chosen_and_the_caret_does_not_shake_with_the_h
     for _ in 0..12 {
         rig.hub.tick(1.0 / 60.0, &rig.sys, &mut rig.anim, &mut cmds);
         assert!(rig.hub.capabilities().continuous_render);
-        // Against the row, in items: from Navigation (5) towards Reader (6).
-        let (reader_x, ..) = rig.draw().text("Reader").unwrap();
-        seen.push(6.0 + (bracket_x(&mut rig) - reader_x) / 150.0);
+        // Against the row, in items: from Live (5) towards Agents (6).
+        let (agents_x, ..) = rig.draw().text("Agents").unwrap();
+        seen.push(6.0 + (bracket_x(&mut rig) - agents_x) / 150.0);
     }
     assert!(seen[0] > 5.0 && seen[0] < 5.5, "{seen:?}");
     assert!(seen.windows(2).all(|pair| pair[1] >= pair[0]), "{seen:?}");
@@ -731,6 +931,6 @@ fn the_brackets_glide_to_the_item_chosen_and_the_caret_does_not_shake_with_the_h
     rig.rest(0.5);
     rig.input(AppInput::CrownRotate(-1));
     rig.hub.tick(1.0 / 60.0, &rig.sys, &mut rig.anim, &mut cmds);
-    let (chosen_x, ..) = rig.draw().text(MENU_ITEMS[rig.hub.selected_index()].label).unwrap();
+    let (chosen_x, ..) = rig.draw().text(rig.hub.item(rig.hub.selected_index()).label).unwrap();
     assert!((bracket_x(&mut rig) - chosen_x).abs() < 0.01);
 }

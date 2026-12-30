@@ -1,0 +1,10 @@
+[package]
+name = "recovery-chip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The few registers the switcher and the recovery program touch themselves"
+
+[dependencies]
+recovery-choice = { path = "../choice" }

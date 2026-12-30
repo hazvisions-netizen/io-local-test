@@ -374,26 +374,56 @@ fn the_one_block_test_touches_only_a_blank_block_and_leaves_it_blank() {
     assert_eq!(chip.pages, before, "stock's pages are as they were and the test block is blank again");
     assert!(test.erase_us > 0 && test.program_us > 0);
 
-    // A chip that does not keep what is written is caught, by page, and the block is erased again.
+    // A block that does not keep what is written is caught and blanked again, and the next is tried.
     let mut chip = Chip::new(&ring);
     chip.bad_program.insert(1003 * PAGES + 40);
-    let mut test = BlockTest::new(&ring);
-    while !test.finished() {
-        test.step(&mut chip, &mut || 0);
+    let test = tested(&mut chip, &ring, false);
+    assert_eq!((test.phase(), test.block(), test.tries, test.last), (TestPhase::Passed, 1002, 1, Some(("program", 1003, 40))));
+    assert!(chip.pages.values().all(|bytes| bytes.iter().all(|&b| b == 0xFF)));
+    // Three such blocks and the test has failed: it names the last, and tries no more.
+    for block in 1001..=1002 {
+        chip.bad_program.insert(block * PAGES + 7);
     }
-    assert_eq!(test.phase(), TestPhase::Failed("program", 40));
-    assert!(chip.pages.values().all(|bytes| bytes.iter().all(|&b| b == 0xFF)) || chip.pages.is_empty());
-    // A chip with no blank block among those looked at is left alone.
+    let test = tested(&mut chip, &ring, true);
+    assert_eq!((test.phase(), test.block()), (TestPhase::Failed("program", 7), 1001));
+    assert!(!chip.erases.contains_key(&1000));
+}
+
+fn tested(chip: &mut Chip, ring: &[u16], any: bool) -> BlockTest {
+    let mut test = BlockTest::idle();
+    test.reset(ring, any);
+    for _ in 0..600 {
+        if test.finished() {
+            return test;
+        }
+        test.step(chip, &mut || 0);
+    }
+    panic!("a phone asks no more often than this");
+}
+
+#[test]
+fn a_used_pair_is_searched_whole_for_a_blank_block_and_a_full_one_is_used_only_if_given_up() {
+    let ring: Vec<u16> = (467..=995).collect();
     let mut chip = Chip::new(&ring);
-    for block in 900..=1003u32 {
-        chip.pages.insert(block * PAGES, vec![0; PAGE]);
+    // Stock wrote every block but one far from the end, and that is not among the last 24.
+    for block in (467..=995u32).filter(|&block| block != 470) {
+        chip.pages.insert(block * PAGES + block % 4, vec![0; PAGE]);
     }
-    let mut test = BlockTest::new(&ring);
-    while !test.finished() {
-        test.step(&mut chip, &mut || 0);
-    }
-    assert_eq!(test.phase(), TestPhase::Failed("no blank block", 0));
-    assert!(chip.erases.is_empty());
+    let test = tested(&mut chip, &ring, true);
+    assert_eq!((test.phase(), test.block(), test.taking()), (TestPhase::Passed, 470, false), "a blank one comes first");
+    assert_eq!(chip.erases.keys().copied().collect::<Vec<_>>(), [470]);
+    // None is blank: left alone, unless the wearer has given the area up.
+    chip.pages.insert(470 * PAGES, vec![0; PAGE]);
+    chip.erases.clear();
+    let before = chip.pages.clone();
+    let test = tested(&mut chip, &ring, false);
+    assert_eq!((test.phase(), test.block()), (TestPhase::Failed("no blank block", 0), 0));
+    assert!(chip.erases.is_empty() && chip.pages == before);
+    let test = tested(&mut chip, &ring, true);
+    assert_eq!((test.phase(), test.block(), test.taking()), (TestPhase::Passed, 995, true));
+    assert_eq!(chip.erases.keys().copied().collect::<Vec<_>>(), [995], "one block, and no other");
+    // No blocks at all.
+    assert_eq!(tested(&mut chip, &[], true).phase(), TestPhase::Failed("no block could be read", 0));
 }
 
 #[test]
@@ -551,4 +581,21 @@ fn when_the_phone_has_everything_nothing_is_offered_again_after_a_restart_and_th
     let at = again.append(&mut chip, &block(99)).unwrap();
     assert_eq!(stored(&mut again, &mut chip), vec![99]);
     assert!(at >= end);
+}
+
+/// The log is held in RAM the whole day, on the glasses' 539 blocks: what `when` needs of a
+/// header takes 10 bytes a block and not the 20 of the header's own numbers.
+#[test]
+fn a_block_takes_seventeen_bytes_of_memory_and_a_clock_just_under_a_second_is_kept_whole() {
+    assert!(size_of::<AudioLog>() <= 17 * MAX_BLOCKS + 128, "{}", size_of::<AudioLog>());
+    let ring: Vec<u16> = (467..475).collect();
+    let mut chip = Chip::new(&ring);
+    let mut log = AudioLog::new(&ring);
+    log.scan(&mut chip);
+    // Known before the first header is written, so it is in the header and nowhere else afterwards.
+    log.set_wall(4_000, 1_800_000_004, 999);
+    let at = log.append(&mut chip, &block(1)).unwrap();
+    let mut log = AudioLog::new(&ring);
+    log.scan(&mut chip);
+    assert_eq!(log.when(at), Some(When { boot: 1, wall0_s: 1_800_000_000, wall0_ms: 999, sure: true }));
 }

@@ -46,6 +46,11 @@ final class MeetingRecorder {
     private var spoken = false
     private var seq = 0
     private let queue = PieceQueue()
+    /// The pieces' place on the phone until the relay has them, whatever becomes of Lens.
+    private let shelf = PieceShelf(folder: KeptFolder.base.appendingPathComponent("meeting-pieces", isDirectory: true))
+    /// When each piece still waiting began.
+    private var begins: [Int: Date] = [:]
+    private var leftovers: Task<Void, Never>?
     /// What `problem` says while pieces wait for the relay; it goes when one has got through.
     private var waitingProblem: String?
     private var rotation: Task<Void, Never>?
@@ -56,12 +61,6 @@ final class MeetingRecorder {
     private static let pausedNotice = "lens.paused"
     /// What is said when there are no glasses to record through.
     private static let noGlasses = "Connect the glasses to record a meeting. Lens records only through the glasses' microphone."
-
-    private var folder: URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pieces", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
 
     /// A meeting is being recorded now: the glasses are asked to capture for it, pause or not.
     var recordingMeeting: Bool { !ambient && (phase == .starting || phase == .recording) }
@@ -91,6 +90,7 @@ final class MeetingRecorder {
     /// what is heard is kept for the day. Called when Lens opens, when the switch goes on, when a
     /// meeting ends, and again a minute after a start that failed, so it never stays off by accident.
     func keepListening() {
+        sendLeftovers()
         // Without a relay there is nowhere to keep it; saving an address calls this again.
         guard ProactiveCards.shared.on, phase == .idle, Relay.current != nil else { return }
         Task { await start(ambient: true) }
@@ -100,6 +100,10 @@ final class MeetingRecorder {
         // Nothing is listened to before that was agreed to once.
         if !ListeningConsent.agreed() {
             ListeningAsk.shared.ask()
+            return
+        }
+        if BrainMode.isPhone {
+            if ambient { ProactiveCards.shared.on = true } else { await startHere(title) }
             return
         }
         // A meeting is recorded through the glasses or not at all. Said before anything is
@@ -114,12 +118,13 @@ final class MeetingRecorder {
         self.ambient = ambient
         phase = .starting
         if ambient { ProactiveCards.shared.on = true }
-        problem = nil
+        // What is said of a meeting still being sent stays, though all-day listening goes on.
+        if !ambient || leftovers == nil { problem = nil }
         finished = nil
         heard = []
         notes = []
         seq = 0
-        discardQueue()
+        setAsideQueue()
         gathered = []
         spoken = false
 
@@ -140,16 +145,7 @@ final class MeetingRecorder {
             _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
         }
         phase = .recording
-        if !ambient {
-            // A meeting waits for glasses that have gone, and says so.
-            meter = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(2))
-                    guard !Task.isCancelled, let self, self.phase == .recording else { return }
-                    if GlassesLink.shared.connected { self.clearPause() } else { self.pause() }
-                }
-            }
-        }
+        if !ambient { watchLink() }
         if ambient {
             // Asks for Reminders access the first time, then tells the desktop what is coming up.
             Task { if await RemindersBridge.shared.allowed() { await RemindersBridge.shared.sync() } }
@@ -163,7 +159,56 @@ final class MeetingRecorder {
         }
     }
 
+    /// A meeting waits for glasses that have gone, and says so.
+    private func watchLink() {
+        meter = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, let self, self.phase == .recording else { return }
+                if GlassesLink.shared.connected { self.clearPause() } else { self.pause() }
+            }
+        }
+    }
+
+    // MARK: without a relay
+
+    /// A meeting kept and written up on this phone (`PhoneMeetings`).
+    private func startHere(_ title: String) async {
+        guard phase == .idle else { return }
+        guard GlassesLink.shared.connected else {
+            problem = Self.noGlasses
+            return
+        }
+        await PhoneBrain.askForSpeech()
+        guard phase == .idle else { return }
+        do {
+            _ = takeUp(try PhoneMeetings.shared.start(title))
+            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+        } catch { problem = error.localizedDescription }
+    }
+
+    /// Goes on with a meeting on this phone: one just begun, or one that Lens was closed in. False when something else is recorded.
+    func takeUp(_ meeting: KeptMeeting) -> Bool {
+        guard phase == .idle else { return false }
+        (ambient, problem, finished, notes) = (false, nil, nil, [])
+        heard = meeting.lines.suffix(40).map(\.text)
+        (meetingID, startedAt, phase) = (meeting.id, meeting.started, .recording)
+        watchLink()
+        return true
+    }
+
+    func heardHere(_ lines: [String]) { heard = Array((heard + lines).suffix(40)) }
+
+    private func stopHere() {
+        meter?.cancel()
+        meter = nil
+        clearPause()
+        PhoneMeetings.shared.stop()
+        (meetingID, startedAt, phase) = (nil, nil, .idle)
+    }
+
     func stop() async {
+        if phase == .recording, meetingID != nil, meetingID == PhoneMeetings.shared.recording { return stopHere() }
         guard phase == .recording, let id = meetingID, let relay = Relay.current else { return }
         phase = .finishing
         rotation?.cancel()
@@ -174,21 +219,29 @@ final class MeetingRecorder {
         clearPause()
         // Let the remaining pieces go up before asking for the summary.
         startPump()
+        if !ambient { shelf.end(id, at: Date()) }
         await pump?.value
-        do {
-            let ended = try await relay.finish(id)
-            finished = ambient ? nil : ended
-        } catch {
-            if let words = RelayCall.problem(error) { problem = words }
-        }
-        if waitingUploads > 0 {
-            problem = "\(waitingUploads) piece(s) of audio could not be sent and are missing from the transcript."
-            discardQueue()
+        let left = waitingUploads
+        setAsideQueue()
+        if left > 0 {
+            // Written up once all of it is there, and not twice.
+            problem = "The relay does not answer. Lens keeps the rest of the meeting (\(left) piece\(left == 1 ? "" : "s")) and sends it when it does. The summary comes after that."
+        } else {
+            do {
+                let ended = try await relay.finish(id)
+                finished = ambient ? nil : ended
+                shelf.forget(id)
+            } catch {
+                if let words = RelayCall.problem(error) { problem = words }
+                // Refused, not out of reach: asking again would change nothing.
+                if RelayCall.hopeless(error) { shelf.forget(id) }
+            }
         }
         meetingID = nil
         startedAt = nil
         phase = .idle
         if !ambient { keepListening() }
+        sendLeftovers()
     }
 
     private func fail(_ message: String?) {
@@ -210,6 +263,7 @@ final class MeetingRecorder {
         guard !paused else { return }
         paused = true
         problem = "Paused: the glasses are not connected. The meeting carries on when they are back."
+            + (BrainMode.isPhone ? " What the glasses keep until then is added." : "")
         // If they are still away in a minute, say so; iOS delivers this even while Lens is frozen.
         let content = UNMutableNotificationContent()
         content.body = "The meeting is not being recorded: the glasses are not connected."
@@ -228,8 +282,9 @@ final class MeetingRecorder {
 
     /// Sound the glasses heard, as `GlassesEars` gives it to the sentence finder. Kept only
     /// while a meeting is being recorded.
-    func sound(_ chunk: [Int16]) {
+    func sound(_ chunk: [Int16], own: [UInt8]? = nil) {
         guard phase == .recording, !ambient else { return }
+        if PhoneMeetings.shared.recording != nil { return PhoneMeetings.shared.sound(chunk, own: own) }
         gathered.append(contentsOf: chunk)
         spoken = true
     }
@@ -237,6 +292,7 @@ final class MeetingRecorder {
     /// Time in which the glasses recorded nothing because nobody spoke: it stands between
     /// what was said before it and after it, never at the front of a piece.
     func quiet(_ count: Int) {
+        if PhoneMeetings.shared.recording != nil { return PhoneMeetings.shared.quiet(count) }
         guard phase == .recording, !ambient, spoken, count > 0 else { return }
         gathered.append(contentsOf: [Int16](repeating: 0, count: count))
     }
@@ -249,14 +305,17 @@ final class MeetingRecorder {
             spoken = false
         }
         guard !ambient, spoken else { return }
-        let url = folder.appendingPathComponent("\(UUID().uuidString).wav")
+        guard let id = meetingID else { return }
+        let began = Date().addingTimeInterval(-Double(gathered.count) / Double(GlassesAudio.rate))
+        let url: URL
         do {
-            try GlassesAudio.wav(gathered).write(to: url)
+            url = try shelf.add(GlassesAudio.wav(gathered), meeting: id, seq: seq, at: began)
         } catch {
             LinkJournal.note("a piece of the meeting could not be written down: \(Self.reason(error))")
             return
         }
         queue.add(url, seq: seq)
+        begins[seq] = began
         seq += 1
         waitingUploads = queue.pieces.count
     }
@@ -287,7 +346,7 @@ final class MeetingRecorder {
         guard let relay = Relay.current, let id = meetingID else { return }
         await queue.send(
             finishing: { phase == .finishing },
-            upload: { try await relay.upload($0, to: id, seq: $1, notes: liveNotes) },
+            upload: { try await relay.upload($0, to: id, seq: $1, notes: liveNotes, at: begins[$1]) },
             pause: { try? await Task.sleep(for: .seconds(5)) },
             taken: { result in
                 if let words = waitingProblem {
@@ -313,9 +372,34 @@ final class MeetingRecorder {
             counted: { waitingUploads = $0 })
     }
 
-    private func discardQueue() {
-        queue.discard()
+    private func setAsideQueue() {
+        queue.setAside()
+        begins = [:]
         waitingUploads = 0
+    }
+
+    /// Sends what is left of earlier meetings: of one that iOS ended with Lens, or one the relay
+    /// was away for. Goes on trying, more and more seldom, for as long as there is something.
+    private func sendLeftovers() {
+        guard leftovers == nil, !shelf.meetings(but: meetingID).isEmpty else { return }
+        leftovers = Task { [weak self] in
+            var wait = 15.0
+            while let self, !Task.isCancelled {
+                if let relay = Relay.current {
+                    let done = await self.shelf.sendLeft(but: { self.meetingID }, upload: { sound, id, seq, at in
+                        _ = try await relay.upload(sound, to: id, seq: seq, notes: false, at: at)
+                    }, finish: { id, at in
+                        let meeting = try await relay.finish(id, at: at)
+                        LinkJournal.note("the rest of an earlier meeting reached the relay, which wrote it up")
+                        if self.phase == .idle || self.ambient { (self.finished, self.problem) = (meeting, nil) }
+                    })
+                    if done { break }
+                }
+                try? await Task.sleep(for: .seconds(wait))
+                wait = min(wait * 2, 300)
+            }
+            self?.leftovers = nil
+        }
     }
 
     // MARK: notes on the glasses

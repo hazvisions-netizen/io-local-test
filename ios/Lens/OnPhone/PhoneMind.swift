@@ -6,7 +6,7 @@ import Foundation
 /// What it takes from the app it is given in `Parts`: what listens, what answers, the settings and the day. It keeps
 /// nothing on disk, and what it remembers of a conversation is gone after a while.
 ///
-/// Not here, and said so when asked for: looking back over the past, meetings, voices, and finding out by itself which language is spoken.
+/// Looking back over the past is `PhoneMemory`. Not here, and said so when asked for: meetings and voices.
 actor PhoneMind {
     struct Settings: Sendable, Equatable {
         /// What it is called on the glasses: "Claude", or "Assistant".
@@ -25,14 +25,23 @@ actor PhoneMind {
         var settings: @Sendable () -> Settings
         var day: @Sendable () async -> PhoneDay
         var now: @Sendable () -> Date = { Date() }
+        /// What this phone can turn into text, for finding out which language is spoken (`AnyTongue`).
+        var languages: @Sendable () async -> [OnPhoneSpeech.Language] = { [] }
+        /// Told of each live sentence, so that kept sound makes way (`KeptSound`).
+        var live = LiveTurn()
+        /// Whether what was heard is television, radio or a recording (`MediaEar`): then no card is made of it.
+        var media: @Sendable (HeardSentence, String) async -> Bool = { _, _ in false }
+        /// Answers a question about the past, given what the sorting made of it (`PhoneMemory.reply`).
+        var past: (@Sendable (String, JSONValue) async throws -> JSONValue)?
     }
 
     static let noPast = "Looking back needs your own relay."
-    static let pickLanguage = "Pick the language they speak in Lens first."
+    static let pickLanguage = "Pick the language they speak in Lens, or get its speech in Settings, This phone."
 
     private let parts: Parts
     private let rules: BrainRules
     private let prompts: AskPrompts
+    private let tongue: AnyTongue
 
     /// What was heard lately, for cards only, and the cards shown.
     private var lines: [String] = []
@@ -52,10 +61,12 @@ actor PhoneMind {
         self.parts = parts
         self.rules = rules
         prompts = AskPrompts(rules: rules)
+        tongue = AnyTongue(parts, rules: rules)
     }
 
     /// Forgets the conversation, as when the mode or the account is changed.
-    func forget() {
+    func forget() async {
+        await tongue.forget()
         (lines, cards, looking, waiting, last) = ([], [], [], nil, .null)
         spoken = ([], .distantPast, "")
         for (_, job) in later { job.cancel() }
@@ -68,8 +79,12 @@ actor PhoneMind {
         try await hear(sentence, in: parts.settings().language).text
     }
 
-    private func hear(_ sentence: HeardSentence, in language: String) async throws -> HeardLine {
+    private func hear(_ sentence: HeardSentence, in language: String) async throws -> HeardLine { try await Self.hear(sentence, in: language, parts) }
+
+    static func hear(_ sentence: HeardSentence, in language: String, _ parts: Parts) async throws -> HeardLine {
         let settings = parts.settings()
+        parts.live.begin()
+        defer { parts.live.end() }
         return try await OnPhoneSpeech.hear(sentence, by: try await parts.recogniser(language), language: language, vocabulary: [settings.phrase] + settings.terms)
     }
 
@@ -93,13 +108,16 @@ actor PhoneMind {
         // A new conversation after ten quiet minutes: the old one's lines and cards no longer bear on it.
         if now.timeIntervalSince(lastHeard) > 600 { (lines, cards) = ([], []) }
         lastHeard = now
+        let media = await parts.media(sentence, heard)
         // Kept only for as long as there are cards to be made with them.
-        lines = settings.cards ? (lines + [heard]).suffix(40) : []
+        if !media { lines = settings.cards ? (lines + [heard]).suffix(40) : [] }
         let called = WakeWords.wake(heard, waiting: waiting, now: now, phrase: settings.phrase)
         waiting = called.waiting
         var reply: [String: JSONValue] = ["heard": .string(heard), "card": "", "kind": ""]
+        if media { reply["media"] = true }
         if !called.question.isEmpty {
-            reply["pushes"] = [.string(prompts.thinking(settings.name))]
+            // A mark is answered at once: there is nothing to think about.
+            if rules("markSaid", .string(called.question)).isNothing { reply["pushes"] = [.string(prompts.thinking(settings.name))] }
             reply["pending"] = .string(keep { await self.answered(called.question) })
             return .object(reply)
         }
@@ -107,7 +125,7 @@ actor PhoneMind {
             reply["pushes"] = [.string(prompts.goOn(settings.name))]
             return .object(reply)
         }
-        guard settings.cards else { return .object(reply) }
+        guard settings.cards, !media else { return .object(reply) }
         do {
             let (made, query) = try await card()
             if let query {
@@ -150,6 +168,7 @@ actor PhoneMind {
             reply["pushes"] = [made["answer"] ?? ""]
             if let item = made["captured"] { reply["reminders"] = [item] }
             if let timer = made["timer"] { reply["timers"] = [timer] }
+            if let mark = made["mark"] { reply["mark"] = mark }
         } catch {
             reply["pushes"] = [.string((error as? AIError)?.lens ?? prompts.failed)]
         }
@@ -157,15 +176,16 @@ actor PhoneMind {
     }
 
     private enum Way {
-        case keep(JSONValue), web(String), past, plain
+        case keep(JSONValue), web(String), past(JSONValue), plain
         /// Nobody could say.
         case unsorted
     }
 
-    /// relay/server.mjs, `answer`: { answer, from, captured?, timer? }.
+    /// relay/server.mjs, `answer`: { answer, from, captured?, timer? }, and `mark` { at, note } for the app to keep.
     func answer(_ question: String) async throws -> JSONValue {
         let now = parts.now()
-        let timed = rules("timerSaid", .string(question))
+        let alarm = rules("alarmSaid", .string(question), .number(now.timeIntervalSince1970 * 1000))
+        let timed = alarm.isNothing ? rules("timerSaid", .string(question)) : alarm
         if !timed.isNothing {
             var made: [String: JSONValue] = ["answer": timed["answer"] ?? "", "from": "timer"]
             if var timer = timed["timer"]?.object {
@@ -174,12 +194,17 @@ actor PhoneMind {
             }
             return .object(made)
         }
+        let marked = rules("markSaid", .string(question))
+        if !marked.isNothing {
+            return ["answer": rules("markedAt", .time(now)), "from": "mark", "mark": ["at": .string(Self.stamp(now)), "note": marked["note"] ?? ""]]
+        }
         let ai = parts.ai()
         let day = await parts.day()
         let place = day.place(now, rules)
         let capture = rules("isCapture", .string(question)).bool
         // Begun before it is known to be wanted, so a plain question waits for nothing. What is plainly to be kept is not answered.
-        let begun = capture ? nil : Task { try await self.plain(question, place, ai) }
+        let back = ai.account == nil && (Self.asksPast(question) || (parts.past != nil && MemoryQuestion.isPast(question)))
+        let begun = capture || back ? nil : Task { try await self.plain(question, place, ai) }
         let way = ai.account == nil ? .unsorted : await sorted(question, now, ai)
         func plainly() async throws -> String {
             if let begun { return try await begun.value }
@@ -189,16 +214,16 @@ actor PhoneMind {
         switch way {
         case .keep(let input):
             made = kept(rules("todoOf", input), now, day.reminders)
-        case .past:
-            made = ["answer": .string(Self.noPast), "from": "general"]
+        case .past(let hint):
+            made = try await past(question, hint)
         case .web(let query):
             made = try await fromWeb(question, query, place, now, ai, plainly)
         case .plain:
             made = ["answer": .string(fit(try await plainly())), "from": "general"]
         case .unsorted:
             // Without a model that can tell, only what is plain from the words is acted on.
-            if Self.asksPast(question) {
-                made = ["answer": .string(Self.noPast), "from": "general"]
+            if Self.asksPast(question) || (parts.past != nil && MemoryQuestion.isPast(question)) {
+                made = try await past(question, [:])
             } else if capture {
                 // Put on the list in the wearer's own words: a day or time stays in them, and no alarm is set, because
                 // without a model there is no being sure which day was meant.
@@ -215,6 +240,14 @@ actor PhoneMind {
         return made
     }
 
+    private func past(_ question: String, _ hint: JSONValue) async throws -> JSONValue {
+        guard let past = parts.past else { return ["answer": .string(Self.noPast), "from": "general"] }
+        return try await past(question, hint)
+    }
+
+    /// The last answer is on the dashboard: when text is deleted, it may be made of it.
+    func forgetAnswer() { last = .null }
+
     private func fit(_ text: String) -> String { rules.text("fitAnswer", .string(text)) }
 
     private func plain(_ question: String, _ place: String, _ ai: PhoneFirst) async throws -> String {
@@ -230,7 +263,7 @@ actor PhoneMind {
         let way = rules("sortedAs", .array(made.calls.map { ["name": .string($0.name), "input": $0.input] }), .string(question))
         return switch way["kind"]?.string {
         case "keep": .keep(way["input"] ?? [:])
-        case "memory": .past
+        case "memory": .past(way["input"] ?? [:])
         case "web": .web(way["query"]?.string ?? question)
         default: .plain
         }
@@ -346,6 +379,11 @@ actor PhoneMind {
     /// `Relay.translate`. The phone's own translation is asked first, which sends nothing anywhere; the account where that
     /// does not know the languages, and always for how to say something. `own` is where the wearer was speaking, by the glasses.
     func translate(_ sentence: HeardSentence, _ how: TranslateOptions, own: String? = nil) async throws -> JSONValue {
+        if how.from == "auto" {
+            // The sentence so far is not shown: which language it is in is only told from the whole of it.
+            if how.partial { return ["heard": "", "english": ""] }
+            return try await tongue.translate(sentence, say: how.say, session: how.session, own: own)
+        }
         let pair = how.from.split(separator: "-").map(String.init)
         guard let code = pair.first, let language = Self.tongues[code] else { throw AIError(kind: .settings, message: Self.pickLanguage) }
         let now = parts.now()
@@ -389,7 +427,8 @@ actor PhoneMind {
 
     /// How much of a sentence the glasses marked as the wearer's: "<20 ms pieces>.<a bit each, in hex>" (relay/own.mjs).
     static func share(_ marks: String) -> (frames: Int, own: Int)? {
-        let halves = marks.split(separator: ".", omittingEmptySubsequences: false)
+        // What the bone-conduction pickup said, after a "~", is for the relay's transcript only.
+        let halves = marks.prefix { $0 != "~" }.split(separator: ".", omittingEmptySubsequences: false)
         guard halves.count == 2, let frames = Int(halves[0]), (1...30_000).contains(frames), halves[1].count == (frames + 3) / 4 else { return nil }
         let digits = halves[1].compactMap(\.hexDigitValue)
         guard digits.count == halves[1].count else { return nil }
@@ -489,10 +528,12 @@ extension PhoneTranslation: PhoneTranslating {}
 
 /// As `Relay.translate` takes them.
 struct TranslateOptions: Sendable, Equatable {
-    /// The language spoken, "de", or "de-en" for a conversation both ways.
+    /// The language spoken, "de", "de-en" for a conversation both ways, or "auto" for any language, both ways.
     var from: String
     /// The sentence is still being said.
     var partial = false
     /// How to say it in the other language is wanted too.
     var say = false
+    /// One run of Translate: what was learnt of the language is kept for that long.
+    var session = ""
 }

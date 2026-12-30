@@ -3,7 +3,7 @@ import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { OWN, ownMarks, ownSaid, ownShare, ownTeaches, ownVerdict, ownWho, owned } from "../own.mjs";
+import { OWN, PICKUP_DECIDES, ownMarks, ownSaid, ownShare, ownTeaches, ownVerdict, ownWho, owned, pickupSays } from "../own.mjs";
 import { Voices, attribute, MAX_CENTROIDS, OWN_CLIPS, OWN_NAME } from "../voices.mjs";
 
 test("what the phone sends is a bit for each 20 ms, the earliest highest", () => {
@@ -35,6 +35,47 @@ test("a sentence's share is the frames it covers, and those of them marked", () 
   assert.deepEqual(owned(ownShare(marks)), { own: 0.5, ownOf: 100 });
   assert.deepEqual(owned(ownShare(marks, 0.4, 0.7)), { own: 0.67, ownOf: 15 });
   assert.deepEqual(owned(null), {});
+});
+
+test("the pickup's marks are written in the log beside the loudness and change nothing", () => {
+  assert.equal(PICKUP_DECIDES, false);
+  // Two seconds, nothing loud; the pickup has the wearer in the first.
+  const marks = ownMarks("100." + "0".repeat(25), "100." + "f".repeat(12) + "c" + "0".repeat(12));
+  assert.deepEqual(ownShare(marks), { frames: 100, own: 0, bone: 50 });
+  // Whatever the pickup says, the verdict is the one of the loudness alone.
+  for (const frames of [49, 50, 100, 300]) {
+    for (const own of [0, 4, 8, 20, 49]) {
+      for (const bone of [0, 25, 49]) assert.equal(ownVerdict({ frames, own, bone }), ownVerdict({ frames, own }), `${own} ${bone}/${frames}`);
+    }
+  }
+  // Half marked by the pickup, and plainly somebody else by the loudness: somebody else.
+  assert.equal(ownVerdict({ frames: 100, own: 0, bone: 52 }), "other");
+  // The voiceprint is not learnt on the pickup's word, and what is kept with a sentence is as it was.
+  assert.equal(ownTeaches({ frames: 300, own: 0, bone: 300 }), false);
+  assert.equal(ownTeaches({ frames: 300, own: 300, bone: 0 }), true);
+  assert.deepEqual(owned(ownShare(marks)), { own: 0, ownOf: 100 });
+  assert.equal(ownSaid([{ own: ownShare(marks), who: null }]), "0/100(0.00):nobody>other,pickup 50(0.50)>wearer");
+  // Without the pickup's marks, with ones that do not fit the sound, or with those alone: as without them.
+  for (const bone of [undefined, null, "", "nonsense", "99." + "f".repeat(25), "100.ff"]) {
+    assert.deepEqual(ownMarks("5.88", bone), ownMarks("5.88"));
+    assert.ok(!("bone" in ownShare(ownMarks("100." + "0".repeat(25), bone))), String(bone));
+  }
+  assert.equal(ownMarks(null, "5.88"), null);
+});
+
+test("the rule for when the pickup is proven: it decides only where the loudness is unsure", () => {
+  const verdict = (own, bone, frames = 100) => ownVerdict({ frames, own, ...(bone === null ? {} : { bone }) }, true);
+  assert.equal(verdict(30, 50), "wearer");
+  assert.equal(verdict(30, 49), "unsure");
+  assert.equal(verdict(30, null), "unsure");
+  // Plain by loudness: it stands, either way.
+  assert.equal(verdict(0, 100), "other");
+  assert.equal(verdict(8, 100), "other");
+  assert.equal(verdict(60, 0), "wearer");
+  // Under a second neither says anything.
+  assert.equal(verdict(20, 49, 49), "unsure");
+  assert.deepEqual([pickupSays({ frames: 49, own: 0, bone: 49 }), pickupSays({ frames: 50, own: 0, bone: 25 }), pickupSays({ frames: 50, own: 0, bone: 24 }), pickupSays({ frames: 50, own: 0 }), pickupSays(null)],
+    ["unsure", "wearer", "no", null, null]);
 });
 
 test("the log line has counts and what the voiceprint said, and no words", () => {

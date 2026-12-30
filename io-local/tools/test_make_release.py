@@ -48,8 +48,16 @@ class MakeRelease(unittest.TestCase):
         subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", self.key], check=True, capture_output=True)
         self.key.chmod(0o600)
 
+    def words(self, name="k3f2ab", version="io-local 261229.2155", lines=None, file=None):
+        folder = self.at / "log-words"
+        folder.mkdir(exist_ok=True)
+        table = {"id": name, "version": version, "lines": lines or {"0006": ["[T] ", " \u00b5T"]}}
+        (folder / f"{file or name}.json").write_text(json.dumps(table, ensure_ascii=False, indent=0) + "\n", "utf-8")
+
     def build(self, extra=b"/home/dev/.cargo/x.rs /Users/dev/y.rs", version="io-local 261229.2155"):
-        payload = bytearray(noise(8000) + extra)
+        self.words()
+        self.words("zzzzz2", "io-local 261228.1000")
+        payload = bytearray(noise(8000) + b"k3f2ab" + extra)
         payload += b"\xff" * (-len(payload) % 4)
         struct.pack_into("<I", payload, 0, pack.IO_LOCAL_MAGIC)
         struct.pack_into("<I", payload, 8, len(payload))
@@ -98,6 +106,30 @@ class MakeRelease(unittest.TestCase):
             done = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER", "-inkey", public, "-in", self.at / "text",
                                    "-sigfile", out / "release.json.sig"], capture_output=True)
             self.assertEqual(done.returncode == 0, good)
+
+    def test_the_words_of_this_builds_log_are_published_and_signed_for(self):
+        self.build()
+        _, out = self.make()
+        words, text = (out / "log-words.json").read_bytes(), json.loads((out / "release.json").read_text())
+        self.assertEqual(words, (self.at / "log-words/k3f2ab.json").read_bytes())
+        self.assertEqual(text["log_words"], {"id": "k3f2ab", **release.piece(words)})
+
+    def test_the_words_have_to_be_there_once_and_of_this_build(self):
+        self.build()
+        self.words("aaaaa2")
+        self.refused("has 2 files with the log's words of io-local 261229.2155")
+        (self.at / "log-words/k3f2ab.json").unlink()
+        self.refused("they are of another build")
+        (self.at / "log-words/aaaaa2.json").unlink()
+        self.refused("has 0 files with the log's words of io-local 261229.2155")
+        self.words(file="other")
+        self.refused("is not a file of words")
+
+    def test_a_private_name_in_the_words_stops_it(self):
+        for text, words in (("read by someone", "log-words.json holds the user name, 1 times"), ("/home/dev/x.rs", "log-words.json holds the path of a home folder")):
+            self.build()
+            self.words(lines={"0006": [text]})
+            self.refused(words)
 
     def test_a_private_name_outside_a_path_stops_it(self):
         self.build(b"hello Someone")

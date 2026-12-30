@@ -41,7 +41,7 @@ pub use driver::{
     icm_tap_min_jerk_for_sensitivity, lsm_tap_threshold_for_sensitivity,
 };
 pub use gestures::{
-    GestureConfig, GestureEngine, GestureEvent, ReaderControlConfig, ReaderHeadControl, WakeMode,
+    GestureConfig, GestureEngine, GestureEvent, WakeMode,
 };
 pub use headup::{HeadGesture, HeadUpConfig, HeadUpDetector};
 pub use stabilizer::{

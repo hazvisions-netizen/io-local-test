@@ -1,0 +1,22 @@
+# On its own, apart from io-local/firmware: these programs must not change when io-local does.
+[workspace]
+resolver = "2"
+members = ["choice", "chip", "switcher", "image", "package", "plan", "restore"]
+exclude = ["readback", "program"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = 2
+overflow-checks = false
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

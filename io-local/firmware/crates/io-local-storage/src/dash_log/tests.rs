@@ -57,7 +57,7 @@ fn dashboards_come_back_after_a_restart_and_looking_changes_nothing() {
     assert_eq!(put(&mut log, &mut chip, ALL, 0, Some(("Focus", &short))), Ok(Put::Written));
     assert_eq!(put(&mut log, &mut chip, ALL, 0, Some(("Focus", &short))), Ok(Put::Same));
     assert_eq!(put(&mut log, &mut chip, ALL, 3, None), Ok(Put::Same), "emptying an empty slot writes nothing");
-    assert_eq!(put(&mut log, &mut chip, ALL, 8, Some(("x", &short))), Err(SaveError::Refused));
+    assert_eq!(put(&mut log, &mut chip, ALL, PLACES as u8, Some(("x", &short))), Err(SaveError::Refused));
     assert_eq!(put(&mut log, &mut chip, ALL, 1, Some(("x", &bytes(0, MAX_BYTES + 1)))), Err(SaveError::Refused));
     let wrote = (chip.erased.len(), chip.programmed.len());
     let again = mounted(&mut chip);
@@ -69,6 +69,20 @@ fn dashboards_come_back_after_a_restart_and_looking_changes_nothing() {
     let mut again = again;
     put(&mut again, &mut chip, ALL, 7, None).unwrap();
     assert_eq!(all(&mounted(&mut chip), &mut chip)[7], None);
+}
+
+#[test]
+fn a_saved_dashboard_alone_shows_that_the_area_is_ours() {
+    let mut chip = chip();
+    let mut log = mounted(&mut chip);
+    let ours = |chip: &mut Chip| (996..=999u32).filter(|block| {
+        let mut head = [0u8; 20];
+        chip.read(block * 64, 0, &mut head).is_ok() && is_block_header(&head)
+    }).count();
+    assert_eq!(ours(&mut chip), 0);
+    put(&mut log, &mut chip, ALL, 0, Some(("Focus", &bytes(2, 40)))).unwrap();
+    assert_eq!(ours(&mut chip), 1);
+    assert!(!is_block_header(&[0xFF; 20]) && !is_block_header(&[0; 20]) && !is_block_header(&[]));
 }
 
 #[test]
@@ -125,6 +139,79 @@ fn power_lost_at_any_moment_leaves_the_old_or_the_new() {
             before[round % 6] = Some(one);
         }
     }
+}
+
+/// The teleprompter's list of scripts and its pages of text lie behind the dashboards.
+#[test]
+fn scripts_and_dashboards_share_the_blocks_and_neither_loses_the_other() {
+    let mut chip = chip();
+    let mut log = mounted(&mut chip);
+    let full = |place: usize, round: usize| bytes(place * 3 + round, if place < SLOTS { 900 } else { MAX_BYTES });
+    let mut want: Vec<Vec<u8>> = (0..PLACES).map(|place| full(place, 0)).collect();
+    for (place, bytes) in want.iter().enumerate() {
+        put(&mut log, &mut chip, ALL, place as u8, Some(("a", bytes))).unwrap();
+    }
+    let same = |log: &DashLog, chip: &mut Chip, want: &[Vec<u8>]| {
+        let mut out = [0u8; MAX_BYTES];
+        for (place, bytes) in want.iter().enumerate() {
+            let len = log.read(chip, place as u8, &mut out).unwrap_or_else(|| panic!("place {place}"));
+            assert_eq!(&out[..len], bytes.as_slice(), "place {place}");
+        }
+    };
+    // With every place in use there are still 23 pages of the block for what changes.
+    chip.erased.clear();
+    for round in 1..200 {
+        let place = round * 7 % PLACES;
+        want[place] = full(place, round);
+        put(&mut log, &mut chip, ALL, place as u8, Some(("a", &want[place]))).unwrap();
+        if round % 13 == 0 {
+            same(&mounted(&mut chip), &mut chip, &want);
+        }
+    }
+    same(&log, &mut chip, &want);
+    assert!(chip.erased.len() <= 12, "{} blocks erased for 199 changes", chip.erased.len());
+}
+
+/// Power lost while a script's pages move to the next block, or its list is written.
+#[test]
+fn power_lost_while_scripts_are_kept_leaves_every_place_old_or_new() {
+    let mut start = chip();
+    let mut log = mounted(&mut start);
+    let old: Vec<Vec<u8>> = (0..PLACES).map(|place| bytes(place, 1_900)).collect();
+    for (place, bytes) in old.iter().enumerate() {
+        put(&mut log, &mut start, ALL, place as u8, Some(("a", bytes))).unwrap();
+    }
+    for at in 0..PAGES as usize - PLACES - 1 {
+        put(&mut log, &mut start, ALL, 9, Some(("a", if at % 2 == 0 { &old[1] } else { &old[9] }))).unwrap();
+    }
+    let was = { let mut out = [0u8; MAX_BYTES]; let len = log.read(&mut start, 9, &mut out).unwrap(); out[..len].to_vec() };
+    let new = bytes(77, MAX_BYTES);
+    let mut finished = false;
+    for steps in 0..60 {
+        let mut chip = start.clone();
+        let mut log = mounted(&mut chip);
+        chip.power = Some(steps);
+        let mut scratch = [0u8; PAGE];
+        for _ in 0..200 {
+            match log.put(&mut chip, ALL, &mut scratch, 9, Some(("a", &new))) {
+                Ok(Put::More) if !chip.dead => {}
+                _ => break,
+            }
+        }
+        finished |= !chip.dead;
+        chip.power_back();
+        let log = mounted(&mut chip);
+        let mut out = [0u8; MAX_BYTES];
+        for (place, bytes) in old.iter().enumerate() {
+            let len = log.read(&mut chip, place as u8, &mut out).unwrap_or_else(|| panic!("place {place} after {steps} steps"));
+            if place == 9 {
+                assert!(out[..len] == was[..] || out[..len] == new[..], "after {steps} steps");
+            } else {
+                assert_eq!(&out[..len], bytes.as_slice(), "place {place} after {steps} steps");
+            }
+        }
+    }
+    assert!(finished, "it was given enough steps at the end");
 }
 
 #[test]

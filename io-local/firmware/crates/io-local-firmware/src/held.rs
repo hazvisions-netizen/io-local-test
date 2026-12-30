@@ -5,28 +5,27 @@
 //! with the display on. It only reads the chips, one a turn with other tasks in between. The
 //! record goes into the saved settings, and Lens can read it from there (diagnostics kind 51).
 
-use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use critical_section::Mutex;
 use io_local_bt::link_service::MIC_CLIP_CHUNK;
 use io_local_hal::i2c::{BesI2c, I2cBus};
 use io_local_hal::{ispi, log_println};
 use io_local_sensors::care::{Gauge, SIDES};
-use io_local_sensors::held::{BYTES, CHIPS, Compared, Due, GAUGE_UNDER_STOCK, Place, Record, Unusable, VERSION, Watch, stored_sum};
-use io_local_sensors::SensorHub;
+use io_local_sensors::held::{BYTES, CHIPS, Compared, Due, GAUGE_UNDER_STOCK, Place, Record, State, Told, Unusable, Watch, stored_sum};
+use io_local_sensors::{SensorHub, battery_probe};
 
 use crate::events::{FAST_OTA_ACTIVE, SCREEN_ACTIVE_ATOMIC};
 
 /// The owner has asked for what the chips hold now to be kept.
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// How it stands, as the phone is told (`io_local_bt::link_service::HELD_KIND`).
-static STATE: AtomicU8 = AtomicU8::new(0);
-static DIFFER: AtomicU8 = AtomicU8::new(0);
+static TOLD: Mutex<Cell<Told>> = Mutex::new(Cell::new(Told::NOT_YET));
 
-const SAME: u8 = 1;
-const DIFFERS: u8 = 2;
-const TAKEN: u8 = 3;
-const FAILED: u8 = 4;
+fn tell(told: Told) {
+    critical_section::with(|cs| TOLD.borrow(cs).set(told));
+}
 
 /// The words [`io_local_sensors::held::GAUGE`], as the log shows them.
 struct Words([u16; 8]);
@@ -47,6 +46,12 @@ fn read(hub: &mut SensorHub, place: Place) -> Option<u16> {
         Place::Gauge(side, reg) => hub.with_gauge(side as usize, |gauge| gauge.read(reg).ok()),
         Place::Stored(side) => hub.with_gauge(side as usize, |gauge| stored_sum(gauge)),
     }
+}
+
+/// All that one battery's chip holds, into the log.
+#[inline(never)]
+fn battery(hub: &mut SensorHub, side: usize, name: &str) {
+    hub.with_gauge(side, |gauge| battery_probe::read(name, gauge, |line| log_println!("{}", line)));
 }
 
 pub struct Look {
@@ -94,10 +99,9 @@ impl Look {
             let taken = now.whole();
             if taken {
                 crate::saved::held_save(now);
-                DIFFER.store(0, Relaxed);
             }
             log_println!("[HELD] taken and kept: {}", taken);
-            STATE.store(if taken { TAKEN } else { FAILED }, Relaxed);
+            tell(Told::only(if taken { State::Taken } else { State::Failed }));
             if self.watch.kept(now_ms, taken) {
                 ASKED.store(false, Relaxed);
             }
@@ -114,25 +118,24 @@ impl Look {
                     _ => "the kept record is no good",
                 }
             );
-            STATE.store(if loaded.is_none() { FAILED } else { 0 }, Relaxed);
+            tell(Told::only(if loaded.is_none() { State::Failed } else { State::NotYet }));
             return;
         };
         log_println!("[HELD] {}", Compared(&kept, now));
-        let (mut differ, mut stored) = (0u8, [false; 2]);
+        let told = Told::compared(&kept, now);
+        tell(told);
+        let mut stored = [false; 2];
         kept.compare(now, &mut |place, _, _| {
-            differ = differ.saturating_add(1);
             if let Place::Stored(side) = place {
                 stored[side as usize] = true;
             }
         });
-        DIFFER.store(differ, Relaxed);
-        STATE.store(if differ > 0 { DIFFERS } else { SAME }, Relaxed);
-        if differ > 0 {
+        if told.differ > 0 {
             io_local_display::supplies::tell();
             // Only a sum of a battery chip's stored words is kept: all of them, if that differs.
             for side in 0..2 {
                 if stored[side] {
-                    crate::radio_try::battery(hub, side, SIDES[side]);
+                    battery(hub, side, SIDES[side]);
                 }
             }
         }
@@ -148,14 +151,7 @@ pub fn answer(keep: bool, json: &mut heapless::String<192>, data: &mut [u8; MIC_
         let _ = json.push_str("{\"ok\":0,\"err\":\"busy\"}");
         return 0;
     };
-    let _ = write!(
-        json,
-        "{{\"ok\":1,\"v\":{},\"st\":{},\"diff\":{},\"asked\":{}}}",
-        VERSION,
-        STATE.load(Relaxed),
-        DIFFER.load(Relaxed),
-        ASKED.load(Relaxed) as u8
-    );
+    let _ = critical_section::with(|cs| TOLD.borrow(cs).get()).answer(ASKED.load(Relaxed), json);
     match kept {
         Ok(mut kept) => {
             data[..BYTES].copy_from_slice(kept.sealed());

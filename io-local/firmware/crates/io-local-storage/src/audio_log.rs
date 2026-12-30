@@ -94,8 +94,10 @@ pub struct AudioLog {
     /// Everything below this cursor has been taken by the phone.
     acked: u32,
     counts: Counts,
-    /// What each block's header says of time: see [`Stamp`].
-    stamp: [Stamp; MAX_BLOCKS],
+    /// What is kept of each block's header's [`Stamp`]: which start wrote it, and [`Zero`].
+    boots: [u32; MAX_BLOCKS],
+    zeros_s: [u32; MAX_BLOCKS],
+    zeros_ms: [u16; MAX_BLOCKS],
     /// This start of the glasses: one more than the highest number found on the chip.
     boot: u32,
     /// Seconds since this start, as last told.
@@ -124,6 +126,29 @@ struct Stamp {
     /// phone's time if known, else the last such moment of an earlier start plus this start's
     /// uptime. Time spent switched off is not in it. 0: nothing known.
     floor_s: u32,
+}
+
+/// The phone's clock at the 0 of the start that wrote a block, as [`AudioLog::when`] needs it: half the
+/// room of the [`Stamp`] it is made from, and 539 of them are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Zero {
+    s: u32,
+    ms: u16,
+    /// The phone had said it by then. Otherwise `s` is the earliest it can have been (0: nothing known).
+    sure: bool,
+}
+
+/// Beside the milliseconds, which are under 1,000: [`Zero::sure`].
+const SURE: u16 = 1 << 15;
+
+impl Stamp {
+    fn zero(&self) -> Zero {
+        if self.wall0_s != 0 {
+            Zero { s: self.wall0_s, ms: self.wall0_ms, sure: true }
+        } else {
+            Zero { s: self.floor_s.saturating_sub(self.uptime_s), ms: 0, sure: false }
+        }
+    }
 }
 
 /// When the sound at a cursor was recorded, as well as the glasses can say.
@@ -188,7 +213,7 @@ impl AudioLog {
         log
     }
 
-    /// A log over no blocks, every byte of it zero: what a static holds (it is 15 KB, too much
+    /// A log over no blocks, every byte of it zero: what a static holds (it is 9 KB, too much
     /// to make on a stack or to carry in the firmware's image) until [`Self::reset`].
     pub const fn empty() -> Self {
         Self {
@@ -203,7 +228,9 @@ impl AudioLog {
             found_end: 0,
             acked: 0,
             counts: Counts { blocks: 0, used: 0, bad: 0, erases: 0, written: 0, lost: 0, corrected: 0, rewrites: 0 },
-            stamp: [Stamp { boot: 0, uptime_s: 0, wall0_s: 0, wall0_ms: 0, floor_s: 0 }; MAX_BLOCKS],
+            boots: [0; MAX_BLOCKS],
+            zeros_s: [0; MAX_BLOCKS],
+            zeros_ms: [0; MAX_BLOCKS],
             boot: 0,
             uptime_s: 0,
             wall0: None,
@@ -218,7 +245,9 @@ impl AudioLog {
         self.blocks[..count].copy_from_slice(&blocks[..count]);
         self.state.fill(Slot::Unknown);
         self.generation.fill(0);
-        self.stamp.fill(Stamp::default());
+        self.boots.fill(0);
+        self.zeros_s.fill(0);
+        self.zeros_ms.fill(0);
         self.count = count;
         // The ring is entered at its first block: the one after this.
         self.head = count.saturating_sub(1);
@@ -289,20 +318,31 @@ impl AudioLog {
         Stamp { boot: self.boot, uptime_s: self.uptime_s, wall0_s, wall0_ms, floor_s }
     }
 
+    fn note_stamp(&mut self, slot: usize, stamp: Stamp) {
+        let zero = stamp.zero();
+        self.boots[slot] = stamp.boot;
+        self.zeros_s[slot] = zero.s;
+        self.zeros_ms[slot] = zero.ms & !SURE | if zero.sure { SURE } else { 0 };
+    }
+
+    fn zero(&self, slot: usize) -> Zero {
+        let ms = self.zeros_ms[slot];
+        Zero { s: self.zeros_s[slot], ms: ms & !SURE, sure: ms & SURE != 0 }
+    }
+
     /// When the sound at `at` was recorded. `None` if nothing is stored there.
     pub fn when(&self, at: u32) -> Option<When> {
-        let own = self.stamp[self.slot_of(at >> 6)?];
+        let slot = self.slot_of(at >> 6)?;
+        let boot = self.boots[slot];
         // The phone may have set the clock after this block was begun: any block of the same
         // start that knows the time knows it for all of them. So does this start itself.
         let known = (0..self.count)
-            .filter(|&slot| self.state[slot] == Slot::Used && self.stamp[slot].boot == own.boot && self.stamp[slot].wall0_s != 0)
-            .map(|slot| (self.stamp[slot].wall0_s, self.stamp[slot].wall0_ms))
-            .next()
-            .or(if own.boot == self.boot { self.wall0 } else { None });
-        Some(match known {
-            Some((wall0_s, wall0_ms)) => When { boot: own.boot, wall0_s, wall0_ms, sure: true },
-            None => When { boot: own.boot, wall0_s: own.floor_s.saturating_sub(own.uptime_s), wall0_ms: 0, sure: false },
-        })
+            .filter(|&slot| self.state[slot] == Slot::Used && self.boots[slot] == boot)
+            .map(|slot| self.zero(slot))
+            .find(|zero| zero.sure)
+            .or(if boot == self.boot { self.wall0.map(|(s, ms)| Zero { s, ms, sure: true }) } else { None });
+        let Zero { s, ms, sure } = known.unwrap_or(self.zero(slot));
+        Some(When { boot, wall0_s: s, wall0_ms: ms, sure })
     }
 
     /// Whether the chip carries the log's mark: at least one block with its header.
@@ -342,7 +382,7 @@ impl AudioLog {
             if let Some((generation, stamp)) = header_read(&head) {
                 self.state[slot] = Slot::Used;
                 self.generation[slot] = generation;
-                self.stamp[slot] = stamp;
+                self.note_stamp(slot, stamp);
                 self.boot = self.boot.max(stamp.boot.saturating_add(1));
                 self.earlier_floor_s = self.earlier_floor_s.max(stamp.floor_s);
                 self.counts.used += 1;
@@ -493,7 +533,7 @@ impl AudioLog {
             self.next_generation += 1;
             self.state[slot] = Slot::Used;
             self.generation[slot] = generation;
-            self.stamp[slot] = stamp;
+            self.note_stamp(slot, stamp);
             self.counts.used += 1;
             self.head = slot;
             self.head_page = 1;
@@ -661,20 +701,41 @@ pub fn answer_read<C: AudioChip, W: core::fmt::Write>(
     0
 }
 
-/// The first erase and program this firmware ever does on a chip: one block, proved blank,
-/// erased, filled with a pattern, read back, and erased again. It is done a little at a time
-/// (`step` does at most two pages) so nothing else on the glasses waits long.
+/// The one-block test that a pair of glasses must pass before anything is kept on its chip: a
+/// block is erased, written whole, read back and erased again, a small piece a call.
+///
+/// It looks from the last block it may use backwards, where a filesystem that fills from the front
+/// is least likely to be, and through all of them, for one with nothing in it. Stock never
+/// blanks a block it has let go of, so a pair that was used for long may have none. Then one with
+/// something in it is used if, and only if, the wearer has given the area up (`any`).
+/// A block that fails is passed over, as the log itself passes over it: [`MOST_TRIES`] have to fail.
 pub struct BlockTest {
-    candidates: [u16; 24],
-    count: usize,
-    at: usize,
+    /// A bit for each block of the area that may still be used, from its first.
+    may: [u32; TEST_WORDS],
+    any: bool,
+    /// No blank one was found, and one with something in it is being used.
+    taking: bool,
+    /// Some page could be read.
+    readable: bool,
+    at: u16,
     phase: TestPhase,
     page: u32,
+    /// Blocks that failed, and what was wrong with the last of them: why, block and page. (An option,
+    /// so that an idle test is all zeros: a static that holds one then takes no room in the image.)
+    pub tries: u8,
+    pub last: Option<(&'static str, u16, u32)>,
     /// Longest erase and longest page program seen, in microseconds, and pages the chip corrected.
     pub erase_us: u32,
     pub program_us: u32,
     pub corrected: u32,
 }
+
+const TEST_FIRST: u16 = crate::nand::AUDIO_FIRST_BLOCK as u16;
+const TEST_WORDS: usize = (crate::nand::AUDIO_LAST_BLOCK - crate::nand::AUDIO_FIRST_BLOCK) as usize / 32 + 1;
+/// So many blocks fail before the test has.
+pub const MOST_TRIES: u8 = 3;
+/// How many pages are looked at in one step.
+const LOOKS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPhase {
@@ -726,78 +787,146 @@ fn page_blank<C: AudioChip>(chip: &mut C, page: u32) -> Result<bool, ChipFault> 
 }
 
 impl BlockTest {
-    /// `blocks`: the log's blocks. The test looks from the last of them backwards, where a
-    /// filesystem that fills from the front is least likely to be.
+    /// `blocks`: those it may use. Only a blank one of them.
     pub fn new(blocks: &[u16]) -> Self {
         let mut test = Self::idle();
-        test.reset(blocks);
+        test.reset(blocks, false);
         test
     }
 
     /// A test of nothing, for a static to hold until [`Self::reset`].
     pub const fn idle() -> Self {
-        Self { candidates: [0; 24], count: 0, at: 0, phase: TestPhase::Pick, page: 0, erase_us: 0, program_us: 0, corrected: 0 }
+        Self {
+            may: [0; TEST_WORDS],
+            any: false,
+            taking: false,
+            readable: false,
+            at: 0,
+            phase: TestPhase::Pick,
+            page: 0,
+            tries: 0,
+            last: None,
+            erase_us: 0,
+            program_us: 0,
+            corrected: 0,
+        }
     }
 
-    /// Makes this, in place, a new test over the last of `blocks`.
-    pub fn reset(&mut self, blocks: &[u16]) {
+    /// Makes this, in place, a new test over `blocks`. `any`: see [`BlockTest`].
+    pub fn reset(&mut self, blocks: &[u16], any: bool) {
         *self = Self::idle();
-        self.count = blocks.len().min(self.candidates.len());
-        for (slot, block) in self.candidates.iter_mut().zip(blocks.iter().rev()) {
-            *slot = *block;
+        self.any = any;
+        for at in blocks.iter().filter_map(|block| block.checked_sub(TEST_FIRST)) {
+            if let Some(word) = self.may.get_mut(at as usize / 32) {
+                *word |= 1 << (at % 32);
+            }
         }
+        self.at = self.below(u16::MAX).unwrap_or(0);
+    }
+
+    /// The last block before `block` that may be used.
+    #[inline(never)]
+    fn below(&self, block: u16) -> Option<u16> {
+        let mut at = block.saturating_sub(TEST_FIRST).min(TEST_WORDS as u16 * 32);
+        while at > 0 {
+            at -= 1;
+            if self.may.get(at as usize / 32).is_some_and(|word| word >> (at % 32) & 1 == 1) {
+                return Some(TEST_FIRST + at);
+            }
+        }
+        None
     }
 
     pub fn phase(&self) -> TestPhase {
         self.phase
     }
 
-    /// The block under test (meaningful once past `Pick`).
+    /// The block under test (meaningful once past `Pick`; 0 if there was none).
     pub fn block(&self) -> u16 {
-        self.candidates[self.at.min(self.candidates.len() - 1)]
+        self.at
     }
 
     pub fn page(&self) -> u32 {
         self.page
     }
 
+    /// Whether the block under test had something in it.
+    pub fn taking(&self) -> bool {
+        self.taking
+    }
+
     pub fn finished(&self) -> bool {
         matches!(self.phase, TestPhase::Passed | TestPhase::Failed(..))
     }
 
+    /// On to the block before this one, or to those with something in them, or the end.
+    fn go_on(&mut self) -> TestPhase {
+        self.page = 0;
+        let mut from = self.at;
+        loop {
+            if let Some(block) = self.below(from) {
+                self.at = block;
+                return if self.taking { TestPhase::Erase } else { TestPhase::Pick };
+            }
+            if !self.any || self.taking {
+                break;
+            }
+            (self.taking, from) = (true, u16::MAX);
+        }
+        match self.last {
+            Some(_) => self.give_up(),
+            None => {
+                self.at = 0;
+                TestPhase::Failed(if self.readable { "no blank block" } else { "no block could be read" }, 0)
+            }
+        }
+    }
+
+    fn give_up(&mut self) -> TestPhase {
+        let (why, block, page) = self.last.unwrap_or_default();
+        self.at = block;
+        TestPhase::Failed(why, page)
+    }
+
+    /// This block did not do.
+    fn failed<C: AudioChip>(&mut self, chip: &mut C, why: &'static str) -> TestPhase {
+        self.last = Some((why, self.at, self.page));
+        self.tries += 1;
+        // What was written there is taken away, if the chip lets us.
+        if why != "erase" {
+            let _ = chip.erase(self.at);
+        }
+        let at = self.at.wrapping_sub(TEST_FIRST);
+        if let Some(word) = self.may.get_mut(at as usize / 32) {
+            *word &= !(1 << (at % 32));
+        }
+        if self.tries >= MOST_TRIES { self.give_up() } else { self.go_on() }
+    }
+
     /// Does the next small piece of the test. `now_us` is a clock, for the timings.
     pub fn step<C: AudioChip>(&mut self, chip: &mut C, now_us: &mut dyn FnMut() -> u64) -> TestPhase {
-        if self.at >= self.count {
-            self.phase = TestPhase::Failed("no blank block", 0);
-        }
-        let block = self.block();
-        let first = block as u32 * PAGES;
-        let fail = |why: &'static str, page: u32| TestPhase::Failed(why, page);
+        let first = self.at as u32 * PAGES;
         self.phase = match self.phase {
-            TestPhase::Pick | TestPhase::CheckBlank => {
-                // Sixteen pages a step. A block with anything in it is never touched.
-                let checking = self.phase;
-                let mut next = checking;
-                for _ in 0..16 {
-                    match page_blank(chip, first + self.page) {
-                        Ok(true) => self.page += 1,
-                        Ok(false) if checking == TestPhase::Pick => {
-                            self.at += 1;
+            TestPhase::Pick if self.at == 0 => self.go_on(),
+            picking @ (TestPhase::Pick | TestPhase::CheckBlank) => {
+                let mut next = picking;
+                for _ in 0..LOOKS {
+                    let blank = page_blank(chip, self.at as u32 * PAGES + self.page);
+                    if blank == Ok(true) {
+                        self.page += 1;
+                        if self.page == PAGES {
                             self.page = 0;
-                            break;
+                            next = if picking == TestPhase::Pick { TestPhase::Erase } else { TestPhase::Passed };
                         }
-                        Ok(false) => {
-                            next = fail("not blank after erase", self.page);
-                            break;
-                        }
-                        Err(_) => {
-                            next = fail("read", self.page);
-                            break;
-                        }
+                    } else if picking == TestPhase::Pick {
+                        // A block with anything in it, or that cannot be read, is passed over: on to the
+                        // next one in the same step, there may be hundreds of them.
+                        self.readable |= blank.is_ok();
+                        next = self.go_on();
+                    } else {
+                        next = self.failed(chip, if blank.is_ok() { "not blank after erase" } else { "read" });
                     }
-                    if self.page == PAGES {
-                        self.page = 0;
-                        next = if checking == TestPhase::Pick { TestPhase::Erase } else { TestPhase::Passed };
+                    if next != picking {
                         break;
                     }
                 }
@@ -805,22 +934,22 @@ impl BlockTest {
             }
             TestPhase::Erase | TestPhase::EraseAgain => {
                 let began = now_us();
-                let erased = chip.erase(block);
+                let erased = chip.erase(self.at);
                 self.erase_us = self.erase_us.max((now_us() - began) as u32);
                 match (erased, self.phase) {
-                    (Err(_), _) => fail("erase", 0),
+                    (Err(_), _) => self.failed(chip, "erase"),
                     (Ok(()), TestPhase::Erase) => TestPhase::Program,
                     (Ok(()), _) => TestPhase::CheckBlank,
                 }
             }
             TestPhase::Program => {
                 let mut data = [0u8; PAGE];
-                test_pattern(block, self.page, &mut data);
+                test_pattern(self.at, self.page, &mut data);
                 let began = now_us();
                 let programmed = chip.program(first + self.page, &data);
                 self.program_us = self.program_us.max((now_us() - began) as u32);
                 if programmed.is_err() {
-                    fail("program", self.page)
+                    self.failed(chip, "program")
                 } else {
                     self.page += 1;
                     if self.page == PAGES {
@@ -833,39 +962,35 @@ impl BlockTest {
             }
             TestPhase::Verify => {
                 let mut data = [0u8; PAGE];
-                test_pattern(block, self.page, &mut data);
+                test_pattern(self.at, self.page, &mut data);
                 let mut back = [0u8; 64];
-                let mut next = TestPhase::Verify;
+                let mut wrong = None;
                 for at in (0..PAGE).step_by(back.len()) {
                     match chip.read(first + self.page, at as u16, &mut back) {
                         Ok(corrected) => self.corrected += (corrected && at == 0) as u32,
-                        Err(_) => {
-                            next = fail("read back", self.page);
-                            break;
-                        }
+                        Err(_) => wrong = Some("read back"),
                     }
-                    if back != data[at..at + back.len()] {
-                        next = fail("read back differs", self.page);
+                    if wrong.is_none() && back != data[at..at + back.len()] {
+                        wrong = Some("read back differs");
+                    }
+                    if wrong.is_some() {
                         break;
                     }
                 }
-                if next == TestPhase::Verify {
+                if let Some(why) = wrong {
+                    self.failed(chip, why)
+                } else {
                     self.page += 1;
                     if self.page == PAGES {
                         self.page = 0;
-                        next = TestPhase::EraseAgain;
+                        TestPhase::EraseAgain
+                    } else {
+                        TestPhase::Verify
                     }
                 }
-                next
             }
             done => done,
         };
-        // A failure after the first erase leaves a pattern behind: take it away if the chip lets us.
-        if let TestPhase::Failed(why, _) = self.phase {
-            if why != "no blank block" && why != "erase" && why != "read" {
-                let _ = chip.erase(block);
-            }
-        }
         self.phase
     }
 }

@@ -54,6 +54,12 @@ pub const fn detent_threshold_for(level: u8) -> i16 {
 /// Idle window (ms) after which residual sub-detent accumulator decays to zero.
 /// Sits between `MixoOts::Turn`'s 25 ms intra-turn reports and 150 ms inter-turn gap.
 pub const DETENT_IDLE_RESET_MS: u64 = 120;
+/// The crown stood still this long: what comes next is a new turn, the finger having let go. It
+/// is looked at every 25 ms, and a turn slow enough to take half a second for one step still
+/// moves in every look.
+pub const TURN_PAUSE_MS: u64 = 120;
+/// Raw counts a look up to which the crown stands still: a finger resting on it trembles.
+const STILL_COUNTS: i32 = 3;
 
 // I2C0 pad & CMU constants (docs/hw/input.md §1 & firmware-rewrite/bsp/input.c).
 const I2C0_SCL_PIN: u8 = 0x04;
@@ -264,11 +270,19 @@ pub struct Detents {
     last_motion_ms: Option<u64>,
     /// A step has been taken since the crown last paused: the turn is meant.
     turning: bool,
+    /// When the crown last moved more than a resting finger moves it.
+    moved_ms: Option<u64>,
+    /// A look since then found it standing still.
+    still: bool,
+    /// It has stood still since the last step: the next one begins a turn.
+    paused: bool,
+    /// The step just given begins a turn.
+    begins: bool,
 }
 
 impl Detents {
     pub const fn new(threshold: i16) -> Self {
-        Self { threshold: if threshold < 1 { 1 } else { threshold }, accum: 0, last_motion_ms: None, turning: false }
+        Self { threshold: if threshold < 1 { 1 } else { threshold }, accum: 0, last_motion_ms: None, turning: false, moved_ms: None, still: false, paused: true, begins: false }
     }
 
     /// Forget what has been turned so far, as after a pause.
@@ -276,8 +290,17 @@ impl Detents {
         *self = Self::new(self.threshold);
     }
 
-    /// Feed raw counts; returns the steps they complete, if any.
+    /// Feed raw counts, 0 when a look found none; returns the steps they complete, if any.
     pub fn feed(&mut self, delta: i32, now_ms: u64) -> Option<CrownStep> {
+        if delta.saturating_abs() <= STILL_COUNTS {
+            self.still = true;
+        } else {
+            // It must have been seen standing still: looks that came late, while something else
+            // was read, are not a pause.
+            let still = core::mem::take(&mut self.still);
+            self.paused |= still && self.moved_ms.is_none_or(|last| now_ms.saturating_sub(last) >= TURN_PAUSE_MS);
+            self.moved_ms = Some(now_ms);
+        }
         if delta == 0 {
             return None;
         }
@@ -301,6 +324,7 @@ impl Detents {
             return None;
         }
         self.turning = true;
+        self.begins = core::mem::take(&mut self.paused);
         self.accum -= detents * thresh;
         if detents > 0 {
             Some(CrownStep::Down(detents.min(u16::MAX as i32) as u16))
@@ -668,6 +692,11 @@ impl CrownDriver {
         !gpio::read_pin(pins::CROWN_OTS_INT)
     }
 
+    /// Whether the step just given begins a turn; said once.
+    pub fn take_turn_begins(&mut self) -> bool {
+        core::mem::take(&mut self.detents.begins)
+    }
+
     /// Clear any accumulated sub-detent counts.
     #[inline]
     pub fn reset_accumulator(&mut self) {
@@ -729,6 +758,7 @@ impl CrownDriver {
             }
         }
         if !any {
+            let _ = self.detents.feed(0, now_ms);
             return Ok(None);
         }
         Ok(self.feed_delta(total_delta, now_ms))
@@ -737,6 +767,7 @@ impl CrownDriver {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     fn steps(step: Option<CrownStep>) -> i16 {
@@ -785,5 +816,49 @@ mod tests {
         assert_eq!(crown.feed(600, 0), Some(CrownStep::Down(1)));
         assert_eq!(crown.feed(-329, 10), None);
         assert_eq!(crown.feed(-1, 20), Some(CrownStep::Up(1)));
+    }
+
+    /// A finger's turns as the driver sees them, looked at every 25 ms: each `(counts, takes_ms,
+    /// pause_ms)` moves evenly and then stands still, trembling by a count or two. Returns the
+    /// time and the sign of each step, and whether it begins a turn.
+    fn turned(turns: &[(i32, u64, u64)]) -> std::vec::Vec<(u64, i16, bool)> {
+        let mut crown = Detents::new(DEFAULT_DETENT_THRESHOLD);
+        let (mut out, mut now) = (std::vec::Vec::new(), 1_000);
+        for &(counts, takes, pause) in turns {
+            let looks = (takes / 25).max(1) as i32;
+            for look in 0..looks + (pause / 25) as i32 {
+                now += 25;
+                let delta = if look < looks { counts * (look + 1) / looks - counts * look / looks } else { look % 3 - 1 };
+                if let Some(step) = crown.feed(delta, now) {
+                    out.push((now, step.signed_steps().signum(), core::mem::take(&mut crown.begins)));
+                }
+            }
+        }
+        out
+    }
+
+    fn begun(turns: &[(i32, u64, u64)]) -> usize {
+        turned(turns).iter().filter(|step| step.2).count()
+    }
+
+    #[test]
+    fn two_quick_turns_are_two_and_one_slow_turn_is_one() {
+        // Two flicks of a third of the crown, let go for as little as 150 ms between.
+        for pause in [150, 200, 300, 600] {
+            assert_eq!(begun(&[(-900, 150, pause), (-900, 150, 500)]), 2, "{pause}");
+        }
+        // One turn all the way round in four seconds: half a second a step, by time alone a turn
+        // of its own each.
+        let slow = turned(&[(-2700, 4_000, 500)]);
+        assert!(slow.len() >= 7 && slow[2].0 - slow[1].0 > 400);
+        assert_eq!(slow.iter().filter(|step| step.2).count(), 1);
+        // A look that comes 200 ms late, in the middle of a turn, makes no second turn of it.
+        let mut crown = Detents::new(DEFAULT_DETENT_THRESHOLD);
+        assert!(crown.feed(-500, 0).is_some() && core::mem::take(&mut crown.begins));
+        assert!(crown.feed(-500, 200).is_some() && !crown.begins);
+        // The finger slips back a little as it lets go: no step back, and still two turns.
+        let sloppy = [(-900, 150, 0), (150, 50, 200), (-900, 200, 0), (120, 50, 400)];
+        assert_eq!(begun(&sloppy), 2);
+        assert!(turned(&sloppy).iter().all(|step| step.1 < 0));
     }
 }

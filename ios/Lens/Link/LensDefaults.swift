@@ -24,6 +24,8 @@ enum LensDefaults {
     static let listenAllDay = LensDefault(key: "proactiveCards", comes: true)
     /// "Only with the glasses": nothing heard is kept or sent while the glasses are away.
     static let onlyWithGlasses = LensDefault(key: "listenWithGlassesOnly", comes: true)
+    /// "Leave out TV and podcasts": what is played is marked in the transcript, and nothing is made of it.
+    static let leaveOutMedia = LensDefault(key: "leaveOutMedia", comes: true)
 
     // Ways to spare the glasses' battery, each of which can go wrong: off as they come, and
     // switched off again by Lens when the glasses restart (`GlassesEars.trials`).
@@ -34,7 +36,7 @@ enum LensDefaults {
     /// How long the glasses are folded before their deep sleep.
     static let deepSleepMinutes = 10
 
-    static let everyday = [listenAllDay, onlyWithGlasses]
+    static let everyday = [listenAllDay, onlyWithGlasses, leaveOutMedia]
     static let trials = [slowClock, deeperRest, deepSleep]
 
     /// Switches Lens no longer has: the radio asleep between its events, and deep sleep with the

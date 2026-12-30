@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use io_local_bt::black_box::{ChipPace, Event, Events, MOST, VALUE_BYTES, WORDS, What};
-use io_local_hal::{log_println, time};
+use io_local_hal::{log_plain, time};
 use io_local_pac::{mem, read32, write32};
 use io_local_storage::saved_log::key;
 
@@ -116,14 +116,14 @@ fn say() {
         (state.before, state.lasted_s)
     });
     if before.is_empty() {
-        log_println!("[LAST] nothing is known of the run before");
+        log_plain!("[LAST] nothing is known of the run before");
         return;
     }
     match lasted_s {
-        Some(s) => log_println!("[LAST] the run before lasted {} s and ended without losing its memory; its last events:", s),
-        None => log_println!("[LAST] the run before ended with its memory lost (a full reset, or no power); the last it saved:"),
+        Some(s) => log_plain!("[LAST] the run before lasted {} s and ended without losing its memory; its last events:", s),
+        None => log_plain!("[LAST] the run before ended with its memory lost (a full reset, or no power); the last it saved:"),
     }
-    before.say(|line| log_println!("{}", line));
+    before.say(|line| log_plain!("{}", line));
 }
 
 /// Once the saved settings can be read: what the storage chip has, if memory had nothing; and

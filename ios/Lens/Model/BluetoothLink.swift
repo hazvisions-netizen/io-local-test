@@ -17,6 +17,9 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
     private var link: BluetoothLink?
     /// The glasses a connection is asked for (or held) with no link using it.
     private(set) var kept: CBPeripheral?
+    /// What iOS calls `kept`, for when iOS has started its Bluetooth afresh and what it gave out is no good any more.
+    private var keptID: UUID?
+    private var radio = LinkPower.Radio.unknown
     /// `kept` came back from iOS already connected, from before Lens was ended.
     private var stale = false
     private var droppedAt: Date?
@@ -43,6 +46,7 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
         queue.async {
             if let kept = self.kept { self.made?.cancelPeripheralConnection(kept) }
             self.kept = nil
+            self.keptID = nil
             self.stale = false
             self.droppedAt = nil
         }
@@ -63,7 +67,10 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
     /// The link ended without Lens asking: ask iOS for the glasses again at once, before anything else.
     func hold(_ peripheral: CBPeripheral) {
         kept = peripheral
+        keptID = peripheral.identifier
         if droppedAt == nil { droppedAt = Date() }
+        // With Bluetooth off nothing can be asked for: `centralManagerDidUpdateState` does it once it is on.
+        guard manager.state == .poweredOn else { return }
         manager.connect(peripheral)
         LinkJournal.note("a connection to the glasses is left pending with iOS")
     }
@@ -74,6 +81,7 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
         made?.cancelPeripheralConnection(peripheral)
         if kept?.identifier == peripheral.identifier {
             kept = nil
+            keptID = nil
             stale = false
             droppedAt = nil
         }
@@ -85,7 +93,27 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
         return stale && kept?.identifier == peripheral.identifier
     }
 
+    /// iOS calls this in the background as well, for an app that may use Bluetooth there. So the glasses are asked for
+    /// again right here: Lens may be put back to sleep before a new link is made.
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let now = central.state.radio
+        if now != radio, now == .off || now == .resetting || radio != .unknown {
+            LinkJournal.note("Bluetooth on this iPhone: \(now)", soon: now == .on)
+        }
+        radio = now
+        switch now {
+        case .on:
+            // Asked for by name: after iOS started its Bluetooth afresh, what it gave out before is no good.
+            if let keptID, let known = central.retrievePeripherals(withIdentifiers: [keptID]).first { kept = known }
+            if link == nil, let kept { central.connect(kept) }
+        case .off:
+            // Every connection has ended, those from before Lens was started too.
+            stale = false
+        default:
+            // What iOS gave out before is no good after this; the name still is.
+            kept = nil
+            stale = false
+        }
         link?.stateChanged(central)
     }
 
@@ -93,6 +121,7 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
         let back = state[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
         if let first = back.first {
             kept = first
+            keptID = first.identifier
             stale = first.state == .connected
         }
         let how = back.first.map { $0.state == .connected ? "the glasses still connected" : "a connection to them pending" } ?? "nothing kept"
@@ -131,6 +160,20 @@ final class BluetoothCentral: NSObject, CBCentralManagerDelegate, @unchecked Sen
     }
 }
 
+extension CBManagerState {
+    var radio: LinkPower.Radio {
+        switch self {
+        case .poweredOn: .on
+        case .poweredOff: .off
+        case .resetting: .resetting
+        case .unauthorized: .unauthorized
+        case .unsupported: .unsupported
+        case .unknown: .unknown
+        @unknown default: .unknown
+        }
+    }
+}
+
 /// One Bluetooth connection to the glasses. Make a new one for each attempt.
 ///
 /// Everything inside runs on the central's queue, which is also where CoreBluetooth calls back.
@@ -143,6 +186,9 @@ final class BluetoothLink: NSObject, LinkTransport, @unchecked Sendable {
     private let central = BluetoothCentral.shared
     private var queue: DispatchQueue { central.queue }
     private let known: UUID?
+    /// Told why nothing is asked for, while Bluetooth is off, and nil once it is again. A link made with this waits for
+    /// Bluetooth; one without says at once that it is off.
+    private let waiting: (@Sendable (String?) -> Void)?
     private let stream: AsyncStream<Data>
     private let sink: AsyncStream<Data>.Continuation
     private var peripheral: CBPeripheral?
@@ -156,8 +202,8 @@ final class BluetoothLink: NSObject, LinkTransport, @unchecked Sendable {
     private var closed: RNLink.Failure?
 
     /// `known` is the glasses this phone connected to last time, if any.
-    init(known: UUID?) {
-        self.known = known
+    init(known: UUID?, waiting: (@Sendable (String?) -> Void)? = nil) {
+        (self.known, self.waiting) = (known, waiting)
         (stream, sink) = AsyncStream.makeStream(of: Data.self)
     }
 
@@ -254,9 +300,11 @@ final class BluetoothLink: NSObject, LinkTransport, @unchecked Sendable {
 extension BluetoothLink: CBPeripheralDelegate {
     /// The central's state, when this link is attached and whenever it changes after.
     func stateChanged(_ manager: CBCentralManager) {
-        switch manager.state {
-        case .poweredOn:
-            guard peripheral == nil, closed == nil else { return }
+        guard closed == nil else { return }
+        switch LinkPower.step(manager.state.radio, asked: peripheral != nil, linked: linked, patient: waiting != nil) {
+        case .nothing: break
+        case .connect:
+            waiting?(nil)
             // Glasses already known to this phone can be connected to without scanning, which also
             // works while Lens is in the background. A connection already asked for comes first.
             let candidates = [central.kept].compactMap { $0 }
@@ -267,14 +315,11 @@ extension BluetoothLink: CBPeripheralDelegate {
             }
             // Scan as well: if the glasses now show up under a new identity, the remembered one never answers.
             if !linked { manager.scanForPeripherals(withServices: [Self.service]) }
-        case .unauthorized:
-            end(RNLink.Failure("Lens is not allowed to use Bluetooth. Turn it on in Settings > Lens."))
-        case .unsupported:
-            end(RNLink.Failure("This device has no Bluetooth."))
-        case .poweredOff:
-            end(RNLink.Failure("Bluetooth is off."))
-        default:
-            break
+        case .wait(let why):
+            peripheral = nil
+            waiting?(why)
+        case .end(let why, let keep):
+            end(RNLink.Failure(why), keep: keep)
         }
     }
 
@@ -330,7 +375,7 @@ extension BluetoothLink: CBPeripheralDelegate {
         }
         // Not this app's doing: the system or the glasses ended it. The system's reason is kept.
         let why = (error as NSError?).map { "\($0.domain) \($0.code): \($0.localizedDescription)" } ?? "no reason given"
-        LinkJournal.note("the connection ended under Lens (\(why))")
+        LinkJournal.note("the connection ended under Lens (\(why))", soon: true)
         end(RNLink.Failure("The glasses disconnected."), keep: true)
     }
 

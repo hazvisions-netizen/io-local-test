@@ -470,7 +470,7 @@ fn two_clients_on_one_link_never_ask_at_once() {
         // This phone does not share its notifications.
         for pdu in phone.answer(&request[..len]) {
             ams.on_pdu(&pdu, 0);
-            ancs.on_pdu(&pdu, &mut [0u8; 4]);
+            ancs.on_pdu(&pdu, &mut [0u8; 4], crate::ancs::Kept::NOTHING);
         }
     }
     assert!(asked > 8 && ancs.is_unavailable() && ams.is_ready());
@@ -479,6 +479,6 @@ fn two_clients_on_one_link_never_ask_at_once() {
     ancs.next_request(&mut request);
     ancs.stop();
     assert!(ancs.is_waiting());
-    ancs.on_pdu(&[ATT_ERROR_RSP, request[0], 1, 0, 0x0A], &mut [0u8; 4]);
+    ancs.on_pdu(&[ATT_ERROR_RSP, request[0], 1, 0, 0x0A], &mut [0u8; 4], crate::ancs::Kept::NOTHING);
     assert!(!ancs.is_waiting() && ams.is_ready());
 }

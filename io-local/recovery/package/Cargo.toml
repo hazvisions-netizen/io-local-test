@@ -1,0 +1,11 @@
+[package]
+name = "recovery-package"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Is the stock package on the NAND whole? Asked before the maker's updater may be started"
+
+[dependencies]
+recovery-choice = { path = "../choice" }
+io-local-storage = { path = "../../firmware/crates/io-local-storage" }

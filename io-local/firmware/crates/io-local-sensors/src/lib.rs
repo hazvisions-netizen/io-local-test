@@ -38,7 +38,6 @@ use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Timer};
 use heapless::Vec;
 use io_local_hal::i2c::{BesI2c, I2cBus, I2cError};
-use io_local_hal::ispi::{self, RtcDateTime};
 use io_local_hal::time;
 
 /// Active-mode optical crown I2C poll floor (`25 ms` = `40 Hz`).
@@ -57,7 +56,6 @@ pub struct SensorTelemetry {
     pub ambient_lux: u16,
     pub ambient_present: bool,
     pub recommended_brightness: u8,
-    pub rtc: RtcDateTime,
     pub uptime_ms: u64,
 }
 
@@ -177,6 +175,9 @@ impl SensorHub {
                 _ => &self.i2c0,
             };
             if let Ok(Some(step)) = crown.poll_step(bus, now_ms) {
+                if crown.take_turn_begins() {
+                    let _ = events.push(InputEvent::CrownTurnBegins);
+                }
                 let _ = events.push(InputEvent::CrownRotate(step.signed_steps()));
             }
         }
@@ -278,7 +279,7 @@ impl SensorHub {
     }
 
     /// Collect a complete [`SensorTelemetry`] snapshot (dual batteries, optional charger,
-    /// status LED ID, crown ID, temple fold state, ambient lux, auto-brightness, and PMU RTC).
+    /// status LED ID, crown ID, temple fold state, ambient lux and auto-brightness).
     pub fn read_telemetry(&mut self) -> SensorTelemetry {
         let batteries = read_dual_batteries(&self.i2c0);
         let charger = self.charger.and_then(|drv| {
@@ -290,7 +291,6 @@ impl SensorHub {
         });
         let ambient_lux = self.ambient.read_lux(&self.i2c1, Some(&self.i2c0));
         let recommended_brightness = recommended_panel_brightness(ambient_lux);
-        let rtc = ispi::read_rtc();
         let uptime_ms = time::now_ms();
 
         SensorTelemetry {
@@ -302,7 +302,6 @@ impl SensorHub {
             ambient_lux,
             ambient_present: self.ambient.is_present(),
             recommended_brightness,
-            rtc,
             uptime_ms,
         }
     }

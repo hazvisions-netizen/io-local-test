@@ -9,7 +9,6 @@ use crate::{Icon, IconSink};
 pub(crate) fn emit_app(icon: Icon, sink: &mut impl IconSink) {
     match icon {
         Icon::AppNav => emit_app_nav(sink),
-        Icon::AppReader => emit_app_reader(sink),
         Icon::AppMusic => emit_app_music(sink),
         Icon::AppSettings => emit_app_settings(sink),
         Icon::AppClock => emit_app_clock(sink),
@@ -27,20 +26,6 @@ fn emit_app_nav(sink: &mut impl IconSink) {
         1.8,
         true,
     );
-}
-
-/// Open minimalist book with twin gently arched pages and central spine.
-fn emit_app_reader(sink: &mut impl IconSink) {
-    // Central spine
-    sink.stroke_line(0.0, -5.0, 0.0, 7.5, 1.7);
-    // Left page
-    sink.stroke_quad(0.0, -5.0, -4.5, -7.8, -9.2, -6.2, 1.7);
-    sink.stroke_line(-9.2, -6.2, -9.2, 6.2, 1.7);
-    sink.stroke_quad(-9.2, 6.2, -4.5, 4.6, 0.0, 7.5, 1.7);
-    // Right page
-    sink.stroke_quad(0.0, -5.0, 4.5, -7.8, 9.2, -6.2, 1.7);
-    sink.stroke_line(9.2, -6.2, 9.2, 6.2, 1.7);
-    sink.stroke_quad(9.2, 6.2, 4.5, 4.6, 0.0, 7.5, 1.7);
 }
 
 /// Minimalist over-ear headphones (distinct from `MusicNote` media transport glyph).

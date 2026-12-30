@@ -15,7 +15,10 @@ pub enum MenuIcon {
     Agents,
     Day,
     Navigation,
+    /// A book. No entry of the menu; an app on the phone can have it (number 7, "reader").
     Reader,
+    /// Lines of text, and a mark at the one to read.
+    Teleprompter,
     Settings,
     Brightness,
     Focus,
@@ -99,6 +102,13 @@ const fn ops(icon: MenuIcon) -> &'static [Op] {
             L(&[(12.0, 6.5), (12.0, 19.5)]),
             L(&[(12.0, 6.5), (8.5, 5.0), (3.5, 5.0), (3.5, 18.0), (8.5, 18.0), (12.0, 19.5)]),
             L(&[(12.0, 6.5), (15.5, 5.0), (20.5, 5.0), (20.5, 18.0), (15.5, 18.0), (12.0, 19.5)]),
+        ],
+        // Three lines, the one to read the longest, with its mark.
+        MenuIcon::Teleprompter => &[
+            L(&[(9.5, 5.5), (18.5, 5.5)]),
+            L(&[(9.5, 12.0), (21.0, 12.0)]),
+            L(&[(9.5, 18.5), (16.0, 18.5)]),
+            L(&[(3.0, 8.8), (6.2, 12.0), (3.0, 15.2)]),
         ],
         // Sliders, not a gear. The rules stop at the knobs: nothing can be wiped out here.
         MenuIcon::Settings => &[

@@ -166,12 +166,20 @@ final class DashboardFeed {
             default: granted = false
             }
             calendarEnabled = granted
-            if !granted { status = "Calendar access is off. Allow it in Settings > Privacy > Calendars > Lens." }
+            if !granted { refused = DayKeeper.may(.event).problem(.calendar) }
+            DayKeeper.shared.changed()
         } else {
             calendarEnabled = false
+            refused = nil
+            DayKeeper.shared.changed()
         }
         await send(force: true)
     }
+
+    /// Why switching the calendar on did not work, until it does. It is shown by the switch, where the status line would lose it.
+    private var refused: String?
+    /// What is in the way of showing the calendar, or nil.
+    var calendarProblem: String? { calendarEnabled ? DayKeeper.shared.calendar.problem(.calendar) : DayKeeper.shared.calendar == .full ? nil : refused }
 
     /// Starts keeping the relay up to date. Safe to call more than once.
     func start() {
@@ -239,7 +247,7 @@ final class DashboardFeed {
             lastBody = body
             lastSent = Date()
             let time = Date().formatted(date: .omitted, time: .shortened)
-            let calendarPart = calendarEnabled ? "\(count) calendar \(count == 1 ? "entry" : "entries")" : "no calendar"
+            let calendarPart = calendarProblem != nil ? "no access to the calendar" : calendarEnabled ? "\(count) calendar \(count == 1 ? "entry" : "entries")" : "no calendar"
             let weatherPart = !weatherEnabled ? "no weather" : (weather == nil ? "weather unavailable: \(weatherProblem.isEmpty ? "location access is off" : weatherProblem)" : "weather")
             status = "Sent at \(time): \(calendarPart), \(weatherPart)."
             await RemindersBridge.shared.sync()
@@ -250,29 +258,44 @@ final class DashboardFeed {
 
     /// Entries from now through the end of tomorrow, soonest first. Empty when the calendar part is off.
     private func upcomingEvents() -> [DashboardEvent] {
+        let formatter = ISO8601DateFormatter()
+        return DayPlan.kept(entries(), Date()).map { entry in
+            DashboardEvent(title: entry.title, start: formatter.string(from: entry.start), end: formatter.string(from: entry.end), allDay: entry.allDay, location: entry.place)
+        }
+    }
+
+    /// All there is in the calendars chosen, to the end of tomorrow (`DayPlan.kept` says which of it counts).
+    func entries() -> [DayPlan.Entry] {
         guard calendarEnabled, EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
         let now = Date()
         let calendar = Calendar.current
-        guard let end = calendar.date(byAdding: .day, value: 2, to: calendar.startOfDay(for: now)) else { return [] }
-        let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
-        let formatter = ISO8601DateFormatter()
-        return store.events(matching: predicate)
-            .filter { $0.status != .canceled }
-            .sorted { $0.startDate < $1.startDate }
-            .prefix(20)
-            .compactMap { event in
-                guard let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
-                      let start = event.startDate, let finish = event.endDate else { return nil }
-                let place = event.location?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return DashboardEvent(
-                    title: title,
-                    start: formatter.string(from: start),
-                    end: formatter.string(from: finish),
-                    allDay: event.isAllDay,
-                    location: (place?.isEmpty ?? true) ? nil : place
-                )
-            }
+        let chosen = DayKeeper.shared.chosenCalendars(store)
+        // With none chosen EventKit would look in all.
+        guard !chosen.isEmpty, let end = calendar.date(byAdding: .day, value: 2, to: calendar.startOfDay(for: now)) else { return [] }
+        return store.events(matching: store.predicateForEvents(withStart: now, end: end, calendars: chosen)).compactMap { event in
+            guard let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                  let start = event.startDate, let finish = event.endDate else { return nil }
+            let place = event.location?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let declined = event.attendees?.contains { $0.isCurrentUser && $0.participantStatus == .declined } == true
+            return DayPlan.Entry(title: title, start: start, end: finish, allDay: event.isAllDay, place: (place?.isEmpty ?? true) ? nil : place,
+                                 off: event.status == .canceled || declined)
+        }
     }
+
+    /// The same with the drive last worked out. Nothing is asked of Apple Maps here.
+    func withKnownTravel(_ entries: [DayPlan.Entry]) -> [DayPlan.Entry] {
+        guard travelEnabled, locationAllowed, !travel.isEmpty else { return entries }
+        let formatter = ISO8601DateFormatter()
+        return entries.map { entry in
+            var entry = entry
+            if let place = entry.place, let known = travel[Self.driveKey(entry.title, formatter.string(from: entry.start), place)], Date().timeIntervalSince(known.at) < 1800 {
+                entry.travelMinutes = known.minutes
+            }
+            return entry
+        }
+    }
+
+    private static func driveKey(_ title: String, _ start: String, _ place: String) -> String { "\(title)|\(start)|\(place)" }
 
     /// The timed ones among them, as an app that may see the calendar gets them.
     private func entriesForApps() -> [HostedSandbox.Entry] {
@@ -357,7 +380,7 @@ final class DashboardFeed {
             return start > Date() && start.timeIntervalSinceNow < 3 * 3600
         }), let place = events[index].location else { return events }
 
-        let key = "\(events[index].title)|\(events[index].start)|\(place)"
+        let key = Self.driveKey(events[index].title, events[index].start, place)
         if let known = travel[key], Date().timeIntervalSince(known.at) < Self.travelInterval {
             events[index].travelMinutes = known.minutes
             return events

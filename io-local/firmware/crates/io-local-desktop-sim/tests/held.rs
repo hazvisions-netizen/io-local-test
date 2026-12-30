@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use io_local_sensors::care::{self, Gauge};
 use io_local_sensors::held::*;
 use io_local_storage::audio_log::{AudioChip, ChipFault, PAGE, PAGES};
-use io_local_storage::saved_log::{Put, RESERVE_FIRST, RESERVE_LAST, Reserve, SavedLog, key};
+use io_local_storage::saved_log::{MAX_KEYS, Put, RESERVE_FIRST, RESERVE_LAST, Reserve, SavedLog, key};
 
 const ALL: Reserve = Reserve { usable: [true; 4], held: [false; 4] };
 
@@ -222,14 +222,14 @@ fn a_store_that_is_full_or_does_not_read_gives_no_record_and_harms_nothing() {
     let mut store = SavedLog::new();
     store.mount(&mut nand, ALL);
     // Every other key there can be: three do not fit any more.
-    for other in 100..114u16 {
+    for other in 100..100 + (MAX_KEYS as u16 - 2) {
         assert!(put(&mut store, &mut nand, other, &[7]));
     }
     let mut record = Chips::new().record();
     assert!(save(&mut store, &mut nand, &mut record) < PARTS);
     assert_eq!(load(&mut nand), Err(Unusable::Damaged));
     let mut one = [0u8; 1];
-    for other in 100..114u16 {
+    for other in 100..100 + (MAX_KEYS as u16 - 2) {
         assert_eq!(store.get(&mut nand, other, &mut one), Some(1));
     }
     // The block runs full with ordinary changes: the record goes along into the next.
@@ -396,4 +396,41 @@ fn it_looks_once_a_start_well_after_the_first_minute_with_the_display_on() {
     assert_eq!(watch.due(90_000, true, true), Due::Keep);
     assert!(!watch.kept(90_000, false));
     assert_eq!(watch.due(90_500, true, true), Due::Nothing);
+}
+
+#[test]
+fn the_phone_is_told_how_many_differ_of_how_many_and_in_which_chips() {
+    let said = |told: Told, asked| {
+        let mut out = String::new();
+        told.answer(asked, &mut out).unwrap();
+        assert!(out.len() <= 192, "{out}");
+        out
+    };
+    assert_eq!(said(Told::NOT_YET, false), r#"{"ok":1,"v":1,"st":0,"diff":0,"of":0,"in":0,"read":0,"asked":0}"#);
+    assert_eq!(said(Told::only(State::Taken), true), r#"{"ok":1,"v":1,"st":3,"diff":0,"of":0,"in":0,"read":0,"asked":1}"#);
+    // After a battery cut the chips charge by themselves, and 85 are compared.
+    let mut chips = Chips::new();
+    chips.sides.iter_mut().for_each(Battery::cut);
+    let kept = chips.record();
+    assert_eq!(said(Told::compared(&kept, &chips.record()), false), r#"{"ok":1,"v":1,"st":1,"diff":0,"of":85,"in":0,"read":31,"asked":0}"#);
+    // Each chip has its own bit, and only that one.
+    let changes: [(u8, fn(&mut Chips)); 6] = [
+        (1, |c| c.panel.as_mut().unwrap()[0x10] ^= 1),
+        (2, |c| c.boost[2] ^= 1),
+        (4, |c| c.sides[0].regs[0x01] ^= 1),
+        (8, |c| c.sides[1].regs[0x01] ^= 1),
+        (8, |c| c.sides[1].regs[0x1D0] ^= 1),
+        (16, |c| *c.pmu.get_mut(&0x047).unwrap() ^= 1),
+    ];
+    for (bit, change) in changes {
+        let mut other = chips.clone();
+        change(&mut other);
+        assert_eq!(Told::compared(&kept, &other.record()), Told { state: State::Differs, differ: 1, compared: 85, chips: bit, read: 31 });
+    }
+    chips.panel = None;
+    chips.boost[2] ^= 1;
+    chips.sides[0].regs[0x01] ^= 1;
+    let told = Told::compared(&kept, &chips.record());
+    assert_eq!((told.differ, told.chips, told.read), (2, 6, 30));
+    assert!(told.compared < 85, "a chip that does not answer is not counted as the same");
 }

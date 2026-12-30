@@ -24,21 +24,22 @@
 //!     stands (`io_local_imu::mag_setup`)
 //!   - `kind = 51`: `{}` or `{"keep":1}` the kept record of what the battery-powered chips hold
 //!     ([`HELD_KIND`])
+//!   - `kind = 52`: `{"on":0|1}` or `{}` the mark for the wearer's own voice ([`WEARER_KIND`])
+//!   - `kind = 60`: `{"on":0|1}` or `{}` the microphone's sound collected in blocks
+//!     ([`MIC_BLOCKS_KIND`])
 //! - **OTA Read-Only Preflight (`Business::Ota` = `0x09`)**:
 //!   - `kind = 1`: reports `{"OsVersion":"io-local 0.1.0"}`
 //!   - `kind = 2`: reports `{"BatteryLevel":<pct>}`
 //!   - `kind = 3` / `4` / `11`: safely rejects writes during Trial mode with
 //!     `{"Result":false,"Reason":"trial_read_only"}`
 //! - **Dashboard App Updates (`Business::AppUpdate` = `0xF2`)**:
-//!   - Protocol 1 exposes the installed version/hash and a persistent native dashboard runtime.
-//!   - Chunked, SHA-256-verified bundle installs use a power-loss-safe two-slot package store.
+//!   - `kind = 1`: no package store (`"runtimeSupported":false`). Kinds 2 to 4 get no answer.
 //!   - `kind = 5` pushes only ready-made UTF-8 relay fields; the app performs no data lookups.
 
 use core::fmt::Write;
 use heapless::{String, Vec};
 use io_local_pac::{mem, read8, read32};
 
-use crate::app_store::{DashboardApp, InstalledApp};
 use crate::radio::has_embedded_radio_blob;
 use crate::rnlink::{self, Business, Frame, TlvIter};
 
@@ -59,34 +60,35 @@ pub const AUDIO_CONTROL_KIND: u32 = 32;
 pub const AUDIO_READ_KIND: u32 = 33;
 /// The microphone stream: the glasses say, unasked, that there are blocks nobody has read.
 pub const AUDIO_READY_KIND: u32 = 34;
-/// The ten-second test of the bone-conduction microphone, from Lens's Maintenance: started
-/// with `{"go":1}`, asked after with `{}` (`io_local_hal::mic_vpu`).
-pub const VPU_TEST_KIND: u32 = 35;
-/// The ten-second test of the bone-conduction and left microphones together, from Lens's
-/// Maintenance: started and asked after as kind 35 is (`io_local_hal::mic_vpu2`).
-pub const VPU2_TEST_KIND: u32 = 36;
+// Kinds 35 and 36 were the tests of the bone-conduction microphone. They are not to be used again.
 /// The compass's set-up, from Lens's Maintenance: `{"mark":N}` asks for a step of it (the
 /// numbers are in `io_local_imu::mag_setup`), `{}` only asks how it stands.
 pub const COMPASS_MARK_KIND: u32 = 50;
-/// The radio's two trials and the reading of radio and battery values, from Lens's Maintenance.
-/// `{"probe":1}` asks for the reading; `{"fc":0|1}` and `{"rx":0|1}` choose stock's scheduler
-/// lead and stock's receive gain for the next restart only; `{"restart":1}` restarts the glasses
-/// if one is chosen; `{}` only asks. The answer: `{"ok":1,"probe":P,"lines":N,"next":C,"now":C}`,
-/// where P is 0 not asked for, 1 under way, 2 done, and C adds up 1 the lead and 2 the gain; and
-/// `"no":"soon"`, `"update"` or `"none"` when a restart was refused.
-pub const RADIO_KIND: u32 = 37;
-/// The trial of the extra memory, from Lens's Maintenance, a step at a time: `{"step":1..4}` asks
-/// for one, `{"release":1}` lets its clock go, `{}` only asks. The answer is
-/// `io_local_hal::psram_trial::Trial::answer`.
+// Kind 37 was the radio's trials and the reading of its values. It is not to be used again.
+/// The test of the extra memory, from Lens's Maintenance: `{"step":5..8}` begins it (the number says
+/// how long the clock is off), `{"step":9}` has its pattern read back now, `{}` only asks. The answer
+/// is `io_local_hal::psram_trial::Trial::answer`. Steps 1 to 4 and `{"release":1}` are retired: a
+/// phone that still sends such a step is refused, and neither is to be used again.
 pub const MEMORY_KIND: u32 = 38;
 /// What the battery-powered chips held at a good moment (`io_local_sensors::held::Record`): `{}`
 /// asks for the kept record, so that the phone has a copy too; `{"keep":1}` also has what they
-/// hold now kept in its place. The answer: `{"ok":1,"v":V,"st":S,"diff":D,"asked":A}` and the
-/// record's bytes (none if there is none). V is the record's layout, S is 0 not looked at yet in
-/// this start, 1 all the same, 2 D registers differ, 3 a new one was taken in this start, 4 it
-/// could not be read or taken; A is 1 while a new one has been asked for. `{"ok":0,"err":"busy"}`
+/// hold now kept in its place. The answer: `io_local_sensors::held::Told::answer`,
+/// `{"ok":1,"v":V,"st":S,"diff":D,"of":N,"in":C,"read":R,"asked":A}`, and the record's bytes (none if
+/// there is none). V is the record's layout, S is 0 not looked at yet in this start, 1 all the same,
+/// 2 D of N registers differ, 3 a new one was taken in this start, 4 it could not be read or taken;
+/// C and R are chips, a bit each (1 the panels' supply, 2 the boost converter, 4 and 8 the left and
+/// right battery's, 16 the PMU): where they differ, and which answered; A is 1 while a new one has been asked for. `{"ok":0,"err":"busy"}`
 /// when the store cannot be read just now.
 pub const HELD_KIND: u32 = 51;
+/// "Mark my own voice", from Lens's Maintenance: `{"on":1}` has the bone-conduction pickup opened
+/// beside the left microphone while listening (and its levels logged each second for ten minutes),
+/// `{"on":0}` ends it, `{}` only asks. The glasses save it. The answer is
+/// `io_local_hal::mic_wearer::answer`.
+pub const WEARER_KIND: u32 = 52;
+/// The trial of collecting the microphone's sound in blocks, from Lens's Maintenance: `{"on":1}`
+/// has the DMA unit read the microphone in place of a timer, `{"on":0}` ends it, `{}` only asks.
+/// Off at every start of the glasses. The answer is `io_local_hal::mic_blocks::answer`.
+pub const MIC_BLOCKS_KIND: u32 = 60;
 /// The most bytes of the stream in one answer. (Named for the microphone test's clip, which
 /// was read in pieces of the same size.)
 pub const MIC_CLIP_CHUNK: usize = 480;
@@ -150,8 +152,8 @@ pub enum BleAppEvent {
         rev: u8,
         value: Vec<u8, 512>,
     },
-    /// The phone showed a notification (see [`crate::ancs`]).
-    PhoneNotification(crate::ancs::PhoneNotification),
+    /// The phone showed, changed or removed a notification (see [`crate::ancs`]).
+    PhoneNotification(crate::ancs::PhoneAlert),
     /// Inbound RNLink message for another business channel (e.g. `0x0F`, `0x15`, `0xF0`, `0xF1`).
     AppMessage {
         business: Business,
@@ -172,15 +174,6 @@ impl BleAppEvent {
             _ => None,
         }
     }
-}
-
-/// What a [`RADIO_KIND`] message asks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RadioAsked {
-    pub probe: bool,
-    pub lead: Option<bool>,
-    pub gain: Option<bool>,
-    pub restart: bool,
 }
 
 /// Board telemetry & diagnostic data provider consumed by [`LinkService`] and
@@ -272,11 +265,10 @@ pub trait DiagProvider {
     fn power_switches(&mut self, _slow_clock: Option<bool>, _radio_sleep: Option<bool>) {}
 
     /// Also with an audio control message, the trials for folded glasses, off at every start:
-    /// `"dfr":1` a deeper folded rest, `"dsl":N` deep sleep once folded for N minutes (0 off)
-    /// at depth `"dsd"` (1 the link put away, 2 the processor's clock stopped as well), and
-    /// `"ship":1` asks for ship mode to be tested once, which is refused without a charger.
+    /// `"dfr":1` a deeper folded rest, and `"dsl":N` the link put away once folded for N minutes
+    /// (0 off). A depth (`"dsd"`) is not read: there is only that one.
     /// The answer's `"pw"` says how they stand.
-    fn folded_trials(&mut self, _deeper: Option<bool>, _deep_min: Option<u32>, _depth: Option<u32>, _ship_test: bool) {}
+    fn folded_trials(&mut self, _deeper: Option<bool>, _deep_min: Option<u32>) {}
 
     /// Also with an audio control message: `"push":1` asks for blocks to be sent as they are
     /// made, as pieces on the bulk path (business 0xF4), `"push":0` to be asked for each as
@@ -300,24 +292,6 @@ pub trait DiagProvider {
         None
     }
 
-    /// The ten-second test of the bone-conduction microphone: start one (`go`), or only say how
-    /// the last one stands. The JSON part goes into `json`
-    /// (`{"ok":1,"run":R,"st":S,"n":N,"t":T}`, with `"why"` when it failed and `"no"` when one
-    /// just asked for was refused), the rows measured so far into `data`, twelve bytes each,
-    /// returning how many bytes. `None` when this firmware has no such test: the phone then
-    /// gets no answer, as from a firmware that has never heard of the kind.
-    fn vpu_test(&mut self, _go: bool, _json: &mut String<192>, _data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
-        None
-    }
-
-    /// The ten-second test of the bone-conduction and left microphones together, in the same
-    /// way: the JSON part is `{"ok":1,"run":R,"st":S,"n":N,"m":M,"t":T,"thr":[..],"fl":F}`,
-    /// and `data` takes the seconds measured so far (eighteen bytes each) and then the fifths
-    /// of a second (five bytes each). `None` when this firmware has no such test.
-    fn vpu2_test(&mut self, _go: bool, _json: &mut String<192>, _data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
-        None
-    }
-
     /// The compass: do what `meta` asks (the request's JSON as it came: a step of the set-up,
     /// the declination, the trim, a calibration to take up, or `{}` for only how it stands;
     /// `io_local_imu::mag_setup::Setup::link` says how each is written) and write the
@@ -329,27 +303,28 @@ pub trait DiagProvider {
         false
     }
 
-    /// The radio's trials and the reading of values ([`RADIO_KIND`]). `false` when this firmware
-    /// has neither: the phone then gets no answer.
-    fn radio(&mut self, _asked: RadioAsked, _json: &mut String<192>) -> bool {
-        false
-    }
-
     /// What the battery-powered chips held at a good moment ([`HELD_KIND`]): the record into
     /// `data`, returning its length. `None` when this firmware keeps none: not answered.
     fn held(&mut self, _keep: bool, _json: &mut String<192>, _data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
         None
     }
 
-    /// The trial of the extra memory ([`MEMORY_KIND`]): the step asked for, or the clock let go.
-    /// `false` when this firmware has none: the phone then gets no answer.
-    fn memory(&mut self, _step: Option<u32>, _release: bool, _json: &mut String<192>) -> bool {
+    /// The mark for the wearer's own voice ([`WEARER_KIND`]): switched on or off, or only asked
+    /// after. `false` when this firmware has none: the phone then gets no answer.
+    fn wearer(&mut self, _on: Option<bool>, _json: &mut String<192>) -> bool {
         false
     }
 
-    /// Versioned dynamic dashboard package runtime. Native-only providers return `None`.
-    fn dashboard_app(&mut self) -> Option<&mut dyn DashboardApp> {
-        None
+    /// Collecting the microphone's sound in blocks ([`MIC_BLOCKS_KIND`]): switched on or off, or
+    /// only asked after. `false` when this firmware has none: the phone then gets no answer.
+    fn mic_blocks(&mut self, _on: Option<bool>, _json: &mut String<192>) -> bool {
+        false
+    }
+
+    /// The test of the extra memory ([`MEMORY_KIND`]): what is asked for by its number, if anything.
+    /// `false` when this firmware has none: the phone then gets no answer.
+    fn memory(&mut self, _step: Option<u32>, _json: &mut String<192>) -> bool {
+        false
     }
 }
 
@@ -570,7 +545,7 @@ impl LinkService {
                 (rlen, None, ev)
             }
             Business::AppUpdate => {
-                let (rlen, ev) = self.handle_app_update(frame.payload, provider, reply_out);
+                let (rlen, ev) = self.handle_app_update(frame.payload, reply_out);
                 (rlen, None, ev)
             }
             other => (0, None, Some(make_app_message(other, frame.payload))),
@@ -953,8 +928,6 @@ impl LinkService {
                 provider.folded_trials(
                     extract_json_u32(env.meta_json, "dfr").map(|on| on != 0),
                     extract_json_u32(env.meta_json, "dsl"),
-                    extract_json_u32(env.meta_json, "dsd"),
-                    extract_json_u32(env.meta_json, "ship") == Some(1),
                 );
                 provider.audio_push(
                     extract_json_u32(env.meta_json, "push").map(|push| push != 0),
@@ -985,17 +958,10 @@ impl LinkService {
                 // The stream is made of these: none is logged or passed on.
                 (len, None, None)
             }
-            VPU_TEST_KIND | VPU2_TEST_KIND | HELD_KIND => {
-                let go = extract_json_u32(env.meta_json, "go") == Some(1);
+            HELD_KIND => {
                 let mut json = String::<192>::new();
                 let mut data = [0u8; MIC_CLIP_CHUNK];
-                let answered = if env.kind == HELD_KIND {
-                    provider.held(extract_json_u32(env.meta_json, "keep") == Some(1), &mut json, &mut data)
-                } else if env.kind == VPU2_TEST_KIND {
-                    provider.vpu2_test(go, &mut json, &mut data)
-                } else {
-                    provider.vpu_test(go, &mut json, &mut data)
-                };
+                let answered = provider.held(extract_json_u32(env.meta_json, "keep") == Some(1), &mut json, &mut data);
                 match answered {
                     Some(size) => {
                         let size = size.min(data.len());
@@ -1003,30 +969,29 @@ impl LinkService {
                             self.encode_envelope_reply(Business::Telemetry, env.kind, json.as_bytes(), &data[..size], reply_out);
                         (len, None, None)
                     }
-                    // No such test here: not answered, like any kind this firmware does not know.
+                    // No such record here: not answered, like any kind this firmware does not know.
                     None => (0, None, Some(make_app_message(Business::Telemetry, payload))),
                 }
             }
-            RADIO_KIND => {
-                let field = |name: &str| extract_json_u32(env.meta_json, name);
-                let asked = RadioAsked {
-                    probe: field("probe") == Some(1),
-                    lead: field("fc").map(|on| on != 0),
-                    gain: field("rx").map(|on| on != 0),
-                    restart: field("restart") == Some(1),
-                };
+            MEMORY_KIND => {
                 let mut json = String::<192>::new();
-                if provider.radio(asked, &mut json) {
+                if provider.memory(extract_json_u32(env.meta_json, "step"), &mut json) {
                     let len = self.encode_envelope_reply(Business::Telemetry, env.kind, json.as_bytes(), &[], reply_out);
                     (len, None, None)
                 } else {
                     (0, None, Some(make_app_message(Business::Telemetry, payload)))
                 }
             }
-            MEMORY_KIND => {
-                let field = |name: &str| extract_json_u32(env.meta_json, name);
+            WEARER_KIND | MIC_BLOCKS_KIND => {
+                let on = match extract_json_u32(env.meta_json, "on") {
+                    Some(0) => Some(false),
+                    Some(1) => Some(true),
+                    _ => None,
+                };
                 let mut json = String::<192>::new();
-                if provider.memory(field("step"), field("release") == Some(1), &mut json) {
+                let answered =
+                    if env.kind == WEARER_KIND { provider.wearer(on, &mut json) } else { provider.mic_blocks(on, &mut json) };
+                if answered {
                     let len = self.encode_envelope_reply(Business::Telemetry, env.kind, json.as_bytes(), &[], reply_out);
                     (len, None, None)
                 } else {
@@ -1079,7 +1044,6 @@ impl LinkService {
     fn handle_app_update(
         &mut self,
         payload: &[u8],
-        provider: &mut impl DiagProvider,
         reply_out: &mut [u8; MAX_LINK_REPLY_BYTES],
     ) -> (usize, Option<BleAppEvent>) {
         let Ok(env) = rnlink::decode_envelope(payload) else {
@@ -1088,88 +1052,11 @@ impl LinkService {
         const PACKAGE: &str = "com.nelssec.rayneo_dashboard";
         let mut json = String::<256>::new();
         match env.kind {
+            // Kinds 1 to 4 put a dashboard package into the flash. The glasses keep none, and say so
+            // when asked (the relay asks before anything else); 2 to 4 get no answer.
             1 => {
-                let _ = write!(
-                    json,
-                    "{{\"package\":\"{}\",\"protocolVersion\":1,\"runtimeSupported\":",
-                    PACKAGE
-                );
-                match provider.dashboard_app() {
-                    Some(app) => {
-                        let _ = json.push_str("true");
-                        if let Some(installed) = app.installed_app() {
-                            push_installed_identity(&mut json, installed);
-                        }
-                    }
-                    None => {
-                        let _ = json.push_str("false");
-                    }
-                }
-                let _ = json.push_str("}");
-            }
-            2 => {
-                let valid = extract_json_string(env.meta_json, "package") == Some(PACKAGE)
-                    && extract_json_u32(env.meta_json, "protocolVersion") == Some(1);
-                let version = extract_json_string(env.meta_json, "version");
-                let size = extract_json_u32(env.meta_json, "size");
-                let sha256 = extract_json_hex32(env.meta_json, "sha256");
-                let accepted = match (provider.dashboard_app(), valid, version, size, sha256) {
-                    (Some(app), true, Some(version), Some(size), Some(sha256)) => {
-                        app.begin_app(version, size, sha256).is_ok()
-                    }
-                    _ => false,
-                };
-                let _ = write!(
-                    json,
-                    "{{\"result\":{},\"package\":\"{}\"",
-                    accepted, PACKAGE
-                );
-                if !accepted {
-                    let _ = json.push_str(",\"error\":\"app_begin_rejected\"");
-                }
-                let _ = json.push_str("}");
-            }
-            3 => {
-                let offset = extract_json_u32(env.meta_json, "offset");
-                let size = extract_json_u32(env.meta_json, "size");
-                let valid = extract_json_string(env.meta_json, "package") == Some(PACKAGE)
-                    && size == Some(env.binary.len() as u32);
-                let accepted = match (provider.dashboard_app(), valid, offset) {
-                    (Some(app), true, Some(offset)) => app.write_app(offset, env.binary).is_ok(),
-                    _ => false,
-                };
-                let _ = write!(
-                    json,
-                    "{{\"result\":{},\"package\":\"{}\"",
-                    accepted, PACKAGE
-                );
-                if let Some(offset) = offset {
-                    let _ = write!(json, ",\"offset\":{}", offset);
-                }
-                if !accepted {
-                    let _ = json.push_str(",\"error\":\"app_chunk_rejected\"");
-                }
-                let _ = json.push_str("}");
-            }
-            4 => {
-                let valid = extract_json_string(env.meta_json, "package") == Some(PACKAGE);
-                let version = extract_json_string(env.meta_json, "version");
-                let sha256 = extract_json_hex32(env.meta_json, "sha256");
-                let accepted = match (provider.dashboard_app(), valid, version, sha256) {
-                    (Some(app), true, Some(version), Some(sha256)) => {
-                        app.commit_app(version, &sha256).is_ok()
-                    }
-                    _ => false,
-                };
-                let _ = write!(
-                    json,
-                    "{{\"result\":{},\"package\":\"{}\"",
-                    accepted, PACKAGE
-                );
-                if !accepted {
-                    let _ = json.push_str(",\"error\":\"app_commit_rejected\"");
-                }
-                let _ = json.push_str("}");
+                let _ = write!(json, "{{\"package\":\"{}\",\"protocolVersion\":1,\"runtimeSupported\":false}}", PACKAGE);
+                (self.encode_envelope_reply(Business::AppUpdate, 1, json.as_bytes(), &[], reply_out), None)
             }
             5 => {
                 let field = extract_json_string(env.meta_json, "field")
@@ -1220,18 +1107,10 @@ impl LinkService {
                     &[],
                     reply_out,
                 );
-                return (len, event);
+                (len, event)
             }
-            _ => return (0, None),
+            _ => (0, None),
         }
-        let len = self.encode_envelope_reply(
-            Business::AppUpdate,
-            env.kind,
-            json.as_bytes(),
-            &[],
-            reply_out,
-        );
-        (len, None)
     }
 
     fn handle_ota(
@@ -1339,20 +1218,6 @@ fn ct_eq_32(expected: &[u8; 32], actual: &[u8]) -> bool {
         diff |= expected[i] ^ actual[i];
     }
     diff == 0
-}
-
-fn push_installed_identity(out: &mut String<256>, installed: InstalledApp) {
-    if let Some(version) = installed.version() {
-        let _ = write!(
-            out,
-            ",\"currentVersion\":\"{}\",\"currentSha256\":\"",
-            version
-        );
-        for byte in installed.sha256() {
-            let _ = write!(out, "{:02x}", byte);
-        }
-        let _ = out.push_str("\"");
-    }
 }
 
 /// Extract a simple JSON string field (package IDs and semantic versions need no escapes).
@@ -1647,114 +1512,6 @@ mod tests {
         fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
     }
 
-    struct AppProvider {
-        runtime: crate::app_store::DashboardAppRuntime<crate::app_store::MemoryFlash>,
-    }
-
-    impl AppProvider {
-        fn new() -> Self {
-            Self {
-                runtime: crate::app_store::DashboardAppRuntime::new(
-                    crate::app_store::MemoryFlash::new(),
-                ),
-            }
-        }
-    }
-
-    impl DiagProvider for AppProvider {
-        fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
-        fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
-            (0, false)
-        }
-        fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
-        fn dashboard_app(&mut self) -> Option<&mut dyn DashboardApp> {
-            Some(&mut self.runtime)
-        }
-    }
-
-    #[test]
-    fn dashboard_app_install_is_chunked_hashed_and_read_back() {
-        let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
-        let mut provider = AppProvider::new();
-        let payload = b"PK\x03\x04dashboard protocol integration";
-        let hash = sha256(payload);
-        let hash_hex = hash
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<std::string::String>();
-
-        let mut call = |kind: u32, meta: std::string::String, data: &[u8]| {
-            let mut request = [0u8; 640];
-            let request_len =
-                rnlink::encode_envelope(kind, meta.as_bytes(), data, &mut request).unwrap();
-            let frame = Frame::data(9, Business::AppUpdate, false, &request[..request_len]);
-            let mut ack = [0u8; 16];
-            let mut reply = [0u8; MAX_LINK_REPLY_BYTES];
-            let outcome = service.handle_frame(&frame, 247, &mut provider, &mut ack, &mut reply);
-            assert!(outcome.reply_len > 0);
-            let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
-            let envelope = rnlink::decode_envelope(decoded.payload).unwrap();
-            assert_eq!(envelope.kind, kind);
-            envelope.meta_json.to_vec()
-        };
-
-        let checked = call(
-            1,
-            "{\"package\":\"com.nelssec.rayneo_dashboard\",\"protocolVersion\":1}".into(),
-            &[],
-        );
-        assert!(
-            checked
-                .windows(b"\"runtimeSupported\":true".len())
-                .any(|w| w == b"\"runtimeSupported\":true")
-        );
-        let identity = format!(
-            "{{\"package\":\"com.nelssec.rayneo_dashboard\",\"version\":\"1.0.0\",\"sha256\":\"{}\"",
-            hash_hex
-        );
-        let began = call(
-            2,
-            format!(
-                "{},\"size\":{},\"protocolVersion\":1}}",
-                identity,
-                payload.len()
-            ),
-            &[],
-        );
-        assert!(
-            began
-                .windows(b"\"result\":true".len())
-                .any(|w| w == b"\"result\":true")
-        );
-        let chunk_meta = format!(
-            "{{\"package\":\"com.nelssec.rayneo_dashboard\",\"offset\":0,\"size\":{}}}",
-            payload.len()
-        );
-        let chunked = call(3, chunk_meta, payload);
-        assert!(
-            chunked
-                .windows(b"\"result\":true".len())
-                .any(|w| w == b"\"result\":true")
-        );
-        let committed = call(4, format!("{}}}", identity), &[]);
-        assert!(
-            committed
-                .windows(b"\"result\":true".len())
-                .any(|w| w == b"\"result\":true")
-        );
-        let readback = call(1, "{}".into(), &[]);
-        assert!(
-            readback
-                .windows(b"\"currentVersion\":\"1.0.0\"".len())
-                .any(|w| w == b"\"currentVersion\":\"1.0.0\"")
-        );
-        assert!(
-            readback
-                .windows(hash_hex.as_bytes().len())
-                .any(|w| w == hash_hex.as_bytes())
-        );
-    }
-
     #[test]
     fn dashboard_sync_emits_ready_made_utf8_fields() {
         let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
@@ -1892,13 +1649,9 @@ mod tests {
             let said = |named: Option<bool>| named.map_or(0, |on| 2 | on as u32);
             SWITCHES.store(0x100 | said(slow_clock) | said(radio_sleep) << 2, core::sync::atomic::Ordering::Relaxed);
         }
-        fn folded_trials(&mut self, deeper: Option<bool>, deep_min: Option<u32>, depth: Option<u32>, ship_test: bool) {
-            // Deeper rest named (2) and on (1); minutes + 1 in the next byte, depth + 1 in the
-            // one after (0: not named); the ship test in the top bit.
-            let word = deeper.map_or(0, |on| 2 | on as u32)
-                | deep_min.map_or(0, |min| (min + 1) << 8)
-                | depth.map_or(0, |depth| (depth + 1) << 16)
-                | (ship_test as u32) << 31;
+        fn folded_trials(&mut self, deeper: Option<bool>, deep_min: Option<u32>) {
+            // Deeper rest named (2) and on (1); minutes + 1 in the next byte (0: not named).
+            let word = deeper.map_or(0, |on| 2 | on as u32) | deep_min.map_or(0, |min| (min + 1) << 8);
             FOLDED.store(word, core::sync::atomic::Ordering::Relaxed);
         }
         fn audio_read(
@@ -1954,10 +1707,9 @@ mod tests {
         // The folded trials: passed on as named; a phone that says nothing names none.
         for (meta, want) in [
             ("{\"dfr\":1}", 3),
-            ("{\"dfr\":0,\"dsl\":10,\"dsd\":2}", 2 | 11 << 8 | 3 << 16),
+            ("{\"dfr\":0,\"dsl\":10,\"dsd\":2}", 2 | 11 << 8),
             ("{\"dsl\":0}", 1 << 8),
-            ("{\"ship\":1}", 1 << 31),
-            ("{\"ship\":0}", 0),
+            ("{\"ship\":1}", 0),
             ("{\"slow\":1}", 0),
         ] {
             let _ = meta_of(&mut service, AUDIO_CONTROL_KIND, meta.as_bytes(), &mut StreamProvider);
@@ -1999,16 +1751,16 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_message_asks_for_one_step_and_is_unanswered_where_there_is_no_trial() {
-        struct Memory(std::vec::Vec<(Option<u32>, bool)>);
+    fn a_memory_message_carries_one_number_and_is_unanswered_where_there_is_no_test() {
+        struct Memory(std::vec::Vec<Option<u32>>);
         impl DiagProvider for Memory {
             fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
             fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
                 (0, false)
             }
             fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
-            fn memory(&mut self, step: Option<u32>, release: bool, json: &mut String<192>) -> bool {
-                self.0.push((step, release));
+            fn memory(&mut self, step: Option<u32>, json: &mut String<192>) -> bool {
+                self.0.push(step);
                 let _ = json.push_str("{\"ok\":1}");
                 true
             }
@@ -2018,10 +1770,11 @@ mod tests {
         let mut memory = Memory(std::vec::Vec::new());
         let (mut request, mut ack, mut reply) = ([0u8; 100], [0u8; 16], [0u8; MAX_LINK_REPLY_BYTES]);
         for (meta, asked) in [
-            (&b"{}"[..], (None, false)),
-            (b"{\"step\":3}", (Some(3), false)),
-            (b"{\"release\":1}", (None, true)),
-            (b"{\"release\":0}", (None, false)),
+            (&b"{}"[..], None),
+            (b"{\"step\":5}", Some(5)),
+            (b"{\"step\":9}", Some(9)),
+            // Retired: only asks how it stands.
+            (b"{\"release\":1}", None),
         ] {
             let len = rnlink::encode_envelope(MEMORY_KIND, meta, &[], &mut request).unwrap();
             let frame = Frame::data(4, Business::Telemetry, false, &request[..len]);
@@ -2030,51 +1783,78 @@ mod tests {
             assert_eq!(rnlink::decode_envelope(decoded.payload).unwrap().kind, MEMORY_KIND);
             assert_eq!(memory.0.last(), Some(&asked));
         }
-        let len = rnlink::encode_envelope(MEMORY_KIND, b"{\"step\":1}", &[], &mut request).unwrap();
+        let len = rnlink::encode_envelope(MEMORY_KIND, b"{\"step\":5}", &[], &mut request).unwrap();
         let frame = Frame::data(6, Business::Telemetry, false, &request[..len]);
         assert_eq!(service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply).reply_len, 0);
     }
 
     #[test]
-    fn a_radio_message_is_passed_on_as_asked_and_is_unanswered_where_there_is_none() {
-        struct Radio(std::vec::Vec<RadioAsked>);
-        impl DiagProvider for Radio {
+    fn the_mark_for_the_wearers_voice_is_switched_only_by_0_or_1_and_unanswered_where_there_is_none() {
+        struct Marker(std::vec::Vec<Option<bool>>);
+        impl DiagProvider for Marker {
             fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
             fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
                 (0, false)
             }
             fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
-            fn radio(&mut self, asked: RadioAsked, json: &mut String<192>) -> bool {
-                self.0.push(asked);
+            fn wearer(&mut self, on: Option<bool>, json: &mut String<192>) -> bool {
+                self.0.push(on);
                 let _ = json.push_str("{\"ok\":1}");
                 true
             }
         }
-        assert_eq!(RADIO_KIND, 37);
-        let nothing = RadioAsked::default();
+        // Never one of the numbers that are retired.
+        assert_eq!(WEARER_KIND, 52);
         let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
-        let mut radio = Radio(std::vec::Vec::new());
-        let mut request = [0u8; 100];
-        let mut ack = [0u8; 16];
-        let mut reply = [0u8; MAX_LINK_REPLY_BYTES];
-        for (meta, asked) in [
-            (&b"{}"[..], nothing),
-            (b"{\"probe\":1}", RadioAsked { probe: true, ..nothing }),
-            (b"{\"fc\":1}", RadioAsked { lead: Some(true), ..nothing }),
-            (b"{\"rx\":0}", RadioAsked { gain: Some(false), ..nothing }),
-            (b"{\"restart\":1}", RadioAsked { restart: true, ..nothing }),
-            (b"{\"restart\":0,\"probe\":0}", nothing),
-        ] {
-            let len = rnlink::encode_envelope(RADIO_KIND, meta, &[], &mut request).unwrap();
+        let mut marker = Marker(std::vec::Vec::new());
+        let (mut request, mut ack, mut reply) = ([0u8; 100], [0u8; 16], [0u8; MAX_LINK_REPLY_BYTES]);
+        for (meta, on) in [(&b"{}"[..], None), (b"{\"on\":1}", Some(true)), (b"{\"on\":0}", Some(false)), (b"{\"on\":2}", None)] {
+            let len = rnlink::encode_envelope(WEARER_KIND, meta, &[], &mut request).unwrap();
             let frame = Frame::data(4, Business::Telemetry, false, &request[..len]);
-            let outcome = service.handle_frame(&frame, 247, &mut radio, &mut ack, &mut reply);
+            let outcome = service.handle_frame(&frame, 247, &mut marker, &mut ack, &mut reply);
             let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
-            assert_eq!(rnlink::decode_envelope(decoded.payload).unwrap().kind, RADIO_KIND);
-            assert_eq!(radio.0.last(), Some(&asked));
-            assert!(outcome.command.is_none() && outcome.event.is_none());
+            assert_eq!(rnlink::decode_envelope(decoded.payload).unwrap().kind, WEARER_KIND);
+            assert_eq!(marker.0.last(), Some(&on));
         }
-        let len = rnlink::encode_envelope(RADIO_KIND, b"{\"probe\":1}", &[], &mut request).unwrap();
+        let len = rnlink::encode_envelope(WEARER_KIND, b"{\"on\":1}", &[], &mut request).unwrap();
         let frame = Frame::data(6, Business::Telemetry, false, &request[..len]);
+        assert_eq!(service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply).reply_len, 0);
+    }
+
+    #[test]
+    fn collecting_in_blocks_is_switched_only_by_0_or_1_and_is_not_the_wearers_mark() {
+        struct Blocks(std::vec::Vec<Option<bool>>);
+        impl DiagProvider for Blocks {
+            fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
+            fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
+                (0, false)
+            }
+            fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
+            fn mic_blocks(&mut self, on: Option<bool>, json: &mut String<192>) -> bool {
+                self.0.push(on);
+                let _ = json.push_str("{\"ok\":1}");
+                true
+            }
+        }
+        assert_eq!(MIC_BLOCKS_KIND, 60);
+        let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
+        let mut blocks = Blocks(std::vec::Vec::new());
+        let (mut request, mut ack, mut reply) = ([0u8; 100], [0u8; 16], [0u8; MAX_LINK_REPLY_BYTES]);
+        for (meta, on) in [(&b"{}"[..], None), (b"{\"on\":1}", Some(true)), (b"{\"on\":0}", Some(false)), (b"{\"on\":2}", None)] {
+            let len = rnlink::encode_envelope(MIC_BLOCKS_KIND, meta, &[], &mut request).unwrap();
+            let frame = Frame::data(4, Business::Telemetry, false, &request[..len]);
+            let outcome = service.handle_frame(&frame, 247, &mut blocks, &mut ack, &mut reply);
+            let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
+            assert_eq!(rnlink::decode_envelope(decoded.payload).unwrap().kind, MIC_BLOCKS_KIND);
+            assert_eq!(blocks.0.last(), Some(&on));
+        }
+        // The other switch does not reach it, and a firmware without it does not answer.
+        let len = rnlink::encode_envelope(WEARER_KIND, b"{\"on\":1}", &[], &mut request).unwrap();
+        let frame = Frame::data(6, Business::Telemetry, false, &request[..len]);
+        assert_eq!(service.handle_frame(&frame, 247, &mut blocks, &mut ack, &mut reply).reply_len, 0);
+        assert_eq!(blocks.0.len(), 4);
+        let len = rnlink::encode_envelope(MIC_BLOCKS_KIND, b"{\"on\":1}", &[], &mut request).unwrap();
+        let frame = Frame::data(7, Business::Telemetry, false, &request[..len]);
         assert_eq!(service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply).reply_len, 0);
     }
 
@@ -2182,97 +1962,14 @@ mod tests {
     }
 
     #[test]
-    fn the_bone_conduction_test_is_started_only_by_go_and_unanswered_where_there_is_none() {
-        struct Tester(std::vec::Vec<bool>);
-        impl DiagProvider for Tester {
-            fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
-            fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
-                (0, false)
-            }
-            fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
-            fn vpu_test(&mut self, go: bool, json: &mut String<192>, data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
-                self.0.push(go);
-                let _ = write!(json, "{{\"ok\":1,\"run\":3,\"st\":{}}}", if go { 1 } else { 5 });
-                data[..24].copy_from_slice(&[0xA7; 24]);
-                Some(if go { 0 } else { 24 })
-            }
-        }
+    fn the_retired_microphone_and_radio_tests_get_no_answer() {
         let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
-        let mut tester = Tester(std::vec::Vec::new());
-        let mut request = [0u8; 100];
-        let mut ack = [0u8; 16];
-        let mut reply = [0u8; MAX_LINK_REPLY_BYTES];
-        for (meta, go, answer, bytes) in [
-            (&b"{\"go\":1}"[..], true, "{\"ok\":1,\"run\":3,\"st\":1}", 0usize),
-            (b"{}", false, "{\"ok\":1,\"run\":3,\"st\":5}", 24),
-            // Only 1 starts one.
-            (b"{\"go\":0}", false, "{\"ok\":1,\"run\":3,\"st\":5}", 24),
-            (b"{\"go\":2}", false, "{\"ok\":1,\"run\":3,\"st\":5}", 24),
-        ] {
-            let len = rnlink::encode_envelope(VPU_TEST_KIND, meta, &[], &mut request).unwrap();
+        let (mut request, mut ack, mut reply) = ([0u8; 100], [0u8; 16], [0u8; MAX_LINK_REPLY_BYTES]);
+        for kind in [35, 36, 37] {
+            let len = rnlink::encode_envelope(kind, b"{\"go\":1}", &[], &mut request).unwrap();
             let frame = Frame::data(4, Business::Telemetry, false, &request[..len]);
-            let outcome = service.handle_frame(&frame, 247, &mut tester, &mut ack, &mut reply);
-            let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
-            let envelope = rnlink::decode_envelope(decoded.payload).unwrap();
-            assert_eq!(envelope.kind, VPU_TEST_KIND);
-            assert_eq!(core::str::from_utf8(envelope.meta_json).unwrap(), answer);
-            assert_eq!(envelope.binary, &[0xA7; 24][..bytes]);
-            assert_eq!(tester.0.last(), Some(&go));
-            assert!(outcome.command.is_none() && outcome.event.is_none());
+            assert_eq!(service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply).reply_len, 0);
         }
-        // A firmware without the test says nothing, so the phone's wait runs out.
-        let len = rnlink::encode_envelope(VPU_TEST_KIND, b"{\"go\":1}", &[], &mut request).unwrap();
-        let frame = Frame::data(5, Business::Telemetry, false, &request[..len]);
-        let outcome = service.handle_frame(&frame, 247, &mut StreamProvider, &mut ack, &mut reply);
-        assert_eq!(outcome.reply_len, 0);
-        // The test of both microphones is another kind: a firmware with only the first test
-        // says nothing to it, and never takes it for the first.
-        let len = rnlink::encode_envelope(VPU2_TEST_KIND, b"{\"go\":1}", &[], &mut request).unwrap();
-        let frame = Frame::data(6, Business::Telemetry, false, &request[..len]);
-        let asked = tester.0.len();
-        let outcome = service.handle_frame(&frame, 247, &mut tester, &mut ack, &mut reply);
-        assert_eq!((outcome.reply_len, tester.0.len()), (0, asked));
-    }
-
-    #[test]
-    fn the_test_of_both_microphones_has_its_own_kind_and_a_whole_result_fits_one_answer() {
-        struct Tester(std::vec::Vec<bool>);
-        impl DiagProvider for Tester {
-            fn write_boot_status_json(&mut self, _out: &mut String<384>) {}
-            fn read_ram_log_chunk(&mut self, _from: u32, _buf: &mut [u8]) -> (usize, bool) {
-                (0, false)
-            }
-            fn write_telemetry_json(&mut self, _out: &mut String<384>) {}
-            fn vpu2_test(&mut self, go: bool, json: &mut String<192>, data: &mut [u8; MIC_CLIP_CHUNK]) -> Option<usize> {
-                self.0.push(go);
-                // The longest answer there is: ten seconds, fifty fifths, a reason.
-                let _ = write!(json, "{{\"ok\":1,\"run\":4294967295,\"st\":6,\"n\":10,\"m\":50,\"t\":10000,\"thr\":[60,-200,10],\"fl\":-990,\"why\":\"restore\",\"no\":\"folded\"}}");
-                data[..430].copy_from_slice(&[0x5A; 430]);
-                Some(430)
-            }
-        }
-        let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
-        let mut tester = Tester(std::vec::Vec::new());
-        let mut request = [0u8; 100];
-        let mut ack = [0u8; 16];
-        let mut reply = [0u8; MAX_LINK_REPLY_BYTES];
-        for (meta, go) in [(&b"{\"go\":1}"[..], true), (b"{}", false), (b"{\"go\":2}", false)] {
-            let len = rnlink::encode_envelope(VPU2_TEST_KIND, meta, &[], &mut request).unwrap();
-            let frame = Frame::data(4, Business::Telemetry, false, &request[..len]);
-            let outcome = service.handle_frame(&frame, 247, &mut tester, &mut ack, &mut reply);
-            let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
-            let envelope = rnlink::decode_envelope(decoded.payload).unwrap();
-            assert_eq!(envelope.kind, VPU2_TEST_KIND);
-            assert!(envelope.meta_json.ends_with(b"\"no\":\"folded\"}"));
-            assert_eq!(envelope.binary, &[0x5A; 430][..]);
-            assert_eq!(tester.0.last(), Some(&go));
-            assert!(outcome.command.is_none() && outcome.event.is_none());
-        }
-        // The first test's kind does not reach it.
-        let len = rnlink::encode_envelope(VPU_TEST_KIND, b"{\"go\":1}", &[], &mut request).unwrap();
-        let frame = Frame::data(5, Business::Telemetry, false, &request[..len]);
-        let outcome = service.handle_frame(&frame, 247, &mut tester, &mut ack, &mut reply);
-        assert_eq!((outcome.reply_len, tester.0.len()), (0, 3));
     }
 
     #[test]
@@ -2317,47 +2014,21 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_app_runtime_is_explicitly_locked() {
+    fn dashboard_packages_are_not_supported() {
         let mut service = LinkService::new("IoLocalTest", [1, 2, 3, 4, 5, 6]);
-        let mut provider = Provider;
-        let mut request = [0u8; 256];
-        let mut ack = [0u8; 16];
-        let mut reply = [0u8; MAX_LINK_REPLY_BYTES];
-
-        let request_len = rnlink::encode_envelope(
-            1,
-            b"{\"package\":\"com.nelssec.rayneo_dashboard\",\"protocolVersion\":1}",
-            &[],
-            &mut request,
-        )
-        .unwrap();
-        let frame = Frame::data(7, Business::AppUpdate, false, &request[..request_len]);
-        let outcome = service.handle_frame(&frame, 247, &mut provider, &mut ack, &mut reply);
-        assert!(outcome.reply_len > 0);
-        assert!(outcome.event.is_none());
-        assert!(outcome.command.is_none());
-        let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
-        assert_eq!(decoded.business, Business::AppUpdate);
-        let envelope = rnlink::decode_envelope(decoded.payload).unwrap();
-        assert_eq!(envelope.kind, 1);
-        assert_eq!(
-            envelope.meta_json,
-            b"{\"package\":\"com.nelssec.rayneo_dashboard\",\"protocolVersion\":1,\"runtimeSupported\":false}"
-        );
-
-        for kind in 2..=4 {
-            let request_len = rnlink::encode_envelope(kind, b"{}", &[], &mut request).unwrap();
-            let frame = Frame::data(8, Business::AppUpdate, false, &request[..request_len]);
-            let outcome = service.handle_frame(&frame, 247, &mut provider, &mut ack, &mut reply);
-            let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
-            let envelope = rnlink::decode_envelope(decoded.payload).unwrap();
-            assert_eq!(envelope.kind, kind);
-            assert!(
-                envelope
-                    .meta_json
-                    .windows(b"\"result\":false".len())
-                    .any(|window| window == b"\"result\":false")
-            );
+        let (mut request, mut ack, mut reply) = ([0u8; 256], [0u8; 16], [0u8; MAX_LINK_REPLY_BYTES]);
+        for kind in 1..=4 {
+            let len = rnlink::encode_envelope(kind, b"{\"package\":\"com.nelssec.rayneo_dashboard\",\"protocolVersion\":1}", &[], &mut request).unwrap();
+            let frame = Frame::data(7, Business::AppUpdate, false, &request[..len]);
+            let outcome = service.handle_frame(&frame, 247, &mut Provider, &mut ack, &mut reply);
+            assert!(outcome.event.is_none() && outcome.command.is_none());
+            if kind == 1 {
+                let (decoded, _) = rnlink::decode_frame(&reply[..outcome.reply_len]).unwrap();
+                let answer = rnlink::decode_envelope(decoded.payload).unwrap();
+                assert_eq!(answer.meta_json, b"{\"package\":\"com.nelssec.rayneo_dashboard\",\"protocolVersion\":1,\"runtimeSupported\":false}");
+            } else {
+                assert_eq!(outcome.reply_len, 0);
+            }
         }
     }
 }

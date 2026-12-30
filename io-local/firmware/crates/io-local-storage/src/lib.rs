@@ -16,6 +16,7 @@
 //! - [`factory`]: Read-only V2 factory calibration parser (`0x30FF_C000` / backup `0x30FF_E000`)
 //!   with IEEE CRC-32 validation.
 
+pub mod audio_ack;
 pub mod audio_log;
 pub mod backup;
 pub mod bbt;

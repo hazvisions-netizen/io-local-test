@@ -27,7 +27,8 @@ enum GlassesAudio {
         let want: Bool
         /// Whether they are capturing now.
         let capturing: Bool
-        /// Why not, when they were told to and are not: "early", "update", "blocked", "test", "fault".
+        /// Why not, when they were told to and are not: "early", "update", "blocked", "test", "fault",
+        /// "measuring" (`WearerMark`).
         let why: String?
         /// A number made up at each start of the glasses: block numbers mean nothing across it.
         let boot: UInt32
@@ -104,7 +105,20 @@ enum GlassesAudio {
         func own(_ frame: Int) -> Bool? {
             guard marked else { return nil }
             guard frame >= 0, frame < 56 else { return false }
-            return bytes[bytes.startIndex + (frame < 32 ? 16 : 17) + frame / 8] & (1 << (frame % 8)) != 0
+            return bit(frame)
+        }
+
+        /// Whether the bone-conduction pickup heard the wearer speak in frame `frame` (`WearerMark`);
+        /// nil from a block that does not say. The same seven bytes, from bit 28 on: such a block has
+        /// no more than 28 frames.
+        func bone(_ frame: Int) -> Bool? {
+            guard marked, flags & 0x20 != 0 else { return nil }
+            guard frame >= 0, frame < 28 else { return false }
+            return bit(28 + frame)
+        }
+
+        private func bit(_ at: Int) -> Bool {
+            bytes[bytes.startIndex + (at < 32 ? 16 : 17) + at / 8] & (1 << (at % 8)) != 0
         }
 
         /// A block as the glasses send it unasked: without the filling between its frames and
@@ -181,12 +195,18 @@ enum GlassesAudio {
 
         /// The 320 samples of one frame of 164 bytes, or nil if it is not such a frame.
         static func decode(_ frame: Data) -> [Int16]? {
-            let raw = [UInt8](frame)
-            guard raw.count == 4 + GlassesAudio.frameSamples / 2, raw[2] <= 88 else { return nil }
+            guard frame.count == 4 + GlassesAudio.frameSamples / 2 else { return nil }
+            // The glasses' frames say only what the first sample is reckoned from, not the sample.
+            return undo([UInt8](frame)).map { Array($0.dropFirst()) }
+        }
+
+        /// The first sample as the block says it, and one for each code after it.
+        static func undo(_ raw: [UInt8]) -> [Int16]? {
+            guard raw.count > 4, raw[2] <= 88 else { return nil }
             var predictor = Int32(Int16(bitPattern: UInt16(raw[0]) | UInt16(raw[1]) << 8))
             var index = Int32(raw[2])
-            var out = [Int16]()
-            out.reserveCapacity(GlassesAudio.frameSamples)
+            var out = [Int16(predictor)]
+            out.reserveCapacity(raw.count * 2)
             func step(_ code: UInt8) {
                 let size = steps[Int(index)]
                 var diff = size >> 3
@@ -293,6 +313,8 @@ enum GlassesAudio {
         /// For the block last decoded, if it says: whether the wearer was speaking in each
         /// 20 ms of each stretch of sound that came out, in the same order.
         private(set) var own: [[Bool]]?
+        /// The same by the bone-conduction pickup, where the block says (`Block.bone`).
+        private(set) var bone: [[Bool]]?
 
         init() {}
 
@@ -310,16 +332,23 @@ enum GlassesAudio {
             var soundAt = at
             var marks: [Bool] = []
             var allMarks: [[Bool]] = []
+            var picked: [Bool] = []
+            var allPicked: [[Bool]] = []
             var number = 0
             func close() {
                 if !sound.isEmpty {
                     out.append(.sound(at: soundAt, sound))
                     allMarks.append(marks)
+                    allPicked.append(picked)
                 }
                 sound = []
                 marks = []
+                picked = []
             }
-            defer { own = block.marked ? allMarks : nil }
+            defer {
+                own = block.marked ? allMarks : nil
+                bone = block.bone(0) != nil ? allPicked : nil
+            }
             for item in block.items {
                 switch item {
                 case .frame(let frame):
@@ -333,6 +362,7 @@ enum GlassesAudio {
                         if sound.isEmpty { soundAt = at }
                         sound.append(contentsOf: samples)
                         marks.append(block.own(number) ?? false)
+                        picked.append(block.bone(number) ?? false)
                     } else {
                         close()
                         out.append(.quiet(at: at, frames: 1))
@@ -426,7 +456,7 @@ enum GlassesAudio {
 
         init(folder: URL) {
             self.folder = folder
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try? KeptFolder.make(folder)
         }
 
         private func url(_ boot: UInt32, _ seq: UInt32, live: Bool) -> URL {
@@ -435,7 +465,7 @@ enum GlassesAudio {
 
         /// Writes a block whole, or throws: the glasses are not told the phone has it until this returns.
         func keep(_ block: Block, live: Bool) throws {
-            try block.bytes.write(to: url(block.boot, block.seq, live: live), options: .atomic)
+            try block.bytes.write(to: url(block.boot, block.seq, live: live), options: KeptFolder.writing)
         }
 
         func remove(_ block: Block, live: Bool) {
@@ -474,7 +504,7 @@ enum GlassesAudio {
             }
             nonmutating set {
                 guard let data = try? JSONEncoder().encode(newValue) else { return }
-                try? data.write(to: folder.appendingPathComponent("memory.json"), options: .atomic)
+                try? data.write(to: folder.appendingPathComponent("memory.json"), options: KeptFolder.writing)
             }
         }
 
@@ -666,8 +696,16 @@ enum GlassesAudio {
                     live = max(live, block.seq + 1)
                     continue
                 }
-                // Looked at often while something is being said, less often in quiet.
-                try await Task.sleep(for: clock.now - pieceAt < .seconds(3) ? .milliseconds(40) : min(rest, .milliseconds(150)))
+                // Nothing to do before the next piece comes, but for what is due by the clock: to tell
+                // them what the phone has, to ask for what is missing, and to see whether listening is
+                // still wanted, sooner while it is not, for then somebody may be waiting for it.
+                _ = await session.audioNudged()
+                let now = clock.now
+                var due = now + (want ? .seconds(1) : .milliseconds(200))
+                if untold > 0 { due = min(due, pieceAt + .milliseconds(700)) }
+                if missing < head, now - pieceAt < .seconds(2) { due = min(due, pieceAt + .seconds(2)) }
+                due = min(due, asked + (told != want ? .seconds(1) : starting ? .milliseconds(500) : often))
+                await session.audioWait(max(due - now, .milliseconds(20)))
                 continue
             }
             if capturing || head > live {
@@ -698,7 +736,8 @@ enum GlassesAudio {
             while clock.now < until {
                 if await session.audioNudged() { break }
                 if await listener.wanted() != want { break }
-                try await Task.sleep(for: .milliseconds(100))
+                try Task.checkCancellation()
+                await session.audioWait(max(min(until - clock.now, .milliseconds(want ? 1000 : 200)), .milliseconds(20)))
             }
         }
     }
@@ -731,19 +770,45 @@ enum GlassesAudio {
 
     /// Whose a sample is, where the glasses said: not the wearer's, the wearer's, or not said.
     static let ownNo: UInt8 = 0, ownYes: UInt8 = 1, ownUnknown: UInt8 = 2
+    /// Added to one of those where the bone-conduction pickup said as well: that it was not the
+    /// wearer, or that it was. Neither where it said nothing.
+    static let boneNo: UInt8 = 4, boneYes: UInt8 = 8
+
+    /// One frame's mark, from what the loudness said and what the pickup said.
+    static func mark(own: Bool?, bone: Bool? = nil) -> UInt8 {
+        (own.map { $0 ? ownYes : ownNo } ?? ownUnknown) | (bone.map { $0 ? boneYes : boneNo } ?? 0)
+    }
 
     /// What goes to the desktop with a piece of sound whose samples are marked like that:
     /// how many 20 ms it runs to, a full stop, and a hex digit for each four of them, the
     /// earliest in the digit's highest bit, set where the wearer was speaking. Nil when the
-    /// glasses said nothing about any of it.
+    /// glasses said nothing about any of it. Where the pickup said too, "~" and its own such
+    /// digits follow; `ownItems` takes the two apart again, and the desktop sees each by itself.
     static func ownQuery(_ own: [UInt8]) -> String? {
-        guard own.contains(where: { $0 != ownUnknown }) else { return nil }
+        guard own.contains(where: { $0 & 3 != ownUnknown }) else { return nil }
+        let loud = digits(own, yes: { $0 & 3 == ownYes }, no: { $0 & 3 == ownNo })
+        guard own.contains(where: { $0 & (boneNo | boneYes) != 0 }) else { return loud }
+        return loud + "~" + digits(own, yes: { $0 & boneYes != 0 }, no: { $0 & boneYes == 0 }).drop { $0 != "." }.dropFirst()
+    }
+
+    /// The same as the query the desktop is sent: `own`, and `bone` where the pickup said.
+    static func ownItems(_ own: String?) -> [URLQueryItem] {
+        guard let own else { return [] }
+        let halves = own.split(separator: "~", maxSplits: 1)
+        guard let loud = halves.first else { return [] }
+        var items = [URLQueryItem(name: "own", value: String(loud))]
+        if halves.count == 2, let frames = loud.split(separator: ".").first {
+            items.append(URLQueryItem(name: "bone", value: "\(frames).\(halves[1])"))
+        }
+        return items
+    }
+
+    private static func digits(_ own: [UInt8], yes: (UInt8) -> Bool, no: (UInt8) -> Bool) -> String {
         let frames = (own.count + frameSamples - 1) / frameSamples
         var digits = [UInt8](repeating: 0, count: (frames + 3) / 4)
         for frame in 0..<frames {
             let part = own[(frame * frameSamples)..<min((frame + 1) * frameSamples, own.count)]
-            let yes = part.count(where: { $0 == ownYes }), no = part.count(where: { $0 == ownNo })
-            if yes > no { digits[frame / 4] |= 8 >> UInt8(frame % 4) }
+            if part.count(where: yes) > part.count(where: no) { digits[frame / 4] |= 8 >> UInt8(frame % 4) }
         }
         return "\(frames)." + digits.map { String($0, radix: 16) }.joined()
     }
@@ -777,7 +842,10 @@ enum GlassesAudio {
                     // Nobody's while the glasses left it out; whose the glasses said where they did.
                     piece.own.append(contentsOf: [UInt8](repeating: decoder.own == nil ? ownUnknown : ownNo, count: piece.samples.count - samples.count - piece.own.count))
                     if let marks = decoder.own?[sounds] {
-                        for mark in marks { piece.own.append(contentsOf: [UInt8](repeating: mark ? ownYes : ownNo, count: frameSamples)) }
+                        let picked = decoder.bone?[sounds]
+                        for (at, own) in marks.enumerated() {
+                            piece.own.append(contentsOf: [UInt8](repeating: mark(own: own, bone: picked?[at]), count: frameSamples))
+                        }
                     } else {
                         piece.own.append(contentsOf: [UInt8](repeating: ownUnknown, count: samples.count))
                     }

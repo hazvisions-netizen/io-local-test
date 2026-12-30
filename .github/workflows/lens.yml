@@ -1,0 +1,62 @@
+# Builds Lens and runs its tests on GitHub's Macs. It runs for a branch pushed as ci/<name>, and nothing
+# is signed or uploaded here: that stays on the owner's Mac (ios/upload.sh).
+name: Lens
+on:
+  push:
+    branches: ["ci/**"]
+concurrency:
+  group: lens-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  prompts:
+    name: Shared prompts in step
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: ios/OnPhoneHarness/prompts.sh --check && cmp PRIVACY.md ios/Lens/Resources/PRIVACY.md
+  app:
+    name: Build (${{ matrix.spec }})
+    runs-on: macos-26
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        spec: [project.yml, project-public.yml]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Newest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+      - run: brew install xcodegen
+      - name: Build for the simulator
+        working-directory: ios
+        run: |
+          cp Local.example.xcconfig Local.xcconfig
+          xcodegen generate --spec ${{ matrix.spec }}
+          set -o pipefail
+          xcodebuild -project Lens.xcodeproj -scheme Lens -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" | sort -u | cut -c1-400
+  tests:
+    name: Tests without the glasses
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      LENS_MAC_HOST: localmac
+    steps:
+      - uses: actions/checkout@v4
+      - name: Newest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          swift --version
+          echo "$GITHUB_WORKSPACE/.github/ci" >> "$GITHUB_PATH"
+      - name: The link tests build
+        working-directory: ios
+        run: |
+          swift build -q 2>&1 | grep -E "error:|warning: unre" | cut -c1-400
+          exit ${PIPESTATUS[0]}
+      - name: Tests of Lens without a relay
+        run: ios/OnPhoneHarness/test.sh
+      - name: Install tests with stand-in files
+        run: ios/InstallHarness/test.sh

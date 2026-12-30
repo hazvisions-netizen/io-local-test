@@ -1,129 +1,173 @@
-# Glasses
+# io-local
 
-Software for the RayNeo iO glasses. The glasses show a dashboard, listen, and answer questions. All
-the data stays on machines that you own, and on your own accounts with Apple and your AI provider.
+io-local is custom firmware for the RayNeo iO glasses, with an iPhone app called Lens. The glasses show
+a dashboard, listen, and answer questions. Your data stays on machines that you own, and on your own
+accounts with Apple and your AI provider.
 
-The firmware part writes to the flash of the glasses. I tested it on one pair of glasses only, on
-stock firmware 1.0.8.22 only. It can leave your glasses on the stock firmware until you install
-again, and an error in it can stop them from working. Do not let RayNeo's app update or downgrade
-the stock firmware while io-local is installed.
+## Warning
 
-There are three parts.
+The firmware writes to the flash of the glasses.
 
-| Part | Folder | Runs on | What it does |
-|---|---|---|---|
-| Lens | `ios/` | iPhone | Holds the Bluetooth link to the glasses. Records meetings. Sends the dashboard. Runs the hosted apps. Updates the firmware. See [ios/README.md](ios/README.md). |
-| Relay | `relay/` | A Linux desktop | Transcribes with a local Whisper server. Asks Claude, or OpenAI, Gemini or a compatible server on your own computer if you set that. Translates. Keeps meetings, to-dos and voices. See [relay/README.md](relay/README.md). |
-| io-local | `io-local/` | The glasses | Custom firmware, installed beside the stock firmware. It is built on [RayNeoOrange](https://github.com/std-microblock/RayNeoOrange) by std-microblock. See [io-local/README.md](io-local/README.md). |
+- I tested it on one pair of glasses only, on stock firmware 1.0.8.22 only.
+- An error in it can stop your glasses from working. There is no warranty.
+- After a crash the glasses can start the stock firmware, and stay on it until you install again.
+- Do not let RayNeo's app update or downgrade the stock firmware while io-local is installed.
+
+## Two ways to run it
+
+The glasses always talk to Lens on your iPhone. You choose what does the thinking. Lens calls the
+two ways "On this phone" and "My own relay".
+
+```mermaid
+flowchart LR
+  G["Glasses"] -->|"sound"| L["Lens on the iPhone"]
+  L -->|"on this phone: text"| A["Your AI provider"]
+  L -->|"my own relay: sound"| R["Relay on your computer"]
+  R -->|"text"| A
+```
+
+The glasses send sound to Lens. On this phone, Lens turns it into text and sends what you ask to your AI
+provider. With a relay, Lens sends the sound to your computer, and the relay makes the text and asks the
+provider.
+
+| | On this phone | My own relay |
+|---|---|---|
+| What you need | An iPhone with iOS 26 or later | An iPhone with iOS 17 or later, and a Linux desktop that stays on |
+| Speech to text | Apple's speech recognition, on the iPhone | A Whisper server on your desktop |
+| Who answers | Apple's model on the iPhone, Claude, OpenAI, Gemini, or your own AI server | Claude, OpenAI, Gemini, or a compatible server on your own computer |
+| Where the AI key is | In the keychain of the iPhone. It is in no backup and goes only to its provider. | On the desktop. The phone needs no key. |
+| Only with a relay | | Voices by name, coding agents, backup of the glasses, a meeting that you start from the glasses |
+| Tried | I have not tried it on an iPhone yet | I use it every day, with Claude |
+
+If Apple's model answers, no text leaves the phone for an AI provider. The same is true for a relay with
+a model on your own computer. [PRIVACY.md](PRIVACY.md) says what goes where.
+
+## Start here
+
+### Try it with only an iPhone
+
+You need a Mac with Xcode to build Lens, or an invitation to a TestFlight build.
+
+1. Read the [warning](#warning) again. Then read
+   ["Read this before you install"](io-local/README.md#read-this-before-you-install).
+2. Put Lens on your iPhone. See [Build](ios/README.md#build).
+3. Open Lens and choose "On this phone". See [Set up Lens without a relay](ios/README.md#set-up-lens-without-a-relay).
+4. Install io-local on the glasses from Lens. This step writes to the glasses. See
+   [Install from the iPhone alone](io-local/README.md#install-from-the-iphone-alone).
+5. In Lens open Glasses and turn on "Connect from this phone".
+
+### Start the relay
+
+The relay runs on a Linux desktop. Lens reaches it through Tailscale.
+
+1. Install Node 22.18 or later, Tailscale, and a Whisper server on `127.0.0.1:8178`.
+2. Set up the service. See [Set it up](relay/README.md#set-it-up).
+3. Choose the AI and give the relay your key. See [Choosing the AI](relay/README.md#choosing-the-ai).
+4. In Lens open Settings, "What thinks for Lens", and choose "My own relay".
+5. Type the `https://` address of your relay and press Check.
+
+### Build and change the firmware
+
+1. Read [io-local/README.md](io-local/README.md) to the end.
+2. Get RayNeo's original update file for 1.0.8.22. It is not in this tree.
+3. Run the [tests](#tests) on your computer. They do not touch the glasses.
+4. Build and audit a candidate. See
+   [Build and audit a candidate](io-local/README.md#build-and-audit-a-candidate).
+5. Install it, or update glasses that already run io-local. See
+   [First install](io-local/README.md#first-install) and [Update](io-local/README.md#update).
 
 ## What it does
 
-I use most of these every day. `io-local/README.md` has a list of what is proven on the glasses and
-what is not.
+"Proven" means that I saw it work on my own pair. "Not proven" means that it is built and passes its
+tests on a computer. [io-local/README.md](io-local/README.md#what-is-proven-and-what-is-not) has the full
+list for the firmware.
 
-| What | How it works |
+| What | How it works | On the glasses |
+|---|---|---|
+| Dashboard | Shows the time, the weather, the one thing that matters now, and a list of calendar entries and to-dos. More pages are beside it when you turn your head. | Proven |
+| Menu | One row: Navigation, Apps, Teleprompter, Settings, Dashboard, To-dos, Live, Agents, Day. It opens on Dashboard, in the middle. One turn of the head reaches either end. | The menu is proven. The start in the middle and the nine icons are not. |
+| Your own dashboard | You design a home page in Lens and send it to the glasses. They keep up to eight and draw them without the phone. See [creator/FORMAT.md](creator/FORMAT.md). | Not proven |
+| Listening | The glasses listen with their own microphone, all day if you want. | Proven, with a relay |
+| Kept sound | When the phone is away, the glasses keep the sound and send it later. A relay puts it in the transcript of the day. Without a relay, the iPhone turns it into text and keeps the text. | Proven with a relay. Not proven without one. |
+| Ask | Say the wake phrase and a question, or open Ask on the glasses. The answer comes up on the glasses. The phrase is "Hey Claude" with Claude and "Hey Assistant" with another AI. You can change it in Lens. | In use. I have no test record. |
+| Translate | Speech in another language shows in English. What you say in English comes back in that language, with a line that tells you how to say it. | In use. I have no test record. |
+| Notifications | The glasses show the notifications of the iPhone, for the apps that you choose. They keep the last 20, and you can answer with the buttons of a notification. | The banners are in use. The list and the buttons are not proven. |
+| Teleprompter | You send a script from Lens. The glasses keep up to eight and scroll them without the phone. The crown sets the speed. | Not proven |
+| Clock, alarms and timers | The glasses keep the time by themselves and hold four alarms. The iPhone rings too. | Not proven |
+| Mark a moment | Tap the temple two times on the dashboard, or say the wake phrase and "mark that". The moment is kept with its time, so you can find it later. | Not proven |
+| Memory | Ask what was said, and when. The answer names what it comes from. With a relay the store is on your computer. Without one it is on the iPhone. | Proven with a relay. Not proven without one. |
+| Meetings | A meeting gets a write-up: the main point, decisions, tasks with an owner, and open questions. Each line shows where it comes from. | Proven with a relay, in an older form. The new form is not proven. |
+| Reminders | To-dos come from Apple Reminders, from the lists that you choose. You can tick one on the glasses. | Not proven |
+| Directions | The next turn and a small map show while you drive. On foot, an arrow turns with your head. | The arrow is not proven on a walk. |
+| Now playing | A dashboard that you made can show what the iPhone plays and control it. The built-in dashboard does not show it. | Not proven |
+| Mirror | Lens or your computer shows live what the glasses show. It is off until you start it, and it ends by itself. | Not proven |
+| Your own voice | The glasses mark loud speech as yours. "Mark my own voice" adds the bone-conduction pickup. It is off, and it costs battery. | The pickup is not proven. |
+| Agents | The glasses show the coding agents on the desktop, and you can answer them. This needs a relay and Herdr. Without them, Agents is not in the menu. See [Coding agents](relay/README.md#coding-agents). | In use. I have no test record. |
+| Hosted apps | You write a small app in JavaScript. It runs on the iPhone and the glasses draw it. See [examples/hosted/README.md](examples/hosted/README.md). | Not proven |
+| Install from the iPhone | Lens makes the install package on the iPhone. It needs no computer. | Not proven |
+
+## What is in the tree
+
+| Folder | What it is |
 |---|---|
-| Dashboard | The glasses show the time, the weather, the one thing that matters now, and a list of calendar entries and to-dos. More pages are beside it when you turn your head. |
-| Your own dashboard | Lens has a page where you design a home page and send it to the glasses. The glasses keep up to eight and draw them without the phone. This is new and I have not run it on the glasses yet. See [creator/FORMAT.md](creator/FORMAT.md). |
-| Listening | The glasses listen with their own microphone, all day if you want. When the phone is away they keep the sound and send it later. The relay writes it up. |
-| Ask | Say "Hey Claude" and a question while the glasses listen all day, or open Ask on the glasses. The answer comes up on the glasses. You can change the wake phrase in Lens. |
-| Translate | Speech in another language shows in English. What you say in English comes back in that language, with a line that tells you how to say it. |
-| Notifications | The glasses show the notifications of the phone, for the apps that you choose. |
-| Directions | The next turn and a small map show while you drive. On foot, an arrow turns with your head. I have not proven the arrow on a walk yet. |
-| Agents | The glasses show the coding agents on the desktop and let you answer them. |
-| Hosted apps | You can write a small app in JavaScript. It runs on the phone and the glasses draw it. This is new. See [examples/hosted/README.md](examples/hosted/README.md). |
-
-Two older parts are still in the tree. `src/`, `res/` and `manifest.json` are Beacon, an app for the
-stock firmware. `control/` is an earlier study of the glasses in Rust. The relay uses `control/` to
-keep the settings of the glasses.
-
-The phone reaches the relay through Tailscale. The relay listens on `127.0.0.1:8460` only, and
-`tailscale serve` puts it on your tailnet. The relay answers only the owner of the tailnet node.
-There is no key in the phone app.
+| [`io-local/`](io-local/README.md) | The firmware. It is built on [RayNeoOrange](https://github.com/std-microblock/RayNeoOrange) by std-microblock and is installed beside the stock firmware. |
+| [`ios/`](ios/README.md) | Lens, the iPhone app. |
+| [`relay/`](relay/README.md) | The relay for a Linux desktop. |
+| `creator/` | The page where you design a dashboard. Lens has it inside. See [creator/FORMAT.md](creator/FORMAT.md). |
+| [`examples/hosted/`](examples/hosted/README.md) | Sample apps that run on the iPhone. |
+| `shared/prompts/` | The prompts and rules that Lens and the relay both use. |
+| `src/`, `res/`, `manifest.json` | Beacon, an older app for the stock firmware. |
+| `control/` | An earlier study of the glasses in Rust. The relay uses it to keep the settings of the glasses. |
 
 ## Local values
 
-Some values are different for each person. They are in files that git ignores. For each file there
-is an example in the tree. Copy the example and put your values in the copy.
+Some values are different for each person. They are in files that git ignores. Copy the example and put
+your values in the copy.
 
 | File | Example | What it holds |
 |---|---|---|
 | `ios/Local.xcconfig` | `ios/Local.example.xcconfig` | Your Apple team ID and the start of the bundle identifiers. |
 | `ios/ExportOptions.plist` | `ios/ExportOptions.example.plist` | Your Apple team ID, for the upload to TestFlight. |
-| `relay/local.json` | `relay/local.example.json` | The Bluetooth address and name of your glasses, and six bytes that name the desktop to them. Only the old Bluetooth path from the desktop needs this file. |
-| `local.env` | none | `LENS_MAC_HOST`, the ssh name of your Mac. `LENS_EXPORT_OPTIONS`, if the export options file is not in the usual place. `ios/upload.sh` and `io-local/tools/test_lens_link.sh` read this file. |
+| `relay/local.json` | `relay/local.example.json` | Your choice of AI. Also the Bluetooth address and name of your glasses, and six bytes that name the desktop to them. Only the old Bluetooth path from the desktop needs those. |
+| `local.env` | none | `LENS_MAC_HOST`, the ssh name of your Mac. `LENS_EXPORT_OPTIONS`, if the export options file is not in the usual place. `ios/upload.sh` and the tests that run on the Mac read this file. |
 
-The Claude API key is not in a file in this tree. The relay reads `ANTHROPIC_API_KEY` from its
-environment. Put the key in `~/.config/glasses-relay/env` with mode 600, or sign in with
-`ant auth login`. For another provider, see "Choosing the AI" in [relay/README.md](relay/README.md).
+No AI key belongs in this tree. The relay reads its key from its environment, and Lens keeps its key in the
+keychain of the iPhone.
 
 Beacon and `control/` have the placeholder host `relay.example.ts.net`. For Beacon, put your host in
 `src/GlanceScene.ts`, `src/BeaconWidget.ts` and `manifest.json` before you build. For `control/`,
 set `GLASSES_RELAY_URL`.
 
-## Start the relay
-
-You need Node 22.18 or later, Tailscale, and a Whisper server on `127.0.0.1:8178`.
-
-```bash
-cd relay && npm ci
-mkdir -p ~/.config/systemd/user && cp glasses-relay.service ~/.config/systemd/user/
-systemctl --user enable --now glasses-relay
-sudo tailscale serve --bg --https=8460 http://127.0.0.1:8460
-curl -s http://127.0.0.1:8460/api/health
-```
-
-The unit file expects this tree in `~/Projects/glasses`. Change `ExecStart` if your tree is in a
-different folder.
-
-After a change to `relay/server.mjs`:
-
-```bash
-node --check relay/server.mjs
-systemctl --user restart glasses-relay
-journalctl --user -u glasses-relay -n 20 --no-pager
-```
-
-A restart stops a recording for a few seconds. Lens continues with its next piece of audio. Do not
-restart during a meeting.
-
-Meetings and transcripts are in `~/.local/share/glasses-relay/`. They are private. Do not paste them
-into logs or bug reports.
-
 ## Tests
+
+Each block starts at the top of the tree.
 
 ```bash
 # Relay. Some tests run the settings core, so build it first.
 (cd control && cargo build)
-cd relay && npm ci && npm test
-
-# The relay's Bluetooth transport, with the firmware's own responder
-cd io-local/firmware && cargo build --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin rnlink_stdio
-cd ../.. && python3 -m unittest relay.test.rnlink_transport_test relay.test.rnlink_firmware_test
-
-# Firmware, on the host
-cd io-local/firmware
-export IO_LOCAL_TEST_FONT=/usr/share/fonts/noto/NotoSans-Regular.ttf   # your copy of Noto Sans, a .ttf file
-cargo test --target x86_64-unknown-linux-gnu -p io-local-ui -p io-local-protocol -p io-local-shell \
-  -p io-local-desktop-sim -p io-local-bt -p io-local-app-dashboard -p io-local-app-hub -p io-local-app-sdk \
-  -p io-local-app-nav -p io-local-app-reader -p io-local-app-settings -p io-local-sensors -p io-local-hal \
-  -p io-local-celt -p io-local-imu -p io-local-app-hosted -p io-local-layout
-cargo test --target x86_64-unknown-linux-gnu -p io-local-storage   # alone: its features clash with the others
-
-# The settings core
-cd control && cargo test
-
-# The link code of Lens and the sample hosted apps, with the firmware's responder.
-# This needs a Mac that you can reach with ssh.
-./io-local/tools/test_lens_link.sh
+(cd relay && npm ci && npm test)
 ```
 
-Some of the Python tests need the stock firmware package from RayNeo. That package is not in this
-tree. Those tests are skipped when the package is not there.
+```bash
+# The relay's Bluetooth transport, with the firmware's own responder
+(cd io-local/firmware && cargo build --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --bin rnlink_stdio)
+python3 -m unittest relay.test.rnlink_transport_test relay.test.rnlink_firmware_test
+```
 
-To build a firmware package that you can install, you need the original stock update file from
-RayNeo. `io-local/README.md` tells you how. Read it to the end before you install: the firmware
-writes to the flash of the glasses.
+```bash
+# The settings core
+(cd control && cargo test)
+```
+
+```bash
+# The link code of Lens, the first install, and Lens without a relay. These need a Mac that you can reach with ssh.
+./io-local/tools/test_lens_link.sh
+./ios/InstallHarness/test.sh
+./ios/OnPhoneHarness/test.sh
+```
+
+The tests of the firmware are in [io-local/README.md](io-local/README.md#tests). Some of the Python tests need
+the stock update file from RayNeo. They are skipped when it is not there.
 
 ## Before you make the tree public
 

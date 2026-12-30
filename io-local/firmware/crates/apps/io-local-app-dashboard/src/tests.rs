@@ -24,6 +24,7 @@ impl Glasses {
         reset();
         let mut sys = SystemSnapshot::default();
         sys.ble_connected = true;
+        sys.agents = true;
         sys.hour = 15;
         sys.minute = 4;
         Self {
@@ -109,15 +110,15 @@ impl Glasses {
         self.sys.launch_view = None;
     }
 
-    fn screen(&self) -> Screen {
+    pub(crate) fn screen(&self) -> Screen {
         self.app.compose(&self.sys, &measure)
     }
 
-    fn body(&self) -> std::vec::Vec<std::string::String> {
+    pub(crate) fn body(&self) -> std::vec::Vec<std::string::String> {
         self.screen().lines.iter().map(|line| line.text.as_str().into()).collect()
     }
 
-    fn footer(&self) -> std::string::String {
+    pub(crate) fn footer(&self) -> std::string::String {
         self.screen().footer.as_str().into()
     }
 }
@@ -355,7 +356,7 @@ fn speaking_to_an_agent_goes_listen_draft_send() {
 
     update_feed(FIELD_VOICE, b"listening");
     assert_eq!(glasses.screen().header, "SPEAK - relay");
-    assert_eq!(glasses.body()[0], "Listening on your phone...");
+    assert_eq!(glasses.body()[0], "Listening...");
     assert_eq!(glasses.press(), [action(Kind::StopListening, 0, 0, 0)]);
 
     update_feed(FIELD_VOICE, b"thinking");
@@ -418,7 +419,7 @@ fn translate_is_switched_on_and_off_by_a_press_and_off_by_leaving() {
     update_feed(FIELD_VOICE, b"translating");
     update_feed(FIELD_TRANSLATION, b"Where is the station?");
     update_feed(FIELD_HEARD, b"Wo ist der Bahnhof?");
-    assert_eq!(glasses.screen().header, "TRANSLATE - listening on phone");
+    assert_eq!(glasses.screen().header, "TRANSLATE - listening");
     assert_eq!(glasses.body(), ["Where is the station?", "Wo ist der Bahnhof?"]);
     assert_eq!(glasses.press(), [action(Kind::Translate, 0, 0, 0)]);
     // Still translating while it asks.
@@ -640,6 +641,8 @@ fn every_view_at_its_fullest_fits_the_glasses_command_buffer() {
     let wide = "The quick brown fox jumps over the lazy dog and keeps going for a while longer";
     let mut glasses = Glasses::new();
     update_feed(FIELD_MODE, b"All-day listening on");
+    // Every mark of something old as well.
+    update_feed(FIELD_FRESH, b"9000 9000 9000 9000 9000");
     update_feed(FIELD_WEATHER, b"Thunderstorms 58 - high 61 low 49");
     update_feed(FIELD_NEXT_EVENT, wide.as_bytes());
     update_feed(FIELD_AGENTS, b"3 agents need you - 4 done - 2 working");
@@ -838,6 +841,9 @@ fn an_agent_that_is_waiting_comes_before_the_todos_and_new_notifications_before_
     glasses.down();
     assert_eq!(glasses.body(), ["  Teams - Priya - 2 min", "> Outlook - Dana Wu - 14 min", "Re: budget"]);
     glasses.press();
+    assert_eq!(glasses.app.view(), View::Notice);
+    let sys = glasses.sys.clone();
+    assert!(glasses.app.go_home(&sys, &mut ShellCmdQueue::new()));
     assert_eq!(glasses.app.view(), View::Glance);
     assert_eq!(at(&mut glasses, 15, 4).foot_label, "JUST NOW");
     glasses.more();
@@ -845,14 +851,14 @@ fn an_agent_that_is_waiting_comes_before_the_todos_and_new_notifications_before_
 }
 
 #[test]
-fn only_the_newest_eight_notifications_are_kept() {
+fn only_the_newest_twenty_notifications_are_kept() {
     let _glasses = Glasses::new();
-    for n in 0..11u16 {
+    for n in 0..23u16 {
         notified("Mail", &format!("Sender {n}"), "", n);
     }
-    assert_eq!(board().notices().len(), 8);
-    assert_eq!((board().notices()[0].from.as_str(), board().notices()[7].from.as_str()), ("Sender 10", "Sender 3"));
-    assert_eq!(board().unread(), 8);
+    assert_eq!(board().notices().len(), 20);
+    assert_eq!((board().notices()[0].from.as_str(), board().notices()[19].from.as_str()), ("Sender 22", "Sender 3"));
+    assert_eq!(board().unread(), 20);
 }
 
 #[test]
@@ -2115,13 +2121,14 @@ fn the_walking_arrow_turns_in_half_a_second_and_only_for_more_than_ten_degrees()
 
 /// A page that a turn past its top leaves, with the selection a few rows down where it has
 /// rows; and where that turn goes.
-const WAYS_OUT: [(View, View); 8] = [
+const WAYS_OUT: [(View, View); 9] = [
     (View::Menu, View::Glance),
     (View::Todos, View::Glance),
     (View::Meetings, View::Glance),
     (View::Agents, View::Glance),
     (View::Agent, View::Agents),
     (View::Notices, View::Menu),
+    (View::Notice, View::Notices),
     (View::Ask, View::Menu),
     (View::Translate, View::Menu),
 ];
@@ -2133,8 +2140,8 @@ fn page(view: View) -> Glasses {
     rows(FIELD_MEETING, 1, &["Tue\x1fOne\x1fSaid.", "Mon\x1fTwo\x1fSaid."]);
     rows(FIELD_AGENT, 5, &["working\x1frelay", "working\x1ffirmware", "idle\x1fsite"]);
     update_feed(FIELD_QUICK_REPLIES, b"Yes\x1fContinue\x1fNo\x1fStop");
-    for n in 0..5 {
-        notified("Messages", "Jo", "Hello", 900 + n);
+    for uid in 0..5 {
+        from_phone(FromPhone::New(Seen { uid: Some(uid), app: "Messages", from: "Jo", body: &format!("Hello {uid}"), positive: "Answer", negative: "Clear" }));
     }
     match view {
         View::Menu => glasses.more(),
@@ -2146,6 +2153,10 @@ fn page(view: View) -> Glasses {
             glasses.press();
         }
         View::Notices => glasses.open(7),
+        View::Notice => {
+            glasses.open(7);
+            glasses.press();
+        }
         View::Ask => glasses.open(6),
         View::Translate => glasses.open(5),
         _ => unreachable!(),
@@ -2277,4 +2288,187 @@ fn a_quick_turn_down_the_to_dos_at_home_stops_at_the_last_and_a_new_one_opens_mo
     assert_eq!(glasses.app.view(), View::Glance);
     glasses.down();
     assert_eq!(glasses.app.view(), View::Menu);
+}
+
+#[test]
+fn the_agents_page_is_not_opened_where_there_are_no_agents_to_show() {
+    let mut glasses = Glasses::new();
+    with_agents(&mut glasses);
+    assert_eq!(glasses.app.view(), View::Agents);
+    glasses.sys.agents = false;
+    for (view, shown) in [
+        (DashboardView::Agents, View::Glance),
+        (DashboardView::Todos, View::Todos),
+        (DashboardView::Live, View::Live),
+        (DashboardView::Day, View::Meetings),
+    ] {
+        glasses.sys.launch_view = Some(view);
+        glasses.app.on_enter(&glasses.sys);
+        assert_eq!(glasses.app.view(), shown);
+    }
+}
+
+#[test]
+fn the_phone_says_whether_there_are_agents_to_show() {
+    let _glasses = Glasses::new();
+    assert_eq!(board().has_agents(), None, "not told since the start");
+    for (said, taken) in [(&b"1"[..], Some(true)), (b"", Some(true)), (b"yes", Some(true)), (b"0", Some(false)), (b"1", Some(true))] {
+        update_feed(FIELD_HAS_AGENTS, said);
+        assert_eq!(board().has_agents(), taken, "{said:?}");
+    }
+}
+
+#[test]
+fn a_timer_that_ends_with_the_glasses_folded_is_said_as_they_are_opened() {
+    let _glasses = Glasses::new();
+    let say = |words: &str| Some(TimerOver::Say(words.try_into().unwrap()));
+    uptime(1_000);
+    update_feed(FIELD_TIMERS, b"100\x1f110 tea\x1f120 rice\x1f130");
+    uptime(11_000);
+    assert_eq!((timer_over(false), timer_over(false)), (Some(TimerOver::Held), None));
+    // Opened: said, once. The others still run.
+    assert_eq!((timer_over(true), timer_over(true)), (say("tea"), None));
+    // Two of them, one with no name: said together.
+    uptime(31_000);
+    assert_eq!((timer_over(false), timer_over(false), timer_over(false)), (Some(TimerOver::Held), Some(TimerOver::Held), None));
+    assert_eq!((timer_over(true), timer_over(true)), (say("rice"), None));
+    // After half an hour nobody is told any more.
+    update_feed(FIELD_TIMERS, b"100\x1f101 egg");
+    uptime(32_000);
+    assert_eq!(timer_over(false), Some(TimerOver::Held));
+    uptime(32_000 + TIMER_HELD_MS + 1);
+    assert_eq!(timer_over(true), None);
+}
+
+#[test]
+fn timers_saved_before_a_restart_run_on() {
+    let glasses = Glasses::new();
+    uptime(500_000);
+    update_feed(FIELD_TIMERS, b"100\x1f160 tea\x1f700 bread");
+    let saved: std::vec::Vec<_> = board().timers_to_save().collect();
+    assert_eq!(saved, [(560_000, 160), (1_100_000, 700)]);
+    // The glasses start again: twenty seconds later by the calendar, their own clock at 5 s.
+    reset();
+    uptime(5_000);
+    let moved = |(ends, number): SavedTimer| (ends.wrapping_sub(500_000 + 20_000 - 5_000), number);
+    restore_timers(saved.iter().copied().map(moved));
+    assert_eq!(glasses.screen().timer, "TIMER 0:40 +1");
+    // The phone names them again: their words are back, and neither is there twice.
+    update_feed(FIELD_TIMERS, b"121\x1f160 tea\x1f700 bread");
+    assert_eq!((glasses.screen().timer.as_str(), board().timer(5_000)), ("TIMER 0:39 +1", Some((39, "tea", 2))));
+    restore_timers(saved.iter().copied().map(moved));
+    assert_eq!(board().timers_to_save().count(), 2);
+    // One that ended while the glasses were off is over at once.
+    reset();
+    uptime(5_000);
+    restore_timers([(5_000u32.wrapping_sub(60_000), 160)].into_iter());
+    assert_eq!(timer_rings().as_deref(), Some(""));
+}
+
+#[test]
+fn a_time_that_is_not_known_is_shown_as_such() {
+    let mut glasses = Glasses::new();
+    let shown = |glasses: &Glasses| {
+        let focus = focus::focus(board(), &glasses.sys, focus::Ticked::None);
+        (focus.clock.to_string(), focus.date.to_string())
+    };
+    assert_eq!(shown(&glasses).0, "3:04");
+    let sys = &mut glasses.sys;
+    (sys.clock_known, sys.month, sys.day, sys.weekday, sys.hour, sys.minute) = (false, 0, 0, 0, 0, 0);
+    assert_eq!(shown(&glasses), ("--:--".into(), "".into()));
+    let home = home::home(board(), &glasses.sys);
+    assert_eq!((home.clock.as_str(), home.half, home.date.as_str()), ("--:--", "", ""));
+    assert!(glasses.screen().header.starts_with("--:--"));
+    // A notification that came before the time was known has the age the glasses have run since.
+    uptime(60_000);
+    notified("Teams", "Sam", "hello", NO_TIME);
+    uptime(60_000 + 5 * 60_000);
+    assert_eq!((board().notices()[0].age_min(0), board().notices()[0].age_min(777)), (5, 5));
+}
+
+#[test]
+fn the_next_alarm_is_a_bell_and_a_missed_one_a_line() {
+    let mut glasses = Glasses::new();
+    let mark = |glasses: &Glasses| {
+        let focus = focus::focus(board(), &glasses.sys, focus::Ticked::None);
+        let mut hasher = StateHasher::new();
+        focus.mark(&mut hasher);
+        (focus, hasher.finish())
+    };
+    let (focus, plain) = mark(&glasses);
+    assert!(focus.chips.is_empty() && focus.live.is_empty());
+    glasses.sys.alarm_next = Some(420);
+    let (focus, next) = mark(&glasses);
+    assert_eq!((focus.chips[0].icon, focus.chips[0].words.as_str()), (io_local_ui::stroke::Glyph::Bell, "7:00"));
+    glasses.sys.alarm_missed = Some(1260);
+    let (focus, missed) = mark(&glasses);
+    assert_eq!((focus.live[0].words.as_str(), focus.live[0].peak), ("Missed 9:00", true));
+    assert!(plain != next && next != missed);
+    // With every other sign there too, there is still room.
+    (glasses.sys.battery_left_pct, glasses.sys.ble_connected) = (5, false);
+    update_feed(FIELD_PAUSE, b"920");
+    assert_eq!(mark(&glasses).0.chips.len(), 4);
+}
+
+#[test]
+fn what_the_phone_said_long_ago_has_a_quiet_mark_and_what_it_still_vouches_for_has_none() {
+    const MIN: u32 = 60_000;
+    let mut glasses = Glasses::new();
+    uptime(0);
+    let feed = || {
+        update_feed(FIELD_WEATHER, "54\u{b0}F Partly Cloudy".as_bytes());
+        update_feed(FIELD_AGENDA, b"990 1020 - Walk-through\n1100 1130 - Late call");
+        rows(FIELD_TODO, 1, &["Send the drawing\x1f", "Book the van\x1f"]);
+        rows(FIELD_AGENT, 1, &["working\x1fAtlas"]);
+    };
+    feed();
+    let stale = |glasses: &Glasses| focus::focus(board(), &glasses.sys, focus::Ticked::None).stale;
+    glasses.tick(0.5);
+    let fresh = hash(&glasses.app);
+    assert_eq!(stale(&glasses), focus::Stale::default());
+
+    // An older Lens says nothing of ages: the time things came counts.
+    uptime(59 * MIN);
+    glasses.tick(0.5);
+    assert_eq!((stale(&glasses), hash(&glasses.app)), (focus::Stale::default(), fresh));
+    uptime(60 * MIN);
+    glasses.tick(0.5);
+    // The event in the middle, and the first of the to-dos, not of the events among the rows.
+    let at = focus::focus(board(), &glasses.sys, focus::Ticked::None).rows.iter().position(|row| row.kind != focus::RowKind::Event).unwrap();
+    assert_eq!(stale(&glasses), focus::Stale { sky: false, focus: true, agent: false, rows: 1 << at });
+    assert_ne!(hash(&glasses.app), fresh, "the mark is drawn when its time comes, with nothing new from the phone");
+    uptime(90 * MIN);
+    assert!(stale(&glasses).sky);
+
+    // The phone says that all of it is still so: nothing changed, and the marks go.
+    let revision = board().revision();
+    update_feed(FIELD_FRESH, b"3 0 0 0 0");
+    glasses.tick(0.5);
+    assert_eq!((stale(&glasses), hash(&glasses.app), board().revision()), (focus::Stale::default(), fresh, revision));
+    // It counts on from the age the phone gave.
+    uptime(176 * MIN);
+    assert!(!stale(&glasses).sky);
+    uptime(177 * MIN);
+    assert!(stale(&glasses).sky);
+    // From then on a field that only arrives again is no proof: the relay may hold old weather.
+    feed();
+    assert!(stale(&glasses).sky && stale(&glasses).focus);
+    // `-` says nothing about a part, and what makes no sense changes nothing.
+    update_feed(FIELD_FRESH, b"- 0 x 0");
+    assert!(stale(&glasses).sky && !stale(&glasses).focus && stale(&glasses).rows != 0);
+}
+
+#[test]
+fn a_page_of_old_things_says_how_old_they_are() {
+    let mut glasses = Glasses::new();
+    rows(FIELD_TODO, 1, &["Send the drawing\x1f"]);
+    rows(FIELD_AGENT, 1, &["working\x1fAtlas"]);
+    update_feed(FIELD_FRESH, b"0 0 0 0 0");
+    glasses.open(2);
+    assert_eq!(glasses.screen().header.as_str(), "TO-DOS - 1");
+    update_feed(FIELD_FRESH, b"0 0 125 34 0");
+    assert_eq!(glasses.screen().header.as_str(), "TO-DOS - 1 - 2 h old");
+    glasses.sys.launch_view = Some(DashboardView::Agents);
+    glasses.app.on_enter(&glasses.sys);
+    assert_eq!(glasses.screen().header.as_str(), "AGENTS - 1 - 30 min old");
 }

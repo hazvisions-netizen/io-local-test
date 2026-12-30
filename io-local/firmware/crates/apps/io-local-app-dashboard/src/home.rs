@@ -68,17 +68,28 @@ pub(crate) fn cut_once<'a>(text: &'a str, part: &str) -> Option<(&'a str, &'a st
 }
 
 /// ASCII only: the built-in font has no degree sign or middle dot.
+pub(crate) fn plain_letters(text: &str) -> impl Iterator<Item = char> {
+    text.chars().filter_map(|c| match c {
+        '\u{b7}' => Some('-'),
+        c => c.is_ascii().then_some(c),
+    })
+}
+
+/// Adds the `plain_letters` of `text` to `out`, as many as there is room for.
 pub(crate) fn plain<const N: usize>(text: &str, out: &mut String<N>) {
-    for c in text.chars() {
-        let c = match c {
-            '\u{b0}' => continue,
-            '\u{b7}' => '-',
-            c if c.is_ascii() => c,
-            _ => continue,
-        };
+    for c in plain_letters(text) {
         if out.push(c).is_err() {
             break;
         }
+    }
+}
+
+/// What the clock shows now: "3:35", or "--:--" while the time is not known.
+pub fn clock_now<const N: usize>(sys: &SystemSnapshot, out: &mut String<N>) {
+    if sys.clock_known {
+        clock_words(sys.hour as u16 * 60 + sys.minute as u16, false, out);
+    } else {
+        let _ = out.push_str("--:--");
     }
 }
 
@@ -182,11 +193,15 @@ pub fn home(board: &Board, sys: &SystemSnapshot) -> Home {
     let now = sys.hour as u16 * 60 + sys.minute as u16;
     let mut home = Home::default();
 
-    clock_words(now, false, &mut home.clock);
-    home.half = if sys.hour < 12 { "AM" } else { "PM" };
+    clock_now(sys, &mut home.clock);
+    home.half = if !sys.clock_known {
+        ""
+    } else if sys.hour < 12 { "AM" } else { "PM" };
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let month = MONTHS.get(sys.month.wrapping_sub(1) as usize).copied().unwrap_or("");
-    let _ = write!(home.date, "{}, {} {}", sys.weekday_zh(), month, sys.day);
+    if sys.clock_known {
+        let _ = write!(home.date, "{}, {} {}", sys.weekday_zh(), month, sys.day);
+    }
     let along = |minute: u16| (minute.clamp(DAY_START, DAY_END) - DAY_START) as f32 / (DAY_END - DAY_START) as f32;
     if (DAY_START..=DAY_END).contains(&now) {
         home.day = Some(along(now));

@@ -117,7 +117,7 @@ export function prepMaterial(title, people, days, meetings, { max = 12000 } = {}
   for (const meeting of meetings) {
     if (written >= 3) break;
     if (!about(meeting.title) && !about(meeting.summary)) continue;
-    const parts = ["Summary", "Decisions", "Action items"].map((name) => [name, section(meeting.summary, name).slice(0, 600)]).filter(([, body]) => body);
+    const parts = ["Main point", "Summary", "Decisions", "Action items"].map((name) => [name, section(meeting.summary, name).slice(0, 600)]).filter(([, body]) => body);
     if (!parts.length) continue;
     written += 1;
     lines.push(`[${String(meeting.started).slice(0, 10)}] a meeting written up, "${meeting.title}": ` + parts.map(([name, body]) => `${name}: ${body}`).join(" "));

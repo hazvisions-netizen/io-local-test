@@ -77,6 +77,18 @@ pub enum Place {
     Stored(u8),
 }
 
+impl Place {
+    /// Its chip's place in [`CHIPS`].
+    pub const fn chip(self) -> u8 {
+        match self {
+            Place::Panel(_) => 0,
+            Place::Boost(_) => 1,
+            Place::Gauge(side, _) | Place::Stored(side) => 2 + side,
+            Place::Pmu(_) => 4,
+        }
+    }
+}
+
 impl fmt::Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (chip, reg) = match *self {
@@ -128,7 +140,7 @@ fn steady(place: Place) -> u16 {
         // Settings from 0C up; what is before them may be how the chip is doing (not decoded).
         Place::Panel(reg) => if reg >= 0x0C { 0xFF } else { 0 },
         Place::Boost(reg) => if reg >= 0x02 { 0xFF } else { 0 },
-        // The ship mode test sets this bit for a while.
+        // Ship mode is asked for with this bit.
         Place::Gauge(_, REG_CONFIG) => !CONFIG_SHIP,
         Place::Gauge(..) => 0xFFFF,
     }
@@ -301,6 +313,61 @@ impl fmt::Display for Compared<'_> {
         });
         // 1F: every chip answered.
         write!(f, "{differ} of {compared} differ from what was kept (chips read {:02X})", now.read)
+    }
+}
+
+/// How the record stands in this start, as the phone is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum State {
+    /// Not looked at yet, or there is no record to compare with.
+    #[default]
+    NotYet,
+    Same,
+    Differs,
+    /// A new one was taken in this start.
+    Taken,
+    /// The chips or the store could not be read, or it could not be kept.
+    Failed,
+}
+
+/// What the compare came to, for the phone. A chip is a bit, by its place in [`CHIPS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Told {
+    pub state: State,
+    /// How many differ, of how many that were compared.
+    pub differ: u8,
+    pub compared: u8,
+    /// The chips they are in, and the chips that answered.
+    pub chips: u8,
+    pub read: u8,
+}
+
+impl Told {
+    pub const NOT_YET: Self = Self::only(State::NotYet);
+
+    pub const fn only(state: State) -> Self {
+        Self { state, differ: 0, compared: 0, chips: 0, read: 0 }
+    }
+
+    pub fn compared(kept: &Record, now: &Record) -> Self {
+        let (mut differ, mut chips) = (0, 0);
+        let compared = kept.compare(now, &mut |place, _, _| {
+            differ += 1;
+            chips |= 1 << place.chip();
+        }) as u8;
+        Self { state: if differ > 0 { State::Differs } else { State::Same }, differ, compared, chips, read: now.read }
+    }
+
+    /// The answer's JSON: `v` the record's layout, `st` the state, `diff` of `of` registers differ, `in` the
+    /// chips they are in, `read` the chips that answered, `asked` 1 while a new record is wanted.
+    pub fn answer(&self, asked: bool, out: &mut impl fmt::Write) -> fmt::Result {
+        let Self { state, differ, compared, chips, read } = *self;
+        write!(
+            out,
+            "{{\"ok\":1,\"v\":{VERSION},\"st\":{},\"diff\":{differ},\"of\":{compared},\"in\":{chips},\"read\":{read},\"asked\":{}}}",
+            state as u8, asked as u8
+        )
     }
 }
 

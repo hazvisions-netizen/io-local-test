@@ -1,0 +1,569 @@
+//! How long the glasses' own code takes for each page, on this computer. Not the glasses' time, but
+//! the ratios between pages and between two commits hold.
+//!
+//! It draws with the glasses' own encoder and a letter cache that stays warm, as on the glasses. Not
+//! part of the usual tests; `io-local/tools/speed_gate.sh` runs it and compares with what was saved:
+//!
+//! `cargo test --offline --release --target x86_64-unknown-linux-gnu -p io-local-desktop-sim --test speed -- --ignored --nocapture`
+//!
+//! Each line is `SPEED <name> <what> <number>`:
+//! `ns` and `instructions` are for one frame (or one round of the loop, or one call); `allocations`
+//! must be 0; `overflows` are pictures too long for the graphics chip's list; `words` is the length of the graphics chip's list for one eye; `redraws` and `rounds`
+//! are in one minute of a page left alone, by the shell's own waits.
+//!
+//! One test in its own process: the dashboard's board is one for the whole program.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+use io_local_app_dashboard::{self as dashboard, View};
+use io_local_app_hub::MenuTarget;
+use io_local_app_music::MusicApp;
+use io_local_app_nav::NavApp;
+use io_local_app_prompter::desk::{self, Desk, PAGE};
+use io_local_app_sdk::alarms::Alarms;
+use io_local_app_sdk::clock::Clock;
+use io_local_app_sdk::{AppId, DashboardView};
+use io_local_desktop_sim::IoLocalAppSet;
+use io_local_font::{GlyphAtlas, TtfFont};
+use io_local_gpu::cmdbuf::{CommandBuffer, StereoTrack, TessConfig};
+use io_local_gpu::{GPU_CMD_WORDS, GPU_GRAD_SLOTS, GPU_L8_STRIDE, GPU_VIEWPORT_H, GPU_VIEWPORT_W, Gpu25DRecorder, SurfaceDesc, TargetFormat};
+use io_local_gpu_backend::{Gc265Backend, GpuMaskTextures};
+use io_local_layout::link::{Info, Keep, NotKept};
+use io_local_protocol::alarms::Alarm;
+use io_local_protocol::notify::{NotificationToast, NotifyAppKind, NotifyMessage};
+use io_local_protocol::system::ClockSync;
+use io_local_protocol::time::{Zone, civil};
+use io_local_shell::{IoLocalShell, ShellInput};
+use io_local_ui::{RenderBackend, StereoPainter};
+
+/// Counts what is taken from the heap: the glasses have none.
+struct Counting;
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: the system's allocator, with a count beside it.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        TAKEN.fetch_add(1, Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static HEAP: Counting = Counting;
+
+/// The processor's count of instructions this thread has run: the same from run to run, however busy
+/// the computer is. Not there on every computer.
+#[derive(Clone, Copy)]
+struct Instructions(Option<i32>);
+
+impl Instructions {
+    fn new() -> Self {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            unsafe extern "C" {
+                fn syscall(number: i64, ...) -> i64;
+            }
+            // `perf_event_attr`, its first 64 bytes: hardware, instructions, user space only.
+            let mut attr = [0u64; 8];
+            attr[0] = 64 << 32;
+            attr[1] = 1;
+            attr[5] = 1 << 2 | 1 << 5 | 1 << 6;
+            // SAFETY: `perf_event_open` for this thread on any processor; `attr` is as long as it says.
+            let file = unsafe { syscall(298, attr.as_ptr(), 0i64, -1i64, -1i64, 0i64) };
+            Self((file >= 0).then_some(file as i32))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Self(None)
+    }
+
+    fn now(&self) -> Option<u64> {
+        unsafe extern "C" {
+            fn read(file: i32, into: *mut core::ffi::c_void, len: usize) -> isize;
+        }
+        let mut count = 0u64;
+        // SAFETY: eight bytes into eight bytes.
+        (unsafe { read(self.0?, (&raw mut count).cast(), 8) } == 8).then_some(count)
+    }
+}
+
+/// Times the parts between `begin` and `end`.
+struct Meter {
+    counter: Instructions,
+    began: (Instant, u64, u64),
+    ns: u64,
+    instructions: u64,
+    taken: u64,
+}
+
+impl Meter {
+    fn new(counter: Instructions) -> Self {
+        Self { counter, began: (Instant::now(), 0, 0), ns: 0, instructions: 0, taken: 0 }
+    }
+
+    fn begin(&mut self) {
+        let (taken, count) = (TAKEN.load(Relaxed), self.counter.now().unwrap_or(0));
+        self.began = (Instant::now(), count, taken);
+    }
+
+    fn end(&mut self) {
+        self.ns += self.began.0.elapsed().as_nanos() as u64;
+        self.instructions += self.counter.now().unwrap_or(0).saturating_sub(self.began.1);
+        self.taken += TAKEN.load(Relaxed) - self.began.2;
+    }
+}
+
+const SAMPLES: usize = 31;
+
+/// The time and the alarms as the firmware's `clock::tell` finds them, before each tick and event.
+fn clock(rig: &mut Rig) {
+    let zone = Zone { offset_min: -300, change_utc: 1_805_007_600, after_min: -240 };
+    let mut clock = Clock::UNKNOWN;
+    clock.set(1_798_578_330, 0, zone, 0);
+    let weekly = |minute| Alarm { on: true, days: 0b1_1111, minute, date: 0 };
+    let mut alarms = Alarms::default();
+    alarms.set(&[weekly(420), weekly(480), weekly(540), weekly(1_300)], clock.utc(0));
+    measure("round.clock", rig, |rig, meter| {
+        meter.begin();
+        for at in 0..100 {
+            let up = black_box(100_000 + at);
+            let next = clock.utc(up).and_then(|utc| alarms.next(utc, &clock.zone)).map(|due| civil(clock.zone.local(due)));
+            rig.shell.set_clock(clock.local(up), clock.ms(up));
+            rig.shell.set_alarms(alarms.rings(), next.map(|due| due.hour as u16 * 60 + due.minute as u16), alarms.missed());
+        }
+        meter.end();
+        100
+    });
+}
+
+/// Runs `work` a few times unmeasured, then `SAMPLES` times; it says how many frames it drew. The
+/// time is the median, the instructions are the least.
+fn measure(name: &str, rig: &mut Rig, mut work: impl FnMut(&mut Rig, &mut Meter) -> u64) {
+    let mut meter = Meter::new(rig.counter);
+    for _ in 0..3 {
+        work(rig, &mut meter);
+    }
+    let (mut ns, mut instructions, mut taken) = (Vec::new(), Vec::new(), 0);
+    let over = rig.over;
+    for _ in 0..SAMPLES {
+        (meter.ns, meter.instructions, meter.taken) = (0, 0, 0);
+        let frames = work(rig, &mut meter).max(1);
+        ns.push(meter.ns / frames);
+        instructions.push(meter.instructions / frames);
+        taken = taken.max(meter.taken);
+    }
+    ns.sort_unstable();
+    println!("SPEED {name} ns {}", ns[SAMPLES / 2]);
+    if meter.counter.0.is_some() {
+        println!("SPEED {name} instructions {}", instructions.iter().min().unwrap());
+    }
+    println!("SPEED {name} allocations {taken}");
+    println!("SPEED {name} overflows {}", rig.over - over);
+}
+
+/// What the glasses draw with, kept from frame to frame.
+struct Rig {
+    shell: IoLocalShell,
+    apps: IoLocalAppSet,
+    ms: u32,
+    font: &'static [u8],
+    ttf: TtfFont,
+    cmd_buf: Box<CommandBuffer<GPU_CMD_WORDS>>,
+    ramps: Box<[[u8; 256]; GPU_GRAD_SLOTS]>,
+    atlas: Box<GlyphAtlas<512, 512, 512>>,
+    masks: Box<GpuMaskTextures>,
+    stereo: Box<StereoTrack>,
+    counter: Instructions,
+    /// Pictures that did not fit the graphics chip's list.
+    over: u64,
+}
+
+const FRAME_MS: u32 = 16;
+
+impl Rig {
+    fn new() -> Self {
+        dashboard::reset();
+        let mut apps = IoLocalAppSet::new();
+        let shell = IoLocalShell::new_active(&mut apps);
+        let font = std::env::var("IO_LOCAL_TEST_FONT").unwrap_or_else(|_| "/usr/share/fonts/noto/NotoSans-Regular.ttf".into());
+        let font: &'static [u8] = std::fs::read(font).expect("a TrueType font").leak();
+        let mut stereo = Box::new(StereoTrack::new());
+        stereo.reset(true);
+        let mut rig = Self {
+            shell,
+            apps,
+            ms: 100_000,
+            font,
+            ttf: TtfFont::parse(font).unwrap(),
+            cmd_buf: Box::new(CommandBuffer::new()),
+            ramps: Box::new([[0; 256]; GPU_GRAD_SLOTS]),
+            atlas: Box::new(GlyphAtlas::new()),
+            masks: Box::new(GpuMaskTextures::new_populated()),
+            stereo,
+            counter: Instructions::new(),
+            over: 0,
+        };
+        rig.fresh();
+        rig
+    }
+
+    /// The glasses just started, with nothing from the phone, and the dashboard in front.
+    fn fresh(&mut self) {
+        dashboard::reset();
+        self.apps = IoLocalAppSet::new();
+        // As in the firmware: nothing shown until the phone sends it.
+        (self.apps.nav, self.apps.music) = (NavApp::new_standby(), MusicApp::new_standby());
+        self.shell = IoLocalShell::new_active(&mut self.apps);
+        self.tell_time();
+        let sys = self.shell.system_mut();
+        sys.ble_connected = true;
+        (sys.battery_left_pct, sys.battery_right_pct) = (82, 80);
+        self.shell.set_home(AppId::Dashboard, &mut self.apps);
+    }
+
+    /// The time as the firmware gives it: 11:24 on a Wednesday, and on from there.
+    fn tell_time(&mut self) {
+        let of_day = 11 * 3600 + 24 * 60 + (self.ms - 100_000) / 1000 % 3600;
+        let time = ClockSync { year: 2026, month: 10, day: 14, weekday: 3, hour: (of_day / 3600) as u8, minute: (of_day / 60 % 60) as u8, second: (of_day % 60) as u8 };
+        self.shell.set_now_ms(self.ms);
+        self.shell.set_clock(Some(time), (self.ms % 1000) as u16);
+        self.shell.set_alarms(None, Some(420), None);
+        dashboard::uptime(self.ms);
+    }
+
+    /// One round of the display's loop as far as whether to draw.
+    fn round(&mut self, ms: u32) -> bool {
+        self.ms += ms;
+        self.tell_time();
+        self.shell.tick(ms.min(300) as f32 * 1e-3, &mut self.apps);
+        while self.shell.pop_outbound().is_some() {}
+        self.shell.needs_render(&self.apps)
+    }
+
+    /// One eye's picture: the other is played back from the same list on the glasses.
+    fn draw(&mut self) -> usize {
+        self.atlas.begin_frame();
+        let tess = TessConfig::for_dimensions(GPU_VIEWPORT_W as u16, GPU_VIEWPORT_H as u16);
+        let target = SurfaceDesc { bus_addr: 0x2110_0000, width: GPU_VIEWPORT_W as u16, height: GPU_VIEWPORT_H as u16, stride: GPU_L8_STRIDE as u32, format: TargetFormat::L8 };
+        let addrs: [u32; GPU_GRAD_SLOTS] = core::array::from_fn(|at| 0x2113_0000 + at as u32 * 0x100);
+        let mut rec = Gpu25DRecorder::new(&mut self.cmd_buf, &mut self.ramps, addrs, target, tess).with_stereo_track(&mut self.stereo);
+        rec.begin_frame(0.0, 0.0);
+        {
+            let (radial, edge) = (self.masks.radial.source_desc(0x2118_0000), self.masks.edge_fade.source_desc(0x2118_1000));
+            let mut backend = Gc265Backend::new(&mut rec, &mut self.atlas, 0x2114_0000, radial, edge).with_font(&self.ttf, self.font);
+            backend.clear(0);
+            self.shell.render_eye(&mut StereoPainter::new(&mut backend), 1.0, &mut self.apps);
+            self.over += backend.had_overflow() as u64;
+        }
+        let _ = rec.finish_commands();
+        let words = rec.cmd_buf().len_words();
+        self.shell.finish_frame(&self.apps);
+        words
+    }
+
+    fn frame(&mut self) {
+        self.round(FRAME_MS);
+        self.draw();
+    }
+
+    /// Frames until everything stands still, one second at least.
+    fn rest(&mut self) {
+        for _ in 0..64 {
+            self.frame();
+        }
+        for _ in 0..600 {
+            if !self.round(FRAME_MS) {
+                return;
+            }
+            self.draw();
+        }
+        panic!("{:?} never comes to rest", self.shell.active_app());
+    }
+
+    /// Keeps the display on.
+    fn touch(&mut self) {
+        self.shell.handle_input(ShellInput::CrownRotate(0), &mut self.apps);
+    }
+
+    fn input(&mut self, input: ShellInput) {
+        if matches!(input, ShellInput::CrownRotate(_)) {
+            self.shell.handle_input(ShellInput::CrownTurnBegins, &mut self.apps);
+        }
+        self.shell.handle_input(input, &mut self.apps);
+    }
+
+    fn open(&mut self, target: MenuTarget) {
+        self.shell.system_mut().agents = true;
+        self.shell.open_menu(&mut self.apps);
+        self.rest();
+        assert!(self.apps.hub.focus(target));
+        self.rest();
+        self.input(ShellInput::CrownShortPress);
+        self.rest();
+    }
+}
+
+/// The app menu, just opened: left alone it goes back to the dashboard.
+fn menu(rig: &mut Rig) {
+    rig.shell.open_menu(&mut rig.apps);
+    rig.rest();
+    measure("rest.menu", rig, |rig, meter| {
+        rig.touch();
+        rig.shell.open_menu(&mut rig.apps);
+        rig.rest();
+        meter.begin();
+        for _ in 0..64 {
+            rig.round(FRAME_MS);
+        }
+        meter.end();
+        64
+    });
+    measure("frame.menu", rig, |rig, meter| {
+        rig.touch();
+        rig.shell.open_menu(&mut rig.apps);
+        rig.rest();
+        meter.begin();
+        for _ in 0..16 {
+            rig.frame();
+        }
+        meter.end();
+        16
+    });
+    println!("SPEED frame.menu words {}", rig.draw());
+}
+
+/// A page left alone, drawn again and again, and for a minute by the shell's own waits.
+fn page(name: &str, rig: &mut Rig) {
+    rig.touch();
+    rig.rest();
+    measure(&format!("rest.{name}"), rig, |rig, meter| {
+        rig.touch();
+        meter.begin();
+        for _ in 0..64 {
+            rig.round(FRAME_MS);
+        }
+        meter.end();
+        64
+    });
+    measure(&format!("frame.{name}"), rig, |rig, meter| {
+        rig.touch();
+        meter.begin();
+        for _ in 0..16 {
+            rig.frame();
+        }
+        meter.end();
+        16
+    });
+    println!("SPEED frame.{name} words {}", rig.draw());
+    rig.rest();
+    let ends = rig.ms + 60_000;
+    let (mut rounds, mut redraws) = (0, 0);
+    while rig.ms < ends {
+        rig.touch();
+        let wait = rig.shell.recommended_sleep_ms().max(FRAME_MS);
+        rounds += 1;
+        if rig.round(wait) {
+            redraws += 1;
+            rig.draw();
+        }
+    }
+    println!("SPEED rest.{name} rounds {rounds}");
+    println!("SPEED rest.{name} redraws {redraws}");
+}
+
+/// `input`, then the next `frames` frames; `back` puts things as they were.
+fn after(name: &str, rig: &mut Rig, frames: u64, mut input: impl FnMut(&mut Rig), mut back: impl FnMut(&mut Rig)) {
+    rig.rest();
+    measure(name, rig, |rig, meter| {
+        meter.begin();
+        input(rig);
+        for _ in 0..frames {
+            rig.frame();
+        }
+        meter.end();
+        back(rig);
+        rig.touch();
+        rig.rest();
+        frames
+    });
+}
+
+fn busy() {
+    use dashboard::*;
+    update_feed(FIELD_WEATHER, "72\u{b0}F Heavy rain".as_bytes());
+    update_feed(FIELD_RAIN, b"684 999999999999");
+    update_feed(FIELD_MODE, b"LISTENING");
+    update_feed(FIELD_TALLY, "4 to do \u{b7} 2 agents \u{b7} 3 meetings today".as_bytes());
+    update_feed(FIELD_NEXT_EVENT, b"Quarterly planning with the whole extension team in the large room at 11:30");
+    update_feed(FIELD_NEXT_REMINDER, "Next: Pick up the prescription before the pharmacy closes \u{b7} Tue, 11:04 AM".as_bytes());
+    update_feed(FIELD_AGENDA, b"690 750 - Quarterly planning with the whole extension team\n840 900 - Structural engineer about the rear wall and the lintel\n990 1020 - Walk-through with the neighbours");
+    for index in 0..MAX_TODOS {
+        let todo = format!("Number {index}: compare the three quotes for the kitchen window frames and write back\x1fFri {index}");
+        update(FIELD_TODO, index as u8, MAX_TODOS as u8, 1, todo.as_bytes());
+    }
+    for (index, agent) in ["blocked\x1fRelease build: wait for the approval", "working\x1fAtlas: refactor the parser"].iter().enumerate() {
+        update(FIELD_AGENT, index as u8, 2, 5, agent.as_bytes());
+    }
+    for seq in 1..=48u32 {
+        let line = format!("{seq}\x1fh\x1f{}\x1fso what I would say about number {seq} is that nobody has asked the people who live there yet", 41_000 + seq);
+        update_feed(FIELD_LIVE, line.as_bytes());
+    }
+}
+
+fn notices() {
+    for at in 0..20 {
+        dashboard::notified("Neighbourhood", &format!("Marguerite Oakenfield {at}"), "The street is closed from Monday to Friday next week for the new water main, so please move all cars.", 600 + at);
+    }
+}
+
+fn banner(rig: &mut Rig) {
+    let (mut sender, mut preview) = (heapless::String::new(), heapless::String::new());
+    sender.push_str("Marguerite Oakenfield").unwrap();
+    preview.push_str("The street is closed from Monday to Friday next week for the new water main").unwrap();
+    rig.shell.on_notify_message(NotifyMessage::Toast(NotificationToast { id: 7, app: NotifyAppKind::Calendar, ttl_ms: 60_000, sender, preview, icon_16x16: None }));
+}
+
+/// The dashboard made in Lens with the most widgets, of the examples the phone's tests use.
+fn made() -> Vec<u8> {
+    include_str!("../../../../../creator/test/golden.json")
+        .lines()
+        .filter(|line| line.contains("\"hex\""))
+        .map(|line| {
+            let hex = line.split('"').nth(3).unwrap();
+            (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect::<Vec<u8>>()
+        })
+        .max_by_key(Vec::len)
+        .unwrap()
+}
+
+/// The storage the scripts are in.
+#[derive(Default)]
+struct Table(std::collections::BTreeMap<u8, Vec<u8>>);
+
+impl Keep for Table {
+    fn info(&mut self, _slot: u8) -> Info {
+        Info::EMPTY
+    }
+    fn read(&mut self, slot: u8, out: &mut [u8; PAGE]) -> Option<usize> {
+        let bytes = self.0.get(&slot)?;
+        out[..bytes.len()].copy_from_slice(bytes);
+        Some(bytes.len())
+    }
+    fn put(&mut self, slot: u8, what: Option<(&str, &[u8])>) -> Result<bool, NotKept> {
+        self.0.insert(slot, what.unwrap().1.to_vec());
+        Ok(true)
+    }
+}
+
+/// The teleprompter with a script of ten minutes open in the middle.
+fn prompter(rig: &mut Rig) {
+    let (mut desk, mut table) = (Desk::new(), Table::default());
+    desk.start(&mut table);
+    let text = "Good evening, and thank you all for coming out on a night like this one, wherever you came from. ".repeat(100);
+    let mut begin = vec![1, 7, desk::BEGIN, 1, 0];
+    begin.extend((text.len() as u16).to_le_bytes());
+    begin.extend(desk::crc(0, text.as_bytes()).to_le_bytes());
+    begin.extend(b"Talk");
+    desk.take(&begin).unwrap();
+    // A quarter of a stored page each, so that none lies in two.
+    for (at, piece) in text.as_bytes().chunks(PAGE / 4).enumerate() {
+        let mut part = vec![1, 7, desk::PART, 1];
+        part.extend(((at * PAGE / 4) as u16).to_le_bytes());
+        part.extend(piece);
+        assert_eq!(desk.take(&part), Ok(None));
+        while desk.waits() {
+            desk.work(&mut table).unwrap();
+        }
+    }
+    rig.apps.prompter.look(&mut desk);
+    rig.open(MenuTarget::App(AppId::Prompter));
+    page("prompter-list", rig);
+    rig.input(ShellInput::CrownShortPress);
+    while rig.apps.prompter.loads() {
+        rig.apps.prompter.load(&desk, &mut table);
+    }
+    rig.input(ShellInput::CrownRotate(150));
+    page("prompter", rig);
+    after("turn.prompter", rig, 20, |rig| rig.input(ShellInput::CrownRotate(1)), |_| {});
+    // Scrolling by itself: never at rest, so not by `page`.
+    rig.input(ShellInput::CrownShortPress);
+    measure("frame.prompter-scrolls", rig, |rig, meter| {
+        meter.begin();
+        for _ in 0..16 {
+            rig.frame();
+        }
+        meter.end();
+        16
+    });
+    assert!(rig.apps.prompter.running());
+}
+
+#[test]
+#[ignore = "a benchmark: see the top of this file"]
+fn how_long_each_page_takes() {
+    let mut rig = Rig::new();
+    let rig = &mut rig;
+    clock(rig);
+    page("dashboard-empty", rig);
+    busy();
+    page("dashboard", rig);
+    after("turn.dashboard", rig, 20, |rig| rig.input(ShellInput::CrownRotate(1)), |rig| {
+        rig.input(ShellInput::CrownRotate(-1));
+    });
+
+    let targets = [
+        ("nav", MenuTarget::App(AppId::Nav)),
+        ("apps", MenuTarget::App(AppId::Hosted)),
+        ("settings", MenuTarget::App(AppId::Settings)),
+        ("todos", MenuTarget::View(DashboardView::Todos)),
+        ("live", MenuTarget::View(DashboardView::Live)),
+        ("agents", MenuTarget::View(DashboardView::Agents)),
+        ("day", MenuTarget::View(DashboardView::Day)),
+    ];
+    for (name, target) in targets {
+        rig.open(target);
+        page(name, rig);
+    }
+    menu(rig);
+    after("turn.menu", rig, 20, |rig| rig.input(ShellInput::CrownRotate(1)), |rig| rig.shell.open_menu(&mut rig.apps));
+    rig.shell.open_menu(&mut rig.apps);
+    rig.rest();
+    for (name, target) in targets.into_iter().chain([("prompter", MenuTarget::App(AppId::Prompter)), ("dashboard", MenuTarget::App(AppId::Dashboard))]) {
+        assert!(rig.apps.hub.focus(target));
+        after(&format!("open.{name}"), rig, 20, |rig| rig.input(ShellInput::CrownShortPress), |rig| {
+            rig.shell.open_menu(&mut rig.apps);
+            rig.rest();
+            assert!(rig.apps.hub.focus(target));
+        });
+    }
+
+    rig.open(MenuTarget::App(AppId::Dashboard));
+    after("banner.arrives", rig, 30, banner, |rig| rig.input(ShellInput::NodConfirm));
+    rig.input(ShellInput::CrownDoubleClick);
+    page("quick-panel", rig);
+
+    rig.fresh();
+    notices();
+    rig.rest();
+    rig.input(ShellInput::CrownRotate(1));
+    rig.rest();
+    rig.input(ShellInput::CrownShortPress);
+    rig.rest();
+    assert_eq!(rig.apps.dashboard().view(), View::Notices);
+    page("notices", rig);
+    after("turn.notices", rig, 20, |rig| rig.input(ShellInput::CrownRotate(1)), |_| {});
+
+    rig.fresh();
+    busy();
+    dashboard::made::choose(Some(&made())).unwrap();
+    page("made", rig);
+    dashboard::made::choose(None).unwrap();
+
+    rig.fresh();
+    prompter(rig);
+}

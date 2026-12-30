@@ -8,8 +8,12 @@ struct MaintenanceView: View {
     @AppStorage(GlassesEars.deeperRestKey) private var deeperRest = false
     @AppStorage(GlassesEars.deepSleepKey) private var deepSleep = false
     @State private var offer: Relay.IoLocalUpdate?
-    /// Set when the offer is the newest release on GitHub, for want of a relay.
+    /// Set when the offer is not the relay's: the io-local in this Lens, or a newer release on GitHub.
     @State private var published: PublishedRelease?
+    /// The newest release on GitHub, once GitHub was asked.
+    @State private var online: PublishedRelease?
+    @State private var sourceNote: String?
+    @State private var lookingOnline = false
     @State private var update = Update.unknown
     @State private var backup = BackupRun.shared
     @State private var storageBusy = false
@@ -18,11 +22,23 @@ struct MaintenanceView: View {
     @State private var keepsSound = false
     @State private var confirmStopKeeping = false
     @State private var confirmArea = false
+    @State private var confirmStore = false
+    /// Whether the glasses may save things on their storage; nil until they say.
+    @State private var storageTaken: Bool?
     @State private var ears = GlassesEars.shared
     @State private var memory: ExtraMemory.State?
     @State private var memoryOff = ExtraMemory.OffTime.halfMinute
     @State private var memoryNote: String?
     @State private var memoryBusy = false
+    @State private var held: HeldRecord.State?
+    @State private var heldSeen: HeldRecord.Seen?
+    @State private var heldNote: String?
+    @State private var ownVoice: WearerMark.State?
+    @State private var ownVoiceNote: String?
+    @State private var ownVoiceBusy = false
+    @State private var micBlocks: MicBlocks.State?
+    @State private var micBlocksNote: String?
+    @State private var micBlocksBusy = false
     @State private var compass = CompassKeeper.shared
     @State private var confirmCompass = false
     @State private var settingUpCompass = false
@@ -30,6 +46,8 @@ struct MaintenanceView: View {
     /// Where an update from this phone has got to.
     enum Update: Equatable {
         case unknown, checking, current, ready
+        /// The glasses run something newer than what there is to offer.
+        case ahead(String)
         case sending(Double)
         case restarting
         case done
@@ -43,13 +61,17 @@ struct MaintenanceView: View {
                     LabeledContent("On the glasses", value: version)
                 }
                 if let offer {
-                    LabeledContent(published == nil ? "On your relay" : "Newest release", value: offer.version)
+                    LabeledContent(published == nil ? "On your relay" : published?.source == .lens ? "Available" : "Newest release", value: offer.version)
                 }
+                if let published { Text(published.source.words).font(.footnote).foregroundStyle(.secondary) }
+                if let sourceNote { Text(sourceNote).font(.footnote).foregroundStyle(.secondary) }
                 switch update {
                 case .unknown, .checking:
-                    HStack { ProgressView(); Text(Relay.current == nil ? "Looking for a release" : "Asking your relay") }
+                    HStack { ProgressView(); Text(Relay.current != nil ? "Asking your relay" : lookingOnline || !BundledFirmware().present ? "Looking for a release" : "Checking") }
                 case .current:
                     Label("The glasses are up to date", systemImage: "checkmark.circle.fill").foregroundStyle(Theme.signal)
+                case .ahead(let words):
+                    Label(words, systemImage: "checkmark.circle.fill")
                 case .ready:
                     Button {
                         send()
@@ -66,8 +88,11 @@ struct MaintenanceView: View {
                 case .failed(let why):
                     ProblemBanner(text: why) { Task { await check() } }
                 }
-                if let published {
-                    NavigationLink("Other versions") { PublishedVersionsView(newest: published) }
+                if canLookOnline {
+                    Button("Look for a newer release") { Task { await check(online: true) } }
+                }
+                if let online {
+                    NavigationLink("Other versions") { PublishedVersionsView(newest: online) }
                 }
             } header: {
                 Text("Firmware")
@@ -80,8 +105,12 @@ struct MaintenanceView: View {
                 case .restarting:
                     Text("The display goes dark for up to a minute. Lens finds the glasses again by itself.")
                 default:
-                    Text(Relay.current == nil ? "Lens gets io-local from the project's page on GitHub and checks its signature. No Roll Back is needed."
-                        : "The build on your relay is sent straight to the glasses. No Roll Back is needed.")
+                    if canLookOnline {
+                        Text("This version of Lens brings its own io-local. \"Look for a newer release\" asks the project's page on GitHub, which then sees your internet address. Lens checks the signature of what it gets there.")
+                    } else {
+                        Text(Relay.current == nil ? "Lens gets io-local from the project's page on GitHub and checks its signature. No Roll Back is needed."
+                            : "The build on your relay is sent straight to the glasses. No Roll Back is needed.")
+                    }
                 }
             }
 
@@ -94,6 +123,8 @@ struct MaintenanceView: View {
                         Text(["\(Int(progress.fraction * 100))%", BackupRun.remaining(progress.eta)].compactMap { $0 }.joined(separator: ", "))
                     }
                     Button("Stop", role: .cancel) { backup.stop() }
+                case .idle where Relay.current == nil, .failed where Relay.current == nil:
+                    if BrainMode.isPhone { NavigationLink("Backup on this phone") { LensBackupView() } }
                 case .idle, .done, .failed:
                     Button {
                         backup.start(link: link)
@@ -118,6 +149,10 @@ struct MaintenanceView: View {
                     Text(complete
                         ? "The copy is on your computer, in glasses-relay/backup. It holds the glasses' pairing keys, so it stays there."
                         : "Something could not be read. On your computer, run relay/tools/verify-backup.mjs to see what.")
+                case .idle where Relay.current == nil, .failed where Relay.current == nil:
+                    Text(BrainMode.isPhone
+                        ? "A full copy of the storage of the glasses needs your own relay. The backup on this phone can hold the part that only these glasses have. It is also in Settings, under This phone."
+                        : "A copy of the storage of the glasses goes to your own relay. Type its address in Settings first.")
                 default:
                     Text(link.connected
                         ? "Copies what only these glasses have to your computer (their Bluetooth address, calibration and keys in the first couple of minutes, then the boot code and the font) and checks the rest. It only reads: nothing on the glasses is changed. Half an hour to an hour in all; you can keep using the glasses."
@@ -173,6 +208,12 @@ struct MaintenanceView: View {
                 if storageBusy {
                     HStack { ProgressView(); Text("Working on the glasses' storage") }
                 }
+                if storageTaken == false {
+                    Button { confirmStore = true } label: {
+                        Label("Save dashboards and settings on the glasses", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(storageBusy || !link.connected)
+                }
                 Toggle(isOn: Binding(
                     get: { keepsSound },
                     set: { on in
@@ -192,7 +233,13 @@ struct MaintenanceView: View {
                     Text(storageNote).font(.footnote).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Lens asks once, when glasses that never did this first connect, and the glasses remember it. Sound heard while the phone is away is kept on the glasses' own storage, for hours, and fetched when the phone is back; their settings and compass are saved there too. Off means sound heard away from the phone is lost after a few minutes. The storage was the stock firmware's: its saved data is erased the first time this is on, after the glasses have tested one unused block.")
+                Text("Lens asks once, when glasses that never did this first connect, and the glasses remember it. Sound heard while the phone is away is kept on the glasses' own storage, for hours, and fetched when the phone is back; their dashboards, settings and compass are saved there too, and that does not need sound to be kept. Off means sound heard away from the phone is lost after a few minutes. The storage was the stock firmware's: its saved data is erased the first time anything is saved there, after the glasses have tested one block.")
+            }
+            .alert(GlassesStorage.storeTitle, isPresented: $confirmStore) {
+                Button("Yes") { takeStorage() }
+                Button("Not now", role: .cancel) {}
+            } message: {
+                Text(GlassesStorage.storeWords)
             }
             .alert(AreaQuestion.title, isPresented: $confirmArea) {
                 Button("Yes") {
@@ -212,6 +259,7 @@ struct MaintenanceView: View {
             .task(id: link.connected) {
                 guard link.connected else { return }
                 if let keeps = try? await link.keepsSound() { keepsSound = keeps }
+                storageTaken = try? await link.storageStanding().area
             }
 
             Section {
@@ -249,6 +297,81 @@ struct MaintenanceView: View {
             }
 
             Section {
+                if let held {
+                    if let heldSeen { Text(heldSeen.words) }
+                    Text(held.words).foregroundStyle(held.standing == .differs ? .orange : .primary)
+                    if let advice = held.advice {
+                        Text(advice).font(.footnote).foregroundStyle(Theme.dim)
+                    }
+                } else {
+                    Text(heldNote ?? (link.connected ? "Asking the glasses" : "Connect the glasses to see this.")).foregroundStyle(Theme.dim)
+                }
+            } header: {
+                Text("Settings the batteries keep")
+            } footer: {
+                Text("Some chips in the glasses hold their settings, such as how the batteries charge, only while a battery feeds them. The glasses keep a copy and compare it at each start. This page only shows the result: it changes nothing.")
+            }
+            .task(id: link.connected) {
+                (held, heldSeen, heldNote) = (nil, nil, nil)
+                while link.connected, !Task.isCancelled {
+                    do {
+                        let now = try await link.heldRecord()
+                        (held, heldSeen, heldNote) = (now, HeldRecord.seen(now), nil)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        if held == nil { heldNote = error.localizedDescription }
+                        return
+                    }
+                    // The glasses look a minute and a half after their start, and keep a first record after three.
+                    guard held?.standing == .notYet else { return }
+                    try? await Task.sleep(for: .seconds(20))
+                }
+            }
+
+            Section {
+                Toggle("Mark my own voice", isOn: Binding(get: { ownVoice?.on ?? false }, set: { markOwnVoice($0) }))
+                    .disabled(ownVoiceBusy || !link.connected)
+                Text((ownVoice ?? WearerMark.State(on: false, open: false, why: nil)).about)
+                    .font(.footnote).foregroundStyle(ownVoice?.only == true && ownVoice?.on == true ? .orange : Theme.dim)
+                if let words = ownVoiceNote ?? ownVoice?.words {
+                    Text(words).font(.footnote).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Your voice")
+            } footer: {
+                Text("A trial. The glasses keep this switch themselves. What the pickup hears never leaves them, only a mark beside the sound.")
+            }
+            .task(id: link.connected) {
+                ownVoiceNote = nil
+                if !ownVoiceBusy { ownVoice = link.connected ? try? await link.wearerMark() : nil }
+                // A measurement ends by itself in the glasses: shown when it has.
+                while link.connected, !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    guard !Task.isCancelled, !ownVoiceBusy, ownVoice?.only == true, ownVoice?.on == true else { continue }
+                    if let now = try? await link.wearerMark(), !ownVoiceBusy { ownVoice = now }
+                }
+            }
+
+            Section {
+                Toggle("Collect sound in blocks", isOn: Binding(get: { micBlocks?.on ?? false }, set: { collectInBlocks($0) }))
+                    .disabled(micBlocksBusy || !link.connected)
+                Text("Lets the glasses' processor sleep more while they listen.")
+                    .font(.footnote).foregroundStyle(Theme.dim)
+                if let words = micBlocksNote ?? micBlocks?.words {
+                    Text(words).font(.footnote).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Microphone")
+            } footer: {
+                Text("A trial. Off whenever the glasses start.")
+            }
+            .task(id: link.connected) {
+                micBlocksNote = nil
+                if !micBlocksBusy { micBlocks = link.connected ? try? await link.micBlocks() : nil }
+            }
+
+            Section {
                 NavigationLink {
                     FirmwareUpdateView()
                 } label: {
@@ -269,42 +392,35 @@ struct MaintenanceView: View {
             }
 
             Section {
-                ForEach(ExtraMemory.Step.allCases, id: \.self) { step in
-                    if step == .retain {
-                        Picker("Clock off for", selection: $memoryOff) {
-                            ForEach(ExtraMemory.OffTime.allCases, id: \.self) { Text($0.title).tag($0) }
-                        }
-                        .disabled(memoryBusy)
-                    }
-                    Button(step.title) { memoryStep(step) }
-                        .disabled(memoryBusy || !link.connected)
-                    Text(step.explained).font(.footnote).foregroundStyle(Theme.dim)
-                    if let memory, let words = ExtraMemory.words(memory, step) {
-                        Text(words).font(.footnote).foregroundStyle(.secondary)
-                    }
+                Picker("Clock off for", selection: $memoryOff) {
+                    ForEach(ExtraMemory.OffTime.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
-                Button("Check the pattern now") { checkMemoryPattern() }
+                .disabled(memoryBusy)
+                Button(ExtraMemory.title) { runMemory { try await link.testMemory(off: memoryOff) } }
+                    .disabled(memoryBusy || !link.connected || memory?.outcome == .going)
+                Text(ExtraMemory.explained).font(.footnote).foregroundStyle(Theme.dim)
+                if let memory, let words = ExtraMemory.words(memory) {
+                    Text(words).font(.footnote).foregroundStyle(.secondary)
+                }
+                Button("Check the pattern now") { runMemory { try await link.checkMemoryPattern() } }
                     .disabled(memoryBusy || !link.connected || memory?.waiting != true)
-                Button("Let the clock go again") { releaseMemory() }
-                    .disabled(memoryBusy || !link.connected)
-                Text("Ends step 2, as a restart of the glasses does. The Extra memory switch under On the glasses holds the clock by itself.").font(.footnote).foregroundStyle(Theme.dim)
                 if let memoryNote {
                     Text(memoryNote).font(.footnote).foregroundStyle(.orange)
                 }
             } header: {
                 Text("Extra memory")
             } footer: {
-                Text("A test of memory the glasses have and do not use yet. Do the steps in order, by hand; each needs the one before it to have passed since the glasses last started. Step 5 needs only step 3, or the Extra memory switch on and ready. After each step a copy of the glasses' log goes to your relay.")
+                Text("A test of memory the glasses have and do not use yet. It needs the Extra memory switch, under On the glasses, to be on and ready.\(Relay.current == nil ? "" : " After the test a copy of the glasses' log goes to your relay.")")
             }
             .task(id: link.connected) {
                 if !memoryBusy { memory = link.connected ? try? await link.memoryState() : nil }
-                // Step 5 goes on by itself in the glasses: how far it is.
+                // The test goes on by itself in the glasses: how far it is.
                 while link.connected, !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(10))
                     guard !Task.isCancelled, !memoryBusy, memory?.waiting == true else { continue }
                     if let now = try? await link.memoryState(), !memoryBusy {
                         memory = now
-                        if !now.waiting, now.running == nil { try? await link.sendLog() }
+                        if !now.waiting, now.outcome != .going { try? await link.sendLog() }
                     }
                 }
             }
@@ -315,10 +431,10 @@ struct MaintenanceView: View {
                 } label: {
                     Label("Test ship mode (on the charger)", systemImage: "powersleep")
                 }
-                // TODO: enable again, and take the line out, once the firmware that fixes this is on the glasses.
-                .disabled(true)
-                Text("Do not use yet: after this test the displays stayed off. A fix is being made.")
-                    .font(.footnote).foregroundStyle(.orange)
+                .disabled(!ShipMode.mayTest)
+                if !ShipMode.mayTest {
+                    Text(ShipMode.whyNot).font(.footnote).foregroundStyle(.orange)
+                }
                 if let power = ears.status?.power, power & 7168 != 0 {
                     Text(power & 1024 != 0 ? "Refused: the glasses are not on a charger. Nothing was written."
                         : power & 2048 != 0 ? "Both batteries were asked. Take the glasses off the charger: if they go off, ship mode works; put them back on it to start them. If they are still running a minute later the glasses take the setting back out."
@@ -339,22 +455,32 @@ struct MaintenanceView: View {
         .onChange(of: link.firmware) { _, _ in settle() }
     }
 
-    /// Ask the desktop what it has, and compare it with what the glasses say they run.
-    private func check() async {
+    /// GitHub is asked for firmware only at this press, as long as this Lens brings its own.
+    private var canLookOnline: Bool {
+        guard Relay.current == nil, BundledFirmware().present else { return false }
+        switch update {
+        case .checking, .sending, .restarting: return false
+        default: return true
+        }
+    }
+
+    /// Ask the desktop what it has, or look at what came with Lens, and compare it with what the glasses say
+    /// they run. `online`: the wearer pressed "Look for a newer release".
+    private func check(online wanted: Bool = false) async {
+        lookingOnline = wanted
         update = .checking
+        sourceNote = nil
         do {
-            if let relay = Relay.current {
-                offer = try await relay.ioLocalUpdate()
-                published = nil
-            } else {
-                let release = try await PublishedReleases().latest()
-                (offer, published) = (.init(release), release)
-            }
+            var ask: (@Sendable () async throws -> Relay.IoLocalUpdate)?
+            if let relay = Relay.current { ask = { try await relay.ioLocalUpdate() } }
+            let found = try await FirmwareSources().find(relay: ask, online: wanted)
+            (offer, published) = (found.desk ?? found.release.map { .init($0) }, found.release)
+            (online, sourceNote) = (found.online, found.note)
             settle()
         } catch where RelayCall.calledOff(error) {
             // The page was left; coming back asks again.
         } catch {
-            (offer, published) = (nil, nil)
+            (offer, published, online) = (nil, nil, nil)
             update = .failed(message(error))
         }
     }
@@ -371,10 +497,11 @@ struct MaintenanceView: View {
         default:
             guard let published, link.connected else { update = same ? .current : .ready; break }
             // A release is offered only when it is newer; an older one is under "Other versions".
-            switch published.version.standing(on: link.firmware) {
-            case .newer: update = .ready
-            case .current, .older: update = .current
-            case .unknown: update = .checking
+            switch published.verdict(running: link.firmware) {
+            case .offer: update = .ready
+            case .current: update = .current
+            case .ahead(let words): update = .ahead(words)
+            case .wait: update = .checking
             case .notOurs: update = .failed("The glasses run RayNeo's firmware. Use \"Install from the stock firmware\" below.")
             }
         }
@@ -412,6 +539,7 @@ struct MaintenanceView: View {
             do {
                 try await link.keepSound(on)
                 keepsSound = on
+                storageTaken = try? await link.storageStanding().area
                 storageNote = on
                     ? "The glasses now keep what they hear on their own storage while the phone is away."
                     : "The glasses keep no sound on their storage now. Sound heard while the phone is away is lost after a few minutes."
@@ -419,6 +547,19 @@ struct MaintenanceView: View {
                 storageNote = error.localizedDescription
                 if let keeps = try? await link.keepsSound() { keepsSound = keeps }
             }
+        }
+    }
+
+    private func takeStorage() {
+        storageBusy = true
+        storageNote = nil
+        Task {
+            defer { storageBusy = false }
+            do {
+                try await link.takeStorage()
+                storageNote = "The glasses can now save dashboards and settings."
+            } catch { storageNote = error.localizedDescription }
+            storageTaken = try? await link.storageStanding().area
         }
     }
 
@@ -436,7 +577,37 @@ struct MaintenanceView: View {
         }
     }
 
-    private func memoryStep(_ step: ExtraMemory.Step) {
+    private func markOwnVoice(_ on: Bool) {
+        ownVoiceBusy = true
+        ownVoiceNote = nil
+        Task {
+            defer { ownVoiceBusy = false }
+            do {
+                ownVoice = try await link.wearerMark(on: on)
+            } catch {
+                ownVoiceNote = error.localizedDescription
+            }
+        }
+    }
+
+    private func collectInBlocks(_ on: Bool) {
+        micBlocksBusy = true
+        micBlocksNote = nil
+        Task {
+            defer { micBlocksBusy = false }
+            do {
+                micBlocks = try await link.micBlocks(on: on)
+                // The microphone is opened again for it, which takes a second or two.
+                try await Task.sleep(for: .seconds(4))
+                micBlocks = try await link.micBlocks()
+            } catch {
+                micBlocksNote = error.localizedDescription
+            }
+        }
+    }
+
+    /// The memory's test, or the check of its pattern: how it stands after.
+    private func runMemory(_ work: @escaping () async throws -> ExtraMemory.State) {
         memoryBusy = true
         memoryNote = nil
         UIApplication.shared.isIdleTimerDisabled = true
@@ -446,38 +617,11 @@ struct MaintenanceView: View {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
             do {
-                memory = try await link.memoryStep(step, off: memoryOff) { state in
-                    Task { @MainActor in
-                        if memoryBusy { memory = state }
-                    }
-                }
+                memory = try await work()
                 try? await link.sendLog()
             } catch {
                 memoryNote = error.localizedDescription
             }
-        }
-    }
-
-    private func checkMemoryPattern() {
-        memoryBusy = true
-        memoryNote = nil
-        Task {
-            defer { memoryBusy = false }
-            do {
-                memory = try await link.checkMemoryPattern()
-                try? await link.sendLog()
-            } catch {
-                memoryNote = error.localizedDescription
-            }
-        }
-    }
-
-    private func releaseMemory() {
-        memoryBusy = true
-        memoryNote = nil
-        Task {
-            defer { memoryBusy = false }
-            do { memory = try await link.releaseMemory() } catch { memoryNote = error.localizedDescription }
         }
     }
 

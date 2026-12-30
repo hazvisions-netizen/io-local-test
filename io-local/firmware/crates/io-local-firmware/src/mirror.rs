@@ -21,7 +21,7 @@ use io_local_bt::bulk;
 use io_local_bt::rnlink::Business;
 use io_local_display::{Gray4Canvas, MARGIN_LEFT_BYTES, STRIDE};
 use io_local_hal::log_println;
-use io_local_protocol::mirror::{Around, Ask, Mirror, Picture, Why, may_send};
+use io_local_protocol::mirror::{Around, Ask, Frame, Mirror, Picture, Why, may_send};
 
 use crate::events::{FAST_OTA_ACTIVE, OsEvent, SCREEN_ACTIVE_ATOMIC, TEMPLE_OPEN_ATOMIC, post_os_event, snapshot_diag};
 
@@ -44,6 +44,28 @@ static SOUND_FIRST: AtomicU32 = AtomicU32::new(0);
 fn with<R>(work: impl FnOnce(&mut Mirror) -> R) -> R {
     // SAFETY: see `Shared`; no caller calls another from inside.
     work(unsafe { &mut *MIRROR.0.get() })
+}
+
+/// The mirror, and the room for the frame on its way: a part of the update staging buffer that
+/// nothing else uses while no update is received ([`crate::mic_live`] says who has what of it).
+/// `None` while one is, which also ends the mirror: see [`give_up_buffer`].
+fn with_frame<R>(work: impl FnOnce(&mut Mirror, &mut Frame) -> R) -> Option<R> {
+    if FAST_OTA_ACTIVE.load(Relaxed) {
+        return None;
+    }
+    // SAFETY: `FRAME_AT` keeps clear of the microphone's parts and lies within the buffer. An
+    // update's pieces are written by the Bluetooth task, never in the middle of this, and only
+    // while the flag is set. Any bytes make a `Frame`.
+    let frame = unsafe { &mut *crate::staging().0.add(crate::mic_live::FRAME_AT).cast::<Frame>() };
+    Some(with(|mirror| work(mirror, frame)))
+}
+
+/// An update is about to use the staging buffer: the frame on its way is gone, and the mirror ends
+/// here, so that none is sent of which a part is the update's.
+pub fn give_up_buffer() {
+    if on() {
+        end(Why::Update);
+    }
 }
 
 fn now_ms() -> u32 {
@@ -127,13 +149,14 @@ pub fn offer(fb: &Gray4Canvas, drew: bool) -> u32 {
     }
     let from = crate::clock_us_low();
     let took = || crate::clock_us_low().wrapping_sub(from);
-    let made = with(|mirror| {
+    let made = with_frame(|mirror, frame| {
         if drew {
             mirror.drew();
         }
         let picture = Picture { bytes: fb.as_bytes(), first: MARGIN_LEFT_BYTES, stride: STRIDE };
-        mirror.make(now_ms(), picture, || took() >= MAKE_US)
-    });
+        mirror.make(frame, now_ms(), picture, || took() >= MAKE_US)
+    })
+    .unwrap_or(false);
     let us = took();
     if made {
         LONGEST_US.fetch_max(us, Relaxed);
@@ -153,7 +176,7 @@ fn send_pieces() -> bool {
     let mut piece = [0u8; bulk::FRAME_MAX];
     let room = bulk::max_payload().min(bulk::FRAME_MAX);
     loop {
-        let len = with(|mirror| mirror.piece(&mut piece[..room]));
+        let len = with_frame(|mirror, frame| mirror.piece(frame, &mut piece[..room])).unwrap_or(0);
         if len == 0 {
             return false;
         }

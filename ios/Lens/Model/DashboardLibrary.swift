@@ -122,7 +122,8 @@ final class DashboardLibrary {
         guard let brain = Brain.current else { return day }
         async let glance = try? brain.glance()
         async let agents = try? brain.agents()
-        if let glance = await glance {
+        let lists = await DayKeeper.shared.today()
+        if let glance = await glance.map({ lists?.over($0) ?? $0 }) {
             day["todos"] = (glance.todos ?? []).map { ["title": $0.title, "due": ($0.dueShort ?? "").replacingOccurrences(of: "overdue", with: "late"), "late": $0.dueShort?.hasPrefix("overdue") == true] as [String: Any] }
             if let title = glance.nextReminder, !title.isEmpty { day["rem"] = ["title": title] }
             if let card = glance.lastAnswer { day["card"] = card }

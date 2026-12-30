@@ -1,0 +1,9 @@
+• The install needs a package from the network.
+
+  Do you want to approve network access to "registry.npmjs.org"?
+
+› 1. Yes, just this once (y)
+  2. Yes, and allow this host for this conversation (a)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

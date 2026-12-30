@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The log's sentences left out of the image: each line is a code and its values, and the relay
+# has the words (`uart::_coded`). Asked for by build-candidate.sh, with IO_LOCAL_LOG_ID. Without
+# it, and in every other build, the log is plain text.
+log-codes = ["dep:io-local-log-words"]
+
 [dependencies]
+io-local-log-words = { workspace = true, optional = true }
 io-local-pac.workspace = true
 cortex-m.workspace = true
 critical-section.workspace = true

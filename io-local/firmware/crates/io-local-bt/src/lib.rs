@@ -11,12 +11,10 @@ pub mod bulk;
 pub mod dashboard_wire;
 pub mod gatt;
 pub mod hci;
+pub mod link_ends;
 pub mod link_service;
 pub mod link_speed;
-pub mod app_store;
 pub mod radio;
-pub mod radio_probe;
-pub mod radio_trial;
 pub mod radio_watch;
 pub mod rf_init;
 pub mod rnlink;
@@ -32,8 +30,8 @@ pub use gatt::{
 pub use hci::{BtError, BtTransport, H4Packet, H4PacketType, MAX_H4_PACKET_SIZE, TransportStats};
 /// The read-only storage requests carried on `0xF3` kinds 20..=23.
 pub use io_local_storage::backup as store_backup;
-pub use link_service::{COMPASS_MARK_KIND, MEMORY_KIND, RADIO_KIND, RadioAsked};
-pub use link_service::{AUDIO_CONTROL_KIND, AUDIO_READ_KIND, AUDIO_READY_KIND, MIC_CLIP_CHUNK, VPU2_TEST_KIND, VPU_TEST_KIND};
+pub use link_service::{COMPASS_MARK_KIND, MEMORY_KIND, MIC_BLOCKS_KIND, WEARER_KIND};
+pub use link_service::{AUDIO_CONTROL_KIND, AUDIO_READ_KIND, AUDIO_READY_KIND, MIC_CLIP_CHUNK};
 pub use link_service::{
     BleAppCommand, BleAppEvent, DefaultDiagProvider, DiagKind, DiagProvider, LinkOutcome,
     LinkService, Sha256, sha256,

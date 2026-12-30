@@ -10,19 +10,15 @@
 //! was recognised from a clip taken with it as it is found. A journal from an older build that
 //! says the pin was changed is still put back.
 //!
-//! The ten-second test of the bone-conduction microphone (`vpu_test`) opens that pickup in place
-//! of the left microphone, by the same steps: `open_from` with `Source::Vpu`. Two things differ,
-//! as they do in stock: the field of codec word 0xC8 that names the microphone (5, not 0), and
-//! the pads routed, which are that pickup's own (0x46 and 0x47, not 0x42 and 0x43). Those pads
-//! are noted in the journal's second pair, so the same `undo`, and the same putting back after
-//! a reset, covers them.
+//! With the wearer's own voice to be marked (`wearer`), the bone-conduction pickup is opened
+//! beside the left microphone, as stock opens the two (`io_local_hal::mic::two`): it is ADC
+//! channel 1 on pads 0x46 and 0x47, and pad 0x44 is parked as an input with its pull-up. The left
+//! microphone is channel 0 on its own pads, exactly as alone. The three pads are noted in the
+//! journal before any is written, and the same `undo`, and the same putting back after a reset,
+//! covers them. The timer reads two channels; the DMA unit is not tried for them.
 //!
-//! The test that sets the two side by side (`vpu2_test`) opens both: `open_from` with
-//! `Source::Both`. The left microphone is ADC channel 0 on its own pads, exactly as alone; the
-//! pickup is ADC channel 1 on pads 0x46 and 0x47; and pad 0x44 is parked as an input with its
-//! pull-up, as stock parks it when it opens these two together (`io_local_hal::mic::two`).
-//! The pickup's pads and the parked pad are noted in the journal before any is written. The
-//! timer reads the two channels; the DMA reader is not tried for them.
+//! With the switch for collecting in blocks on (`mic_blocks`), the DMA unit is started in place of
+//! the timer, one channel only; what it changes is noted and put back in the same way.
 //!
 //! The steps are in `io_local_hal::mic`; this file is the order they are made in, the real
 //! registers they are made on, and the log. Whatever happens, the way out is through `undo`.
@@ -30,13 +26,15 @@
 use embassy_time::{Duration, Timer};
 use io_local_boot::probe_read32 as word;
 use io_local_hal::log_println;
-use io_local_hal::mic::{self, Bus, Journal, Op, PinBefore, Source, SpiStep, Stopped, ops};
+use io_local_hal::mic::{self, Bus, Journal, Op, PinBefore, SpiStep, Stopped, ops};
+use io_local_hal::mic_blocks::{Plan, plan, stream_back};
 use io_local_hal::mic_dma::{self, Tried, Verdict};
 use io_local_hal::probe::{self, Reg, Word};
 use io_local_hal::time::{delay_us, now_us};
 
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use crate::mic_blocks;
 use crate::mic_clip::{self, Recording};
 
 /// Nothing that changes the chip is done before this long after the start: by then io-local has
@@ -117,9 +115,6 @@ pub struct Report {
     /// Power word, the shared clock word, the reset word, the clock status, the codec's first
     /// word, after everything was put back.
     pub end: [Option<u32>; 5],
-    /// The two-microphone test's gain words (codec 0x084, 0x088, 0x0B4) as read after they
-    /// were put back, if the gain had been put on.
-    pub gain_after: Option<[u32; 3]>,
 }
 
 impl Report {
@@ -135,7 +130,6 @@ impl Report {
             rec: Recording::new(),
             not_undone: 0,
             end: [None; 5],
-            gain_after: None,
         }
     }
 }
@@ -179,38 +173,17 @@ pub fn say(report: &Report) {
 }
 
 /// What this run has changed, kept where the next start can find it.
-struct Changes {
-    journal: Journal,
+pub(crate) struct Changes {
+    pub(crate) journal: Journal,
     /// The codec has had words written and must be stopped and closed.
     codec_touched: bool,
     /// The FIFO's threshold word (0x708) as it read before the cheaper reader's try wrote it.
-    threshold: Option<u32>,
-    /// Two microphones were set up (`Source::Both`): the stop is the one for two channels.
+    pub(crate) threshold: Option<u32>,
+    /// The bone-conduction pickup was set up as well: the stop is the one for two channels.
     two: bool,
-    /// The two-microphone test put stock's gain on both channels: the three codec words as
-    /// they were before, to be put back before anything else is undone.
-    gain: Option<[u32; 3]>,
-    /// Those words as read after they were put back.
-    gain_after: Option<[u32; 3]>,
 }
 
-/// Put stock's 12 dB digital gain on both channels of a microphone opened with
-/// `Source::Both` (`mic::two::gain_on`: the gain field of codec words 0x084 and 0x088, and
-/// their latch bits in 0x0B4). Only the two-microphone test calls this, once its first
-/// second is measured. The words as they were are kept with the rest of what was changed,
-/// and `undo` puts them back first, on every way out. Returns the words before and now;
-/// `None`, with nothing written, if this is not that opening or a word does not answer.
-pub fn gain_on(open: &mut Open) -> Option<([u32; 3], [u32; 3])> {
-    if !open.changes.two || open.changes.gain.is_some() {
-        return None;
-    }
-    let (before, during) = mic::two::gain_on(&mut Registers)?;
-    open.changes.gain = Some(before);
-    Some((before, during))
-}
-
-
-/// The pad parked while two microphones are open, put back as it was found.
+/// The pad parked while two microphones are open, put back as its note says it was.
 fn park_back(packed: u8) {
     let (function, pulls) = mic::park_unpack(packed);
     probe::pad_set(mic::PARKED_PAD, function, pulls);
@@ -231,7 +204,7 @@ fn pads2_back(clock_pad: u8, packed: u16) {
 }
 
 impl Changes {
-    fn keep(&self) {
+    pub(crate) fn keep(&self) {
         probe::journal_write(&self.journal);
     }
 
@@ -300,7 +273,7 @@ fn steps(name: &'static str, list: &[Op]) -> Result<u32, (&'static str, Stopped)
 
 /// Set up and start, with the reader running. Returns whether sound is being read; whatever
 /// `changes` says has been changed either way, and `undo` follows.
-async fn setup(r: &mut Report, changes: &mut Changes, source: Source) -> bool {
+async fn setup(r: &mut Report, changes: &mut Changes, two: bool) -> bool {
     // Stock's order: the clock bit in the analog chip, the gate (open already), the codec, the
     // supply, the start.
     if !changes.spi_on(mic::CRYSTAL_CLOCK_ON) {
@@ -308,12 +281,19 @@ async fn setup(r: &mut Report, changes: &mut Changes, source: Source) -> bool {
         return false;
     }
 
+    if two {
+        // With both open stock also routes the pickup's two pads and parks pad 0x44. Noted before
+        // the codec's first word for two channels, so that a reset from here on is known to have
+        // come with the pickup (`pickup_was_open`).
+        changes.journal.pads2 = Some((mic::VPU_CLOCK_PAD, pads_now(mic::VPU_CLOCK_PAD)));
+        changes.journal.park = Some(mic::park_pack(probe::pad_function(mic::PARKED_PAD), probe::pad_pulls(mic::PARKED_PAD)));
+        changes.keep();
+    }
     changes.codec_touched = true;
+    changes.two = two;
     let mut written = 0u32;
-    // The setup is stock's list with the microphone named in its one field (`mic::setup_for`).
-    let done = steps("open", ops::OPEN).and_then(|opened| {
-        mic::setup_for(&mut Registers, source).map(|set_up| opened + set_up).map_err(|stopped| ("setup", stopped))
-    });
+    let list = if two { mic::two::SETUP } else { ops::SETUP };
+    let done = steps("open", ops::OPEN).and_then(|opened| steps("setup", list).map(|set_up| opened + set_up));
     match done {
         Ok(n) => written += n,
         Err(stopped) => {
@@ -340,29 +320,18 @@ async fn setup(r: &mut Report, changes: &mut Changes, source: Source) -> bool {
     }
 
     // The two pads: clock out, data in, no pulls, as stock sets them for this microphone.
-    // The left microphone's are noted in the journal's first pair, the bone-conduction
-    // pickup's in its second; `undo` puts either back.
-    let clock_pad = source.clock_pad();
-    let before = pads_now(clock_pad);
-    match source {
-        Source::Left | Source::Both => changes.journal.pads = Some(before),
-        Source::Vpu => changes.journal.pads2 = Some((clock_pad, before)),
-    }
-    if source == Source::Both {
-        // With both open stock also routes the bone-conduction pickup's two pads and parks
-        // pad 0x44 as an input with its pull-up. All three are noted before any is written.
-        changes.journal.pads2 = Some((mic::VPU_CLOCK_PAD, pads_now(mic::VPU_CLOCK_PAD)));
-        changes.journal.park = Some(mic::park_pack(probe::pad_function(mic::PARKED_PAD), probe::pad_pulls(mic::PARKED_PAD)));
-    }
+    // Noted in the journal before either is written; `undo` puts them back.
+    let before = pads_now(mic::PDM_CLOCK_PAD);
+    changes.journal.pads = Some(before);
     changes.keep();
-    probe::pad_set(clock_pad, mic::PDM_PAD_FUNCTION, (false, false));
-    if source == Source::Both {
+    probe::pad_set(mic::PDM_CLOCK_PAD, mic::PDM_PAD_FUNCTION, (false, false));
+    if two {
         // Stock's order: 42, 44, 46, then the data pads 43 and 47.
         probe::pad_set(mic::PARKED_PAD, 0, (true, false));
         probe::pad_set(mic::VPU_CLOCK_PAD, mic::PDM_PAD_FUNCTION, (false, false));
     }
-    probe::pad_set(clock_pad + 1, mic::PDM_PAD_FUNCTION, (false, false));
-    if source == Source::Both {
+    probe::pad_set(mic::PDM_DATA_PAD, mic::PDM_PAD_FUNCTION, (false, false));
+    if two {
         probe::pad_set(mic::VPU_CLOCK_PAD + 1, mic::PDM_PAD_FUNCTION, (false, false));
         log_println!(
             "[MIC] cap pads 44={:X} pull-up {}, 46={:X} 47={:X}",
@@ -375,38 +344,36 @@ async fn setup(r: &mut Report, changes: &mut Changes, source: Source) -> bool {
     let (was_clock, was_data, _) = mic::pads_unpack(before);
     log_println!(
         "[MIC] cap pads {:02X} {:X}->{:X}, {:02X} {:X}->{:X}",
-        clock_pad,
+        mic::PDM_CLOCK_PAD,
         was_clock,
-        probe::pad_function(clock_pad),
-        clock_pad + 1,
+        probe::pad_function(mic::PDM_CLOCK_PAD),
+        mic::PDM_DATA_PAD,
         was_data,
-        probe::pad_function(clock_pad + 1)
+        probe::pad_function(mic::PDM_DATA_PAD)
     );
     // The reader is started before the stream, so that the FIFO is never left to fill.
-    if source == Source::Both {
-        // Two channels are read by the timer only: the DMA reader is not tried, and its note
-        // of what it found is left as it is.
-        changes.two = true;
-        let reading = mic_clip::begin_stream_two(&mut r.rec);
-        match steps("start", mic::two::START_B) {
-            Ok(n) => written += n,
-            Err(stopped) => {
-                r.setup = Err(stopped);
-                mic_clip::end();
-                return false;
+    match plan(mic_blocks::wanted(), two) {
+        Plan::AsEver => {}
+        Plan::TimerForTwo => mic_blocks::not_for_two(),
+        Plan::Blocks => {
+            if mic_blocks::start(&mut r.rec, changes).await {
+                r.setup = Ok(written);
+                log_println!("[MIC] cap cfg ok, {} words, then the start with DMA in blocks", written);
+                return true;
             }
         }
-        r.setup = Ok(written);
-        log_println!("[MIC] cap cfg ok, {} words, two channels", written);
-        return reading;
     }
-    if dma_try(r, changes).await {
+    if !two && dma_try(r, changes).await {
         r.setup = Ok(written);
         log_println!("[MIC] cap cfg ok, {} words, then the start with DMA", written);
         return true;
     }
-    let reading = mic_clip::begin_stream(&mut r.rec);
-    match steps("start", ops::START_B) {
+    let (reading, start) = if two {
+        (mic_clip::begin_stream_two(&mut r.rec), mic::two::START_B)
+    } else {
+        (mic_clip::begin_stream(&mut r.rec), ops::START_B)
+    };
+    match steps("start", start) {
         Ok(n) => written += n,
         Err(stopped) => {
             r.setup = Err(stopped);
@@ -485,18 +452,7 @@ async fn dma_try(r: &mut Report, changes: &mut Changes) -> bool {
         // starts it whole: stock's stop of the stream (`STOP_A`'s first four steps), the
         // threshold, the FIFO emptied, the master off; then the channel stopped and given back
         // and the unit as it was found.
-        let back = [
-            Op::M(0x700, 0x0000_01FF, 0),
-            Op::M(0x700, 0x0010_0000, 0),
-            Op::M(0x780, 0x0000_0001, 0),
-            Op::M(0x7B0, 0x01FE_0001, 0),
-            Op::M(0x708, 0x0000_000F, threshold & 0xF),
-            Op::M(0x704, 0, 0x0000_00FF),
-            Op::Us(2),
-            Op::M(0x704, 0x0000_00FF, 0),
-            Op::M(0x080, 0x0000_0001, 0),
-        ];
-        let _ = steps("stop", &back);
+        let _ = steps("stop", &stream_back(threshold));
         mic_dma::stop(&mut Registers, stage.channel);
         mic_dma::close(&mut Registers, &found);
     }
@@ -552,14 +508,6 @@ fn say_supply_pin(when: &str, was: Option<(mic::PinBefore, bool)>) {
 async fn undo(changes: &mut Changes) -> u32 {
     mic::supply_hold(false);
     let mut failed = 0u32;
-    if let Some(before) = changes.gain.take() {
-        // The test's gain: back to the words as they were found, while the codec still runs.
-        changes.gain_after = mic::two::gain_back(&mut Registers, &before);
-        if changes.gain_after != Some(before) {
-            log_println!("[MIC] cap undo: the gain words did not go back as they were");
-            failed += 1;
-        }
-    }
     let stop = |name: &'static str, list: &[Op]| -> u32 {
         match steps(name, list) {
             Ok(_) => 0,
@@ -569,6 +517,15 @@ async fn undo(changes: &mut Changes) -> u32 {
             }
         }
     };
+    if changes.journal.blocks {
+        // The unit first, while what it reads is still there.
+        if mic_blocks::put_back() {
+            changes.journal.blocks = false;
+            changes.keep();
+        } else {
+            failed += 1;
+        }
+    }
     if let Some(threshold) = changes.threshold.take() {
         // The cheaper reader's try wrote the FIFO's threshold: back to what it read.
         failed += stop("stop", &[Op::M(0x708, 0xF, threshold & 0xF)]);
@@ -580,8 +537,7 @@ async fn undo(changes: &mut Changes) -> u32 {
     if let Some(before) = changes.journal.pads.take() {
         pads_back(before);
     }
-    // The bone-conduction pickup's pads, after its test (or from a journal an older build
-    // left, whose two-microphone test changed a second pair as well).
+    // The bone-conduction pickup's pads and the parked one, if it was open too.
     if let Some((clock_pad, before)) = changes.journal.pads2.take() {
         pads2_back(clock_pad, before);
     }
@@ -648,7 +604,8 @@ pub struct Open {
     changes: Changes,
 }
 
-/// Open the microphone and start reading it. `None`, with everything put back and the reason
+/// Open the microphone, with the bone-conduction pickup beside it (`two`) or alone, and start
+/// reading. `None`, with everything put back and the reason
 /// in `report` and the log, if it could not be.
 ///
 /// The opening is the one that has worked on the glasses, write for write: the codec's own power
@@ -656,13 +613,7 @@ pub struct Open {
 /// written belongs to the codec alone; the crystal is the only clock it needs. A note that
 /// survives a reset is written before the first change, so that what a reset cuts short is put
 /// back on the next start.
-pub async fn open(report: &mut Report) -> Option<Open> {
-    open_from(report, Source::Left).await
-}
-
-/// `open`, for the microphone named. Only the bone-conduction test asks for another than the
-/// left one, and it closes it again within seconds.
-pub async fn open_from(report: &mut Report, source: Source) -> Option<Open> {
+pub async fn open(report: &mut Report, two: bool) -> Option<Open> {
     const PSC_CODEC: u32 = 0x4008_506C;
     const PSC_SYNC: u32 = 0x4008_5000;
     const AON_58: u32 = 0x4008_0058;
@@ -693,7 +644,7 @@ pub async fn open_from(report: &mut Report, source: Source) -> Option<Open> {
 
     // From here things are changed: say so where a reset cannot lose it, before the first write.
     probe::marker_write(probe::MARKER_CAPTURING);
-    let mut changes = Changes { journal: Journal { gate: true, ..Journal::default() }, codec_touched: false, threshold: None, two: false, gain: None, gain_after: None };
+    let mut changes = Changes { journal: Journal { gate: true, blocks: mic_blocks::owed(), ..Journal::default() }, codec_touched: false, threshold: None, two: false };
     changes.keep();
     log_println!("[MIC] waking the codec side: power, clock, then reset");
     // SAFETY (all the writes below): each word was read above without a fault, and these are the
@@ -776,7 +727,7 @@ pub async fn open_from(report: &mut Report, source: Source) -> Option<Open> {
         report.stop = Some("not tried: not the PMU these steps were read out for");
         false
     } else {
-        setup(report, &mut changes, source).await
+        setup(report, &mut changes, two).await
     };
     let open = Open { changes };
     if reading {
@@ -794,7 +745,6 @@ pub async fn close(report: &mut Report, mut open: Open) {
     report.codec = CODEC_WORDS.map(|offset| word(mic::CODEC + offset));
     report.spi = [probe::spi_reg(0, 0x3B).0, probe::spi_reg(0, 0x39).0, probe::spi_reg(1, 0x06).0];
     report.not_undone += undo(&mut open.changes).await;
-    report.gain_after = open.changes.gain_after;
 
     Timer::after(Duration::from_millis(5)).await;
     report.end = [
@@ -814,6 +764,16 @@ pub fn recovery_due() -> bool {
     matches!(probe::journal_read(), Some(journal) if !journal.is_empty() && journal.tries < mic::PUT_BACK_TRIES)
 }
 
+/// Whether that capture had the bone-conduction pickup open as well.
+pub fn pickup_was_open() -> bool {
+    matches!(probe::journal_read(), Some(journal) if journal.pads2.is_some())
+}
+
+/// Whether that capture was collecting its sound in blocks.
+pub fn blocks_were_on() -> bool {
+    matches!(probe::journal_read(), Some(journal) if journal.blocks)
+}
+
 /// A capture on an earlier start was cut short by a reset. Put back what its journal says it
 /// had changed: the PMU and analog registers to the bits they had, the pads, the regulator's
 /// pin, and the codec's power. Only undoes; reads each register before writing it. Tried on at
@@ -831,7 +791,7 @@ pub async fn recover() {
     probe::journal_write(&journal);
     log_println!("[MIC] cap recover: putting back what the capture cut short had changed (try {})", journal.tries);
     // The codec's words went with the reset or go with its power; only the outside is put back.
-    let mut changes = Changes { journal, codec_touched: false, threshold: None, two: false, gain: None, gain_after: None };
+    let mut changes = Changes { journal, codec_touched: false, threshold: None, two: false };
     let failed = undo(&mut changes).await;
     log_println!(
         "[MIC] cap recover: done, {} not put back; psc6C={} aonCC={}",

@@ -698,9 +698,11 @@ fn sound_an_older_firmware_left_in_the_four_blocks_is_unloaded_before_they_are_t
 #[test]
 fn the_store_writes_once_the_area_was_taken_whether_or_not_sound_is_still_kept() {
     // Never taken (a new pair, stock's filesystem still there): nothing may be written.
-    assert!(!may_write(false, false));
+    assert!(!may_write(false, false, false));
     // Sound kept now; or kept once, the store begun then, and sound-keeping switched off since.
-    assert!(may_write(true, false) && may_write(true, true) && may_write(false, true));
+    assert!(may_write(true, false, false) && may_write(false, false, true));
+    // The area taken for dashboards or settings alone, sound never kept.
+    assert!(may_write(false, true, false));
 }
 
 #[test]
@@ -766,4 +768,29 @@ fn sound_kept_before_a_power_reset_is_found_locked_and_goes_on_by_itself_unlocke
     let mut log = start(&mut chip);
     assert!(log.kept());
     log.append(&mut chip, &[0xA5; PAGE]).unwrap();
+}
+
+/// "There are agents to show" was the sixteenth key, and is kept, as the marks are, with every other key in use.
+#[test]
+fn the_agents_key_is_kept_with_every_other_key_in_use() {
+    let mut chip = Chip::new();
+    let mut log = mounted(&mut chip);
+    assert_eq!(get(&mut log, &mut chip, key::AGENTS), None, "never told");
+    let others = || (1..=MAX_KEYS as u16).filter(|&other| other != key::AGENTS && other != key::MARKS);
+    let marks = [0xA5; 62];
+    put(&mut log, &mut chip, ALL, key::MARKS, &marks).unwrap();
+    for other in others() {
+        put(&mut log, &mut chip, ALL, other, &[other as u8]).unwrap();
+    }
+    // Changed so often that the block is full and all of them go to the next.
+    for n in 0..81u8 {
+        put(&mut log, &mut chip, ALL, key::AGENTS, &[n % 2 ^ 1]).unwrap();
+    }
+    assert!(!chip.erased.is_empty());
+    let mut log = mounted(&mut chip);
+    assert_eq!(get(&mut log, &mut chip, key::AGENTS), Some(vec![1]));
+    assert_eq!(get(&mut log, &mut chip, key::MARKS), Some(marks.to_vec()));
+    for other in others() {
+        assert_eq!(get(&mut log, &mut chip, other), Some(vec![other as u8]));
+    }
 }

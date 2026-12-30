@@ -22,7 +22,7 @@ struct OwnSettings: Sendable, Equatable {
         case off, ready
         /// Not checked yet, or let go for the time being.
         case notNow
-        /// Step 5 of Maintenance has its pattern in it.
+        /// The test in Maintenance has its pattern in it.
         case testing
         /// The glasses switched it off: the check at an earlier start never ended.
         case cutShort
@@ -41,7 +41,7 @@ struct OwnSettings: Sendable, Equatable {
         }
     }
 
-    /// `Why` in the firmware's `psram_trial.rs`, in its order.
+    /// `Why` in the firmware's `psram_trial.rs`, by its number. Held, pllon and unseen are no longer said.
     private static let whys = [
         "early", "latch", "update", "folded", "battery", "warm", "busy", "order", "held", "nothold", "silent", "unclocked", "setup",
         "plloff", "pllon", "unseen", "word", "nomark",
@@ -52,10 +52,14 @@ struct OwnSettings: Sendable, Equatable {
         switch memory {
         case .off: nil
         case .ready: "Ready: checked since the glasses started."
-        case .notNow: "Not ready now. The glasses check it once, 75 seconds or more after they start, with a battery of 20% or more. They let it go while they are folded, resting, updating, too hot or cold, or below 10%."
+        case .notNow: "Not ready now. You do not have to do anything. The glasses check it once, 75 seconds or more after they start, with a battery of 20% or more. They let it go while they are folded, resting, updating, too hot or cold, or below 10%."
         case .testing: "In use by the test in Maintenance. Ready again once its pattern has been read back."
-        case .cutShort: "Off: the last check did not finish, so the glasses switched it off. Turn it on to try once more."
-        case .notAvailable(let why): "Not available until the glasses next start. " + ExtraMemory.refusal(why)
+        case .cutShort: "Off: the glasses stopped or were restarted while they tried it, so they switched it off. They leave it off. Turn it on to try once more."
+        // A restart would start RayNeo's firmware.
+        case .notAvailable("latch"): "Not in use. Do not restart the glasses: they would start RayNeo's firmware. Read their log in Maintenance; its line that begins [BOOT] start io-local says more."
+        // A restart changes nothing.
+        case .notAvailable("nomark"): "Not in use. The glasses must save a note on their storage first, and could not. A restart does not help. See The glasses' storage in Maintenance."
+        case .notAvailable(let why): "Not in use. " + ExtraMemory.refusal(why) + " You do not have to do anything: everything else works without it, and the glasses try again when they next start."
         }
     }
 

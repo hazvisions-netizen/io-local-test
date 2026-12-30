@@ -7,7 +7,6 @@ use std::path::PathBuf;
 
 use heapless::{String as HString, Vec as HVec};
 use io_local_app_music::compute_line_sweep_progress;
-use io_local_app_reader::ReaderMode;
 use io_local_app_sdk::AppId;
 use io_local_app_hub::MenuTarget;
 use io_local_app_settings::SettingRow;
@@ -203,12 +202,13 @@ fn wake_hub_crown_opens_all_three_apps() {
     assert_eq!(shell.active_app(), AppId::Hub);
     warmup_frames(&mut shell, &mut apps, &backend, 25, FRAME_DT_S);
 
-    // The app menu's row: 0=Dashboard, 1..=4 the dashboard's views, 5=Navigation, 6=Reader,
-    // 7=Settings. (It was a constellation round a clock: 1=Nav, 2=Dashboard, 3=Reader.)
+    // Steps of the crown from the Dashboard, where the app menu opens, back to the apps on its
+    // left: -1=Settings, -2=Teleprompter, -3=Apps, -4=Navigation.
     let targets = [
-        (5i16, AppId::Nav),
+        (-4i16, AppId::Nav),
+        (-2i16, AppId::Prompter),
         (0i16, AppId::Dashboard),
-        (6i16, AppId::Reader),
+        (-1i16, AppId::Settings),
     ];
 
     for (steps, expected_app) in targets {
@@ -410,13 +410,13 @@ fn soft_backend_radial_dim_edge_fade_and_text_sweep_primitives() {
 }
 
 #[test]
-fn all_fifteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
+fn all_fourteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
     let mut backend = SoftBackend::new();
     let out_dir: PathBuf = std::env::temp_dir().join("rayneo_io_local_desktop_sim_test_frames");
     let _ = std::fs::remove_dir_all(&out_dir);
 
     let reports = dump_all_scenes(&mut backend, &out_dir, 1).expect("dump_all_scenes failed");
-    assert_eq!(reports.len(), 15, "expected 12 screens + 3 animation filmstrips");
+    assert_eq!(reports.len(), 14, "expected 11 screens + 3 animation filmstrips");
 
     for rep in &reports {
         assert!(
@@ -444,7 +444,7 @@ fn all_fifteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
     }
 
     // Verify 12_nav_3d_stereo_lr.png exact binocular stereo dimensions & disparity
-    let stereo = &reports[11];
+    let stereo = &reports[10];
     assert_eq!(stereo.name, "12_nav_3d_stereo_lr.png");
     assert_eq!((stereo.width, stereo.height), (1080, 220));
     let diff = stereo.stereo_diff_pixels.expect("stereo diff must be measured");
@@ -459,7 +459,7 @@ fn all_fifteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
         "14_anim_music_sweep.png",
         "15_anim_charge_ring.png",
     ];
-    for (rep, expected_name) in reports[12..15].iter().zip(expected_filmstrips.iter()) {
+    for (rep, expected_name) in reports[11..14].iter().zip(expected_filmstrips.iter()) {
         assert_eq!(rep.name, *expected_name);
         assert_eq!(
             (rep.width, rep.height),
@@ -483,7 +483,7 @@ fn all_fifteen_dumped_screens_and_filmstrips_are_valid_non_empty_pngs() {
 fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
     let backend = SoftBackend::new();
 
-    // 1. The app menu at rest on its first item
+    // 1. The app menu at rest on the Dashboard, where it opens
     {
         let (mut shell, mut apps) = make_clock_seeded_os();
         shell.wake_to_active(&mut apps);
@@ -492,12 +492,12 @@ fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
         assert!(shell.should_power_display());
     }
 
-    // 2. The app menu after steps of the crown (five of them: Navigation)
+    // 2. The app menu after steps of the crown (four back, to the left end of the row: Navigation)
     {
         let (mut shell, mut apps) = make_clock_seeded_os();
         shell.wake_to_active(&mut apps);
         warmup_frames(&mut shell, &mut apps, &backend, 30, FRAME_DT_S);
-        shell.handle_input(ShellInput::CrownRotate(5), &mut apps);
+        shell.handle_input(ShellInput::CrownRotate(-4), &mut apps);
         assert_eq!(apps.hub.focused(), MenuTarget::App(AppId::Nav));
         assert_converges_to_zero_redraw("Hub focused", &mut shell, &mut apps, &backend, 120);
         assert!(shell.should_power_display());
@@ -643,60 +643,6 @@ fn universal_zero_redraw_convergence_across_all_eleven_static_screens() {
         );
     }
 
-    // 9. Paused Reader (AutoRollSpeed toggled paused + PitchFollow inside deadzone)
-    {
-        let (mut shell, mut apps) = make_clock_seeded_os();
-        shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartReader), &mut apps);
-        assert_eq!(shell.active_app(), AppId::Reader);
-        // PitchFollow inside comfortable deadzone converges cleanly.
-        assert_converges_to_zero_redraw(
-            "Reader PitchFollow idle",
-            &mut shell,
-            &mut apps,
-            &backend,
-            90,
-        );
-
-        // Switch to AutoRollSpeed (`CrownShortPress`) and pause (`TempleTap`).
-        shell.handle_input(ShellInput::CrownShortPress, &mut apps);
-        assert_eq!(apps.reader.mode(), ReaderMode::AutoRollSpeed);
-        shell.handle_input(ShellInput::TempleTap, &mut apps);
-        assert!(apps.reader.is_paused());
-        assert_converges_to_zero_redraw(
-            "Paused Reader",
-            &mut shell,
-            &mut apps,
-            &backend,
-            300,
-        );
-    }
-
-    // 10. EOF Reader (AutoRollSpeed UNPAUSED clamped cleanly at bottom of passage!)
-    {
-        let (mut shell, mut apps) = make_clock_seeded_os();
-        shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartReader), &mut apps);
-        warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-        // Switch to unpaused AutoRollSpeed and scroll straight to EOF via crown detents.
-        shell.handle_input(ShellInput::CrownShortPress, &mut apps);
-        assert_eq!(apps.reader.mode(), ReaderMode::AutoRollSpeed);
-        assert!(!apps.reader.is_paused());
-        shell.handle_input(ShellInput::CrownRotate(200), &mut apps);
-        assert_converges_to_zero_redraw(
-            "EOF Reader",
-            &mut shell,
-            &mut apps,
-            &backend,
-            320,
-        );
-        assert!(
-            (apps.reader.scroll_y() - apps.reader.max_scroll_y()).abs() < 0.25,
-            "EOF Reader must be clamped at max_scroll_y ({} vs {})",
-            apps.reader.scroll_y(),
-            apps.reader.max_scroll_y()
-        );
-        assert!(!apps.reader.is_paused());
-    }
-
     // 11. Quick Panel idle (open, pointer settled)
     {
         let (mut shell, mut apps) = make_clock_seeded_os();
@@ -800,17 +746,6 @@ fn unconditional_shake_sleep_from_every_os_state_clears_handoff_and_powers_off()
         assert_eq!(shell.active_app(), AppId::Music);
         assert!(shell.system().handoff_active);
         verify_shake_sleeps("Music", &mut shell, &mut apps, true);
-    }
-
-    // 4. Reader (with handoff_active = true & active AutoRollSpeed)
-    {
-        let (mut shell, mut apps) = make_clock_seeded_os();
-        shell.on_system_message(SystemMessage::HandoffCmd(HandoffCmd::StartReader), &mut apps);
-        shell.handle_input(ShellInput::CrownShortPress, &mut apps);
-        warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
-        assert_eq!(shell.active_app(), AppId::Reader);
-        assert!(shell.system().handoff_active);
-        verify_shake_sleeps("Reader", &mut shell, &mut apps, true);
     }
 
     // 5. Settings
@@ -921,7 +856,7 @@ fn bidirectional_local_settings_sync_emits_without_echo_loop() {
     let backend = SoftBackend::new();
     let (mut shell, mut apps) = make_clock_seeded_os();
 
-    // Open real SettingsApp from Hub (`CrownRotate(4)` + `CrownShortPress`).
+    // Open the real SettingsApp over the menu.
     shell.wake_to_active(&mut apps);
     warmup_frames(&mut shell, &mut apps, &backend, 24, FRAME_DT_S);
     shell.open_settings(&mut apps);
@@ -1297,9 +1232,9 @@ fn live_server_clock_gating_converges_to_zero_redraw_and_wakes_on_crown_rotate()
     }
     assert!(last_skip_pct > 5.0);
 
-    // Inject crown_rotate(+5): immediately wakes rendering (X-Rendered: 1) and chooses
-    // Navigation, the sixth item of the menu.
-    let inp = sim.handle_http_request("POST", "/api/input?kind=crown_rotate&v1=5");
+    // Inject crown_rotate(-4): immediately wakes rendering (X-Rendered: 1) and chooses
+    // Navigation, at the left end of the menu.
+    let inp = sim.handle_http_request("POST", "/api/input?kind=crown_rotate&v1=-4");
     assert_eq!(inp.status_code, 200);
     assert_eq!(sim.apps().hub.focused(), MenuTarget::App(AppId::Nav));
 
@@ -1321,7 +1256,7 @@ fn live_server_clock_gating_converges_to_zero_redraw_and_wakes_on_crown_rotate()
 }
 
 #[test]
-fn live_server_shake_sleep_wake_toast_handoff_music_nav_stereo_reader_settings() {
+fn live_server_shake_sleep_wake_toast_handoff_music_nav_stereo_settings() {
     let mut sim = crate::LiveSimulator::new(SoftBackend::new());
 
     // 1. ShakeSleep -> Off -> exit settles -> Display-On: 0 & zero-redraw.
@@ -1405,22 +1340,6 @@ fn live_server_shake_sleep_wake_toast_handoff_music_nav_stereo_reader_settings()
     assert!(
         stereo_diff > 500,
         "Stereo L/R frame must show true binocular disparity (diff={stereo_diff})"
-    );
-
-    // 6. Handoff Reader + IMU downward pitch scrolls text smoothly!
-    let hr = sim.handle_http_request("POST", "/api/input?kind=handoff_reader");
-    assert_eq!(hr.status_code, 200);
-    assert_eq!(hr.header("X-App"), Some("Reader"));
-    let _ = sim.handle_http_request("POST", "/api/input?kind=imu&v1=0&v2=0&v3=0");
-    let _ = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
-    let _ = sim.handle_http_request("POST", "/api/input?kind=imu&v1=0&v2=-14&v3=0");
-    for _ in 0..25 {
-        let _ = sim.handle_http_request("GET", "/api/frame?dt_ms=16.67&stereo=0");
-    }
-    assert!(
-        sim.apps().reader.scroll_y() > 5.0,
-        "Reader PitchFollow must scroll downward when pitched to -14 deg (scroll_y={})",
-        sim.apps().reader.scroll_y()
     );
 
     // 7. Open Settings + Double-click Quick Panel + Hold 0.85s exit + Reset.
@@ -1543,7 +1462,7 @@ fn the_glasses_start_and_wake_on_the_resting_dashboard_whatever_was_open() {
     shell.set_home(AppId::Dashboard, &mut apps);
     assert_eq!((shell.active_app(), apps.dashboard().view()), (AppId::Dashboard, View::Glance));
 
-    // One press is the app menu; its second item is the to-dos.
+    // One press is the app menu; one step on from where it opens is the to-dos.
     let settle = |shell: &mut IoLocalShell, apps: &mut IoLocalAppSet| {
         for _ in 0..30 {
             shell.tick(1.0 / 60.0, apps);
@@ -1654,7 +1573,7 @@ fn quick_turn(shell: &mut IoLocalShell, apps: &mut IoLocalAppSet, way: i8, click
 
 #[test]
 fn a_quick_turn_never_leaves_the_app_that_is_open() {
-    for app in [AppId::Dashboard, AppId::Settings, AppId::Hosted, AppId::Reader, AppId::Nav] {
+    for app in [AppId::Dashboard, AppId::Settings, AppId::Hosted, AppId::Nav, AppId::Prompter] {
         for way in [-1i8, 1] {
             let mut apps = IoLocalAppSet::new();
             let mut shell = IoLocalShell::new_active(&mut apps);
@@ -1728,7 +1647,7 @@ mod hosted_apps {
             let n = w.finish();
             self.say(frame_part(&buf[..n], session, rev, 0).unwrap());
         }
-        /// The menu, its item before the last, the first app, and that app drawing.
+        /// The menu, Apps, the first app, and that app drawing.
         fn open() -> Self {
             let mut apps = IoLocalAppSet::new();
             let mut shell = IoLocalShell::new_active(&mut apps);
@@ -1736,7 +1655,7 @@ mod hosted_apps {
             let mut rig = Self { shell, apps };
             rig.say(HostedMessage::Catalog([HostedApp { id: 5, icon: 0, name: "One".try_into().unwrap() }].into_iter().collect()));
             rig.input(ShellInput::CrownShortPress);
-            rig.input(ShellInput::CrownRotate(-2));
+            rig.input(ShellInput::CrownRotate(-3));
             rig.rest(0.5);
             rig.input(ShellInput::CrownShortPress);
             assert_eq!(rig.shell.active_app(), AppId::Hosted);

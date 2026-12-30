@@ -131,8 +131,12 @@ actor DashboardDesk: DashboardGlasses {
     /// Counts the ends, so that a preview still on its way when the page closed is taken back.
     private var ends = 0
 
-    init(session: GlassesSession, keepalive: Duration = .seconds(20)) {
+    /// Whether the wearer lets the glasses store things (`GlassesStorage.prepare`).
+    private let agreed: @Sendable () -> Bool
+
+    init(session: GlassesSession, keepalive: Duration = .seconds(20), agreed: @escaping @Sendable () -> Bool = { GlassesStorage.mayStore() }) {
         self.session = session
+        self.agreed = agreed
         self.keepalive = keepalive
     }
 
@@ -186,12 +190,12 @@ actor DashboardDesk: DashboardGlasses {
     /// Keep it in a slot, and wait until the glasses have read it back. In the first 75 seconds
     /// after they start they write nothing, so that can take over a minute.
     func store(_ layout: Data, in slot: Int, progress: @Sendable (Double) -> Void = { _ in }) async throws {
+        try await GlassesStorage.prepare(session, agreed: agreed())
         try await hand(layout, .store, slot) { progress($0 * 0.7) }
         let state = try await settled(slot)
         guard !state.storeFailed, state.slot(slot)?.crc == HostedZip.crc32([UInt8](layout)) else {
-            throw DashboardFiles.Problem(words: state.oldSound
-                ? "The glasses still have sound in the place where dashboards go. Let Lens fetch it, then try again."
-                : "The glasses could not store it. They can only once sound has been kept on them: see Maintenance.")
+            if state.oldSound { throw DashboardFiles.Problem(words: "The glasses still have sound in the place where dashboards go. Let Lens fetch it, then try again.") }
+            throw await GlassesStorage.notStored(session)
         }
         progress(1)
     }

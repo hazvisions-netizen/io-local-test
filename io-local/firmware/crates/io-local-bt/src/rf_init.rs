@@ -19,7 +19,6 @@ use io_local_hal::time::delay_ms;
 use io_local_pac::{modify32, write32};
 
 use crate::hci::{BtError, BtTransport};
-use crate::radio_trial::{self, Choice, ControllerMemory};
 
 const VENDOR_CMD_TIMEOUT: Duration = Duration::from_millis(1_000);
 const DEFAULT_XTAL_FCAP: u16 = 0x0180;
@@ -430,37 +429,13 @@ pub fn run_digital_init() {
     }
 }
 
-/// What io-local sends with vendor command `opcode`.
-pub fn vendor_params(opcode: u16) -> Option<&'static [u8]> {
-    VENDOR_HCI_INIT.iter().find(|(op, _)| *op == opcode).map(|(_, params)| *params)
-}
-
-/// Stock's receive gain ([`radio_trial`]), for this start of the controller: the tables, then
-/// the recovery block. One line in the log, whatever came of it.
-async fn use_stock_gain(transport: &mut BtTransport) {
-    let tables = radio_trial::write_gain(&mut ControllerMemory);
-    if tables != radio_trial::Gain::Written {
-        log_println!("[BT] trial: stock's receive gain NOT in use: {:?}", tables);
-        return;
-    }
-    let status = transport
-        .send_cmd_wait_event(radio_trial::RECOVERY_COMMAND, &radio_trial::RECOVERY_BLOCK, VENDOR_CMD_TIMEOUT)
-        .await
-        .ok()
-        .and_then(|evt| evt.command_complete_params(radio_trial::RECOVERY_COMMAND).and_then(|p| p.first().copied()));
-    log_println!("[BT] trial: stock's receive gain in use until the next restart; recovery block status {:02X?}", status);
-}
-
 /// Send the 17 Bestechnic vendor HCI calibration/TX-power commands and 0xFCFF modem register
-/// list (`btdrv_hciprocess`), with the trials of `trial` for this start. Returns
-/// `(accepted_count, total_count)`.
-pub async fn send_vendor_hci_init(transport: &mut BtTransport, trial: Choice) -> Result<(u8, u8), BtError> {
+/// list (`btdrv_hciprocess`). Returns `(accepted_count, total_count)`.
+pub async fn send_vendor_hci_init(transport: &mut BtTransport) -> Result<(u8, u8), BtError> {
     let mut accepted: u8 = 0;
     let mut total: u8 = 0;
 
     for &(opcode, params) in &VENDOR_HCI_INIT {
-        let stock_lead = if trial.lead && opcode == radio_trial::LEAD_COMMAND { radio_trial::stock_lead(params) } else { None };
-        let params = stock_lead.as_ref().map_or(params, |lead| &lead[..]);
         total = total.saturating_add(1);
         match transport
             .send_cmd_wait_event(opcode, params, VENDOR_CMD_TIMEOUT)
@@ -471,9 +446,6 @@ pub async fn send_vendor_hci_init(transport: &mut BtTransport, trial: Choice) ->
                     .command_complete_params(opcode)
                     .and_then(|p| p.first().copied())
                     .unwrap_or(0xFF);
-                if stock_lead.is_some() {
-                    log_println!("[BT] trial: stock's FC71 (03 02) sent for this start only, status {:02X}", status);
-                }
                 if status == 0x00 {
                     accepted = accepted.saturating_add(1);
                 } else {
@@ -515,10 +487,6 @@ pub async fn send_vendor_hci_init(transport: &mut BtTransport, trial: Choice) ->
         }
         chunk_idx = chunk_idx.saturating_add(1);
         off += count;
-    }
-
-    if trial.gain {
-        use_stock_gain(transport).await;
     }
 
     Ok((accepted, total))

@@ -1,0 +1,8 @@
+• I ran the relay tests. Two things are left:
+
+  1. Link the modules in a fresh copy
+  2. No test covers the empty list
+
+› Ask Codex to do anything
+
+  ? for shortcuts

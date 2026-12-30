@@ -38,10 +38,10 @@ struct ListeningWords: View {
             point("eyeglasses", "Lens listens through the microphone of the glasses. It never uses the microphone of this iPhone, so iOS shows no microphone sign.")
             point("person.2", "It hears you and the people around you. Tell them, or ask them, where the law says so.")
             if alone {
-                point("iphone", "The sound goes to this iPhone. It is turned into text here, by Apple's speech recognition on the phone itself. iOS asks if Lens may do that. Neither the sound nor the text is kept.")
+                point("iphone", "The sound goes to this iPhone. It is turned into text here, by Apple's speech recognition on the phone itself, and then deleted. iOS asks if Lens may use speech recognition. The sound of a meeting you record waits on this iPhone until its text is saved. \(KeptWords.text)")
                 point("arrow.up.forward", "Where the text goes: \(PhoneBrain.shared.setup.goes) \(alonePart)")
             } else {
-            point("desktopcomputer", "The sound goes to your own relay, the program on your own computer. It is turned into text there and is not kept. The text is kept there.")
+            point("desktopcomputer", "The sound goes to your own relay, the program on your own computer. It is turned into text there and is not kept. The text is kept there. While the relay cannot be reached, the sound waits on this iPhone or on the glasses.")
             point("arrow.up.forward", provider)
             }
             point("hand.raised", "The developer of Lens gets nothing and keeps nothing.")
@@ -56,8 +56,10 @@ struct ListeningWords: View {
     private var alonePart: String {
         let setup = PhoneBrain.shared.setup
         guard setup.usesAccount else { return "You can set another one in Settings." }
-        return setup.kept.cards ? "Cards are on, so everything that is heard is sent there."
-            : "Only what is said after \u{201C}\(WakePhrase.shared.phrase)\u{201D} is sent, and what you ask or have translated. Anything else that is heard is let go."
+        return (setup.kept.cards ? "Cards are on, so everything that is heard is sent there. So are your questions, what you have translated, and the text of a meeting you record, when it is over."
+            : "Only what is said after \u{201C}\(WakePhrase.shared.phrase)\u{201D} is sent, what you ask or have translated, and the text of a meeting you record, when it is over.")
+                + " When you ask about the past, passages of earlier talk that is kept on this iPhone are sent with the question. The names and terms you typed in Settings are sent with translations, cards and meetings."
+                + (setup.kept.usesWords == true ? " Once a day, and again when more is added, the text of the day is sent too, to be written up: that is \u{201C}Use what was said\u{201D} in Settings." : "")
     }
 
     private var provider: String {

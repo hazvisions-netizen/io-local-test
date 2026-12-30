@@ -12,10 +12,17 @@
 //! - `0x04`: [`HandoffCmd`] (Phone -> Glasses, 3 bytes total)
 //! - `0x05`: [`GlassesStatus`] (Glasses -> Phone, 10 bytes total)
 //! - `0x06`: explicit settings read, answered with [`SettingsSync`]
+//! - `0x0C` (Phone <-> Glasses): when alerts show ([`crate::alerts`])
 //! - `0x07`: [`OwnSettings`] (Phone <-> Glasses, 9 bytes): the settings the glasses keep
 //!   themselves. Every one from the phone is answered with all of them as they then stand
+//! - `0x08`: [`TimeSync`] (Phone -> Glasses, 16 bytes): UTC and the time zone. Sent just
+//!   before [`ClockSync`], which older firmware goes by and which then says nothing new
+//! - `0x09`: alarms, both ways ([`crate::alarms`])
 
 use crate::PROTOCOL_VERSION;
+use crate::alarms::{AlarmsMessage, TAG_ALARMS};
+use crate::time::Zone;
+use crate::alerts::{AlertRulesMessage, TAG_ALERT_RULES};
 use crate::wire::{ProtoError, Reader, Writer};
 
 /// RNLink business channel ID for system messages (`Business::System`).
@@ -32,6 +39,7 @@ pub const TAG_HANDOFF_CMD: u8 = 0x04;
 pub const TAG_GLASSES_STATUS: u8 = 0x05;
 pub const TAG_SETTINGS_READ: u8 = 0x06;
 pub const TAG_OWN_SETTINGS: u8 = 0x07;
+pub const TAG_TIME_SYNC: u8 = 0x08;
 
 /// What the third byte of [`OwnSettings`] says: which settings there are. A later one adds its
 /// own after these and raises this; these stay where they are.
@@ -50,6 +58,15 @@ pub struct ClockSync {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
+}
+
+/// The phone's time in UTC, and its time zone (`tag = 0x08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeSync {
+    pub utc: u32,
+    /// Thousandths of the second that `utc` is in.
+    pub ms: u16,
+    pub zone: Zone,
 }
 
 /// Companion phone power / screen / link status (`tag = 0x02`).
@@ -131,7 +148,7 @@ pub struct OwnSettings {
 pub enum HandoffCmd {
     StartNav = 0,
     StartMusic = 1,
-    StartReader = 2,
+    // 2 opened the Reader. It is not to be used again.
     WakeHome = 3,
     PauseByPhoneWake = 4,
     StopProjection = 5,
@@ -148,7 +165,6 @@ impl HandoffCmd {
         match v {
             0 => Ok(Self::StartNav),
             1 => Ok(Self::StartMusic),
-            2 => Ok(Self::StartReader),
             3 => Ok(Self::WakeHome),
             4 => Ok(Self::PauseByPhoneWake),
             5 => Ok(Self::StopProjection),
@@ -173,6 +189,8 @@ pub struct GlassesStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemMessage {
     ClockSync(ClockSync),
+    TimeSync(TimeSync),
+    Alarms(AlarmsMessage),
     PhoneState(PhoneState),
     SettingsSync(SettingsSync),
     /// Explicit settings read request (`tag = 0x06`), answered with the current [`SettingsSync`].
@@ -180,6 +198,8 @@ pub enum SystemMessage {
     OwnSettings(OwnSettings),
     HandoffCmd(HandoffCmd),
     GlassesStatus(GlassesStatus),
+    /// When alerts show, and how long a look lasts (`tag = 0x0C`).
+    AlertRules(AlertRulesMessage),
 }
 
 impl SystemMessage {
@@ -198,6 +218,15 @@ impl SystemMessage {
                 w.write_u8(m.minute)?;
                 w.write_u8(m.second)?;
             }
+            Self::TimeSync(m) => {
+                w.write_u8(TAG_TIME_SYNC)?;
+                w.write_u32(m.utc)?;
+                w.write_u16(m.ms)?;
+                w.write_i16(m.zone.offset_min)?;
+                w.write_u32(m.zone.change_utc)?;
+                w.write_i16(m.zone.after_min)?;
+            }
+            Self::Alarms(m) => m.encode(&mut w)?,
             Self::PhoneState(m) => {
                 w.write_u8(TAG_PHONE_STATE)?;
                 w.write_u8(m.battery_pct)?;
@@ -236,6 +265,10 @@ impl SystemMessage {
                 w.write_u8(TAG_HANDOFF_CMD)?;
                 w.write_u8(cmd.to_u8())?;
             }
+            Self::AlertRules(m) => {
+                w.write_u8(TAG_ALERT_RULES)?;
+                m.encode(&mut w)?;
+            }
             Self::GlassesStatus(m) => {
                 w.write_u8(TAG_GLASSES_STATUS)?;
                 w.write_bool(m.screen_on)?;
@@ -268,6 +301,16 @@ impl SystemMessage {
                 minute: r.read_u8()?,
                 second: r.read_u8()?,
             })),
+            TAG_TIME_SYNC => {
+                let (utc, ms) = (r.read_u32()?, r.read_u16()?);
+                let zone = Zone { offset_min: r.read_i16()?, change_utc: r.read_u32()?, after_min: r.read_i16()? };
+                // No zone is a whole day from UTC.
+                if ms >= 1000 || zone.offset_min.unsigned_abs() >= 1440 || zone.after_min.unsigned_abs() >= 1440 {
+                    return Err(ProtoError::InvalidTag);
+                }
+                Ok(Self::TimeSync(TimeSync { utc, ms, zone }))
+            }
+            TAG_ALARMS => Ok(Self::Alarms(AlarmsMessage::decode(&mut r)?)),
             TAG_PHONE_STATE => Ok(Self::PhoneState(PhoneState {
                 battery_pct: r.read_u8()?,
                 charging: r.read_bool()?,
@@ -334,6 +377,7 @@ impl SystemMessage {
                     extra_memory_note: r.read_u8()?,
                 }))
             }
+            TAG_ALERT_RULES => Ok(Self::AlertRules(AlertRulesMessage::decode(&mut r)?)),
             TAG_HANDOFF_CMD => Ok(Self::HandoffCmd(HandoffCmd::from_u8(r.read_u8()?)?)),
             TAG_GLASSES_STATUS => Ok(Self::GlassesStatus(GlassesStatus {
                 screen_on: r.read_bool()?,

@@ -1,0 +1,15 @@
+[package]
+name = "recovery-switcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "8 KiB at 0x10A98000, started by the first sector: picks the program to start"
+
+[[bin]]
+name = "recovery-switcher"
+test = false
+
+[dependencies]
+recovery-choice = { path = "../choice" }
+recovery-chip = { path = "../chip" }

@@ -46,7 +46,7 @@ struct PhoneDay: Sendable, Equatable {
                                         "condition": .string(weather.condition), "high": number(weather.high), "low": number(weather.low)])
     }
 
-    private func fresh(_ now: Date) -> Weather? { weather.flatMap { now.timeIntervalSince($0.at) <= Self.stale ? $0 : nil } }
+    func fresh(_ now: Date) -> Weather? { weather.flatMap { now.timeIntervalSince($0.at) <= Self.stale ? $0 : nil } }
 
     /// `/api/glance` of the relay, as far as the phone can fill it.
     func glance(last: JSONValue, _ now: Date) -> JSONValue {
@@ -67,6 +67,8 @@ struct PhoneDay: Sendable, Equatable {
                 ["title": .string(item.title), "due": .string(item.due.map { Self.dayTime($0) } ?? ""), "dueShort": .string(item.due.map { Self.short($0, now) } ?? "")]
             }),
             "todoCount": .int(open.count),
+            // Coding agents are shown by the relay only.
+            "hasAgents": .bool(false),
         ]
         if let weather, let bars = weather.rainBars, bars.contains(where: { $0 != "0" }) { made["rain"] = ["at": .string(PhoneMind.stamp(weather.at)), "bars": .string(bars)] }
         if let answer = last["answer"] { (made["lastAnswer"], made["lastQuestion"], made["lastAt"]) = (answer, last["question"], last["at"]) }
@@ -85,10 +87,10 @@ struct PhoneDay: Sendable, Equatable {
         format.dateFormat = form
         return format.string(from: date)
     }
-    private static func clock(_ date: Date) -> String { written(date, "h:mm a") }
+    static func clock(_ date: Date) -> String { written(date, "h:mm a") }
     private static func dayTime(_ date: Date) -> String { written(date, "EEE h:mm a") }
 
-    private static func line(_ weather: Weather, _ now: Date) -> String {
+    static func line(_ weather: Weather, _ now: Date) -> String {
         let minutes = { (date: Date) in max(1, Int((date.timeIntervalSince(now) / 60).rounded(.up))) }
         let degrees = "\(weather.temperature)\u{B0}\(weather.unit)"
         // Rain on the way matters more than the day's range, so it takes that place on the line.
@@ -115,17 +117,5 @@ struct PhoneDay: Sendable, Equatable {
     }
 
     /// When something is due, in a word or two.
-    static func short(_ due: Date, _ now: Date) -> String {
-        let late = Int((now.timeIntervalSince(due) / 60).rounded(.down))
-        if late >= 1440 { return "overdue \(late / 1440)d" }
-        if late >= 60 { return "overdue \(late / 60)h" }
-        if late > 0 { return "overdue \(late)m" }
-        let calendar = Calendar.current
-        switch calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: due)).day ?? 0 {
-        case 0: return clock(due)
-        case 1: return "tmrw"
-        case 2..<7: return written(due, "EEE")
-        default: return written(due, "MMM d")
-        }
-    }
+    static func short(_ due: Date, _ now: Date) -> String { DayWords.due(due, now) }
 }

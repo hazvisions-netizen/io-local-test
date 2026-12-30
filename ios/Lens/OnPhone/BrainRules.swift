@@ -37,7 +37,15 @@ final class BrainRules: @unchecked Sendable {
     /// The same for a rule that gives words.
     func text(_ name: String, _ parts: JSONValue...) -> String { ask(name, parts).string ?? "" }
 
-    private func ask(_ name: String, _ parts: [JSONValue]) -> JSONValue {
+    /// For `learnTongue`, which changes the first thing it is given: what it said, and that thing as it left it.
+    func keeping(_ name: String, _ parts: JSONValue...) -> (value: JSONValue, state: JSONValue) {
+        let made = whole(name, parts)
+        return (made["value"] ?? .null, made["state"] ?? .null)
+    }
+
+    private func ask(_ name: String, _ parts: [JSONValue]) -> JSONValue { whole(name, parts)["value"] ?? .null }
+
+    private func whole(_ name: String, _ parts: [JSONValue]) -> JSONValue {
         guard ready, let context, let run else { return .null }
         return lock.withLock {
             context.exception = nil
@@ -47,7 +55,7 @@ final class BrainRules: @unchecked Sendable {
                 OnPhoneLog.note("rules: \(name) failed")
                 return .null
             }
-            return value["value"] ?? .null
+            return value
         }
     }
 }

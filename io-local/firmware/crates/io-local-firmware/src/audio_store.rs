@@ -11,11 +11,11 @@
 //! be reached, and of those only the ones the block map has not replaced.
 //!
 //! Nothing is kept on the chip until two things have happened: the one-block test has passed
-//! since the glasses were last switched on, and the phone has said to keep sound here (kind 27,
-//! the switch in Lens). That second step is the one that cannot be undone: it erases the two
+//! since the glasses were last switched on, and the phone has said to keep sound here, or to take
+//! the area for dashboards and settings alone (kind 27, `set` and `take`). That second step is the one that cannot be undone: it erases the two
 //! blocks stock's filesystem starts from, so stock finds no filesystem and makes itself a new,
 //! empty one if it ever runs again (proved from stock's code: see the store's notes). It is
-//! logged, and it leaves the log's mark on the chip, which is what "kept" means from then on:
+//! logged. For sound it leaves the log's mark on the chip, which is what "kept" means from then on:
 //! there is no other flag. Switching it off erases the log and the mark.
 //!
 //! Nothing here is called from an interrupt, and nothing waits with interrupts off: every
@@ -28,9 +28,10 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use io_local_pac::{mem, read32, write32};
+use io_local_storage::audio_ack;
 use io_local_storage::audio_log::{self, AudioChip, AudioLog, BlockTest, ChipFault, LogError, PageCache, TestPhase, MAX_BLOCKS, PAGE};
 use io_local_storage::nand::{self, EccClass};
 use io_local_storage::saved_log::{DASH_FIRST, Reserve, RESERVE_BLOCKS, RESERVE_FIRST};
@@ -122,13 +123,18 @@ impl Chip {
         }
     }
 
-    /// `failed`: the chip's failure bit for what was just done. A locked block fails the same
+    /// `bit`: the chip's failure bit for what was just done. A locked block fails the same
     /// way as a worn one, so the first failure of a start looks at the lock again (reads it
     /// only: it is taken off at the start and at no other time). If it is back, writing stops.
-    fn outcome(failed: u8) -> Result<(), ChipFault> {
-        if failed == 0 {
+    /// `fault`: what it was, for [`FAULT`].
+    fn outcome(status: Result<u8, ChipFault>, bit: u8, fault: u32) -> Result<(), ChipFault> {
+        if status.is_ok_and(|status| status & bit == 0) {
             return Ok(());
         }
+        FAULT.store(fault, Ordering::Relaxed);
+        let (what, page) = (if fault & FAULT_PROGRAM != 0 { "program" } else { "erase" }, fault & !FAULT_PROGRAM);
+        // 0xFF: it did not end in time.
+        crate::log_println!("[NAND] {} failed: block {} page {}, status 0x{:02x}", what, page / 64, page % 64, status.unwrap_or(0xFF));
         if !RECHECKED.swap(true, Ordering::Relaxed)
             && let Ok(now) = NAND.get_feature(nand::FEATURE_PROTECT)
         {
@@ -147,7 +153,7 @@ impl AudioChip for Chip {
             return Err(ChipFault::Failed);
         }
         nand::audio_erase_begin(block as u32).map_err(|_| ChipFault::Failed)?;
-        Self::outcome(Self::wait(50)? & nand::AUDIO_ERASE_FAILED)
+        Self::outcome(Self::wait(50), nand::AUDIO_ERASE_FAILED, block as u32 * 64)
     }
 
     fn program(&mut self, page: u32, data: &[u8; PAGE]) -> Result<(), ChipFault> {
@@ -158,7 +164,7 @@ impl AudioChip for Chip {
             nand::audio_program_load((index * nand::AUDIO_PIECE) as u16, piece, index == 0).map_err(|_| ChipFault::Failed)?;
         }
         nand::audio_program_begin(page).map_err(|_| ChipFault::Failed)?;
-        Self::outcome(Self::wait(20)? & nand::AUDIO_PROGRAM_FAILED)
+        Self::outcome(Self::wait(20), nand::AUDIO_PROGRAM_FAILED, FAULT_PROGRAM | page)
     }
 
     fn read(&mut self, page: u32, col: u16, out: &mut [u8]) -> Result<bool, ChipFault> {
@@ -181,7 +187,7 @@ impl AudioChip for Chip {
 }
 
 struct State {
-    /// The log and the test are held in place (the log is 15 KB): `has_log` and `has_test` say
+    /// The log and the test are held in place (the log is 9 KB): `has_log` and `has_test` say
     /// whether they have been set up. Everything here starts as zeros, so none of it is carried
     /// in the firmware's image.
     log: AudioLog,
@@ -232,12 +238,29 @@ static RECHECKED: AtomicBool = AtomicBool::new(false);
 /// How far `look` got when the chip was found not usable.
 static WHY_NOT: AtomicU8 = AtomicU8::new(0);
 
+/// The last erase or program that failed since the start: the page, and [`FAULT_PROGRAM`]. 0: none.
+static FAULT: AtomicU32 = AtomicU32::new(0);
+const FAULT_PROGRAM: u32 = 1 << 31;
+
+/// The end of an answer: the chip's name, and [`FAULT`], as in `,"id":"C881C8","fault":2147547840}`.
+fn write_end(json: &mut heapless::String<192>) -> core::fmt::Result {
+    write!(json, ",\"id\":\"{:06X}\",\"fault\":{}}}", crate::store_backup::nand_id(), FAULT.load(Ordering::Relaxed))
+}
+
 fn why_not_usable() -> &'static str {
     match WHY_NOT.load(Ordering::Relaxed) {
+        1 if crate::store_backup::nand_id() != 0 => "the storage chip is of a kind io-local does not know",
         3 => "the storage chip has its error correction off",
         4 => "the storage chip's block map could not be read",
+        5 => "the storage chip's block map leaves too few blocks",
         _ => "the storage chip did not answer",
     }
+}
+
+/// Whether the chip is being used right now: asked from the microphone's reader, an interrupt.
+#[inline]
+pub fn in_use() -> bool {
+    BUSY.load(Ordering::Relaxed)
 }
 
 fn with<R>(work: impl FnOnce(&mut State) -> R) -> Result<R, Error> {
@@ -275,6 +298,7 @@ fn ring() -> Option<([u16; MAX_BLOCKS], usize)> {
             count += 1;
         }
     }
+    WHY_NOT.store(5, Ordering::Relaxed);
     (count >= 16).then_some((blocks, count))
 }
 
@@ -319,11 +343,19 @@ fn look(state: &mut State) -> bool {
         for (at, usable) in state.reserve.iter_mut().enumerate() {
             *usable = blocks[..count].contains(&(RESERVE_FIRST + at as u16));
         }
+        let good = |of: &[bool]| of.iter().filter(|&&usable| usable).count();
+        crate::log_println!(
+            "[STORE] chip {:06X}: {} of 537 blocks in the block map, for dashboards {} of 4, for settings {} of 4",
+            crate::store_backup::nand_id(), count, good(&state.dash_reserve), good(&state.reserve)
+        );
         state.found = state.log.scan(&mut Chip);
         state.has_log = true;
         Some(())
     })()
     .is_some();
+    if !usable {
+        crate::log_println!("[STORE] chip {:06X} not used: {}", crate::store_backup::nand_id(), why_not_usable());
+    }
     CHIP.store(if usable { 1 } else { 2 }, Ordering::Relaxed);
     usable
 }
@@ -338,6 +370,8 @@ fn quiet() -> Option<&'static str> {
     }
 }
 
+const LOCKED: &str = "the storage chip is locked against writing";
+
 /// Why nothing may be written now, if so. Reading needs only `look`.
 fn refused(state: &mut State) -> Option<&'static str> {
     if let Some(why) = quiet() {
@@ -345,7 +379,7 @@ fn refused(state: &mut State) -> Option<&'static str> {
     } else if !look(state) {
         Some(why_not_usable())
     } else if !UNLOCKED.load(Ordering::Relaxed) {
-        Some("the storage chip is locked against writing")
+        Some(LOCKED)
     } else {
         None
     }
@@ -385,7 +419,10 @@ fn take(state: &mut State, first: bool) -> Result<(), Error> {
             } else {
                 crate::log_println!("[STORE] stock has run and made a filesystem since: erasing block {} again", block);
             }
-            Chip.erase(block).map_err(|_| Error::NoRoom)?;
+            if Chip.erase(block).is_err() {
+                crate::log_println!("[STORE] block {} (stock's filesystem root) would not erase: nothing is kept on the chip", block);
+                return Err(Error::NoRoom);
+            }
         }
     }
     state.taken = true;
@@ -415,11 +452,7 @@ fn keep(state: &mut State, on: bool) -> Result<bool, &'static str> {
         if kept(state) {
             return Ok(true);
         }
-        if !tested(state) {
-            return Err("the storage test has not passed since the glasses were switched on");
-        }
-        crate::log_println!("[STORE] the phone says to keep sound on the glasses: taking over stock's data area (blocks 465 to 1003), once");
-        take(state, true).map_err(|_| "a block of stock's filesystem root would not erase")?;
+        take_first(state)?;
         let log = state.log_mut().ok_or("no log")?;
         log.set_uptime(io_local_hal::time::now_ms());
         log.mark(&mut Chip).map_err(|_| "no block would take the log's mark")?;
@@ -439,23 +472,52 @@ fn keep(state: &mut State, on: bool) -> Result<bool, &'static str> {
     }
 }
 
-/// Whether one of the four blocks set aside for saved settings carries that store's header:
-/// four short reads, made only when a setting is to be written while no sound is kept.
+/// The takeover, if it has not been made: only once the test has passed. The wearer has agreed to it.
+fn take_first(state: &mut State) -> Result<(), &'static str> {
+    if !tested(state) {
+        return Err(NOT_TESTED);
+    }
+    crate::log_println!("[STORE] the phone says to use stock's data area (blocks 465 to 1003), once");
+    take(state, true).map_err(|_| ROOT_STAYS)?;
+    crate::extra_memory::storage_ready();
+    Ok(())
+}
+
+/// The phone's word to take the area for dashboards and settings, with or without sound.
+fn take_area(state: &mut State) -> Result<(), &'static str> {
+    match refused(state) {
+        Some(why) => Err(why),
+        None if ours(state) => Ok(()),
+        None => take_first(state),
+    }
+}
+
+const NOT_TESTED: &str = "the storage test has not passed since the glasses were switched on";
+const ROOT_STAYS: &str = "a block of stock's filesystem root would not erase";
+
+/// Whether the area has been taken from stock (`saved_log::may_write`). At most eight short reads, made
+/// only while no sound is kept and nothing was taken in this start.
+fn ours(state: &State) -> bool {
+    io_local_storage::saved_log::may_write(kept(state), state.taken, false) || io_local_storage::saved_log::may_write(false, false, store_block(state))
+}
+
+/// Whether one of the eight blocks set aside for dashboards and saved settings carries its
+/// store's header.
 fn store_block(state: &State) -> bool {
-    (0..RESERVE_BLOCKS).any(|at| {
+    state.dash_reserve.iter().chain(&state.reserve).zip(DASH_FIRST as u32..).any(|(&usable, block)| {
         let mut head = [0u8; 20];
-        state.reserve[at]
-            && Chip.read((RESERVE_FIRST as u32 + at as u32) * 64, 0, &mut head).is_ok()
-            && io_local_storage::saved_log::is_block_header(&head)
+        usable
+            && Chip.read(block * 64, 0, &mut head).is_ok()
+            && if block < RESERVE_FIRST as u32 { io_local_storage::dash_log::is_block_header(&head) } else { io_local_storage::saved_log::is_block_header(&head) }
     })
 }
 
 /// For the saved settings (`crate::saved`), which live in the last four blocks of this area:
 /// the chip, what is known of those four, and a page to build in (the one the microphone's
 /// blocks pass through, free between two of them). One caller at a time, the same as
-/// everything here. Reading needs only a chip that answers, locked or not. Writing needs all that storing
-/// sound needs: not too soon after starting, no update running, and the area taken from
-/// stock: sound kept here now, or kept once and the store begun then. Switching sound-keeping
+/// everything here. Reading needs only a chip that answers, locked or not. Writing needs a chip
+/// that can be written, not too soon after starting, no update running, and the area taken from
+/// stock ([`ours`]). It does not need sound to be kept. Switching sound-keeping
 /// off afterwards does not stop settings being saved. Until the first time, the area is still
 /// stock's filesystem and nothing is written.
 pub(crate) fn saved_access<R>(writing: bool, work: impl FnOnce(&mut dyn AudioChip, Reserve, &mut [u8; PAGE]) -> R) -> Result<R, &'static str> {
@@ -479,12 +541,10 @@ fn access<R>(first: u16, writing: bool, work: impl FnOnce(&mut dyn AudioChip, Re
             if let Some(why) = refused(state) {
                 return Err(why);
             }
-            // Sound kept now, or kept once and a block of the store's own written then: the
-            // area is not stock's any more (`saved_log::may_write`). Otherwise it still is.
-            if !io_local_storage::saved_log::may_write(kept(state), store_block(state)) {
-                return Err("sound has never been kept on these glasses, so the storage is still stock's");
+            if !ours(state) {
+                return Err("the storage is still stock's: the phone has not said to take it");
             }
-            take(state, false).map_err(|_| "a block of stock's filesystem root would not erase")?;
+            take(state, false).map_err(|_| ROOT_STAYS)?;
         }
         let mut held = [false; RESERVE_BLOCKS];
         for (at, held) in held.iter_mut().enumerate() {
@@ -570,9 +630,10 @@ pub fn lost() -> u32 {
     with(|state| state.log().map_or(0, |log| log.lost())).unwrap_or(0)
 }
 
-/// The phone has everything below `below`. Erases at most one block; returns true when done.
-pub fn acknowledge(below: u32) -> bool {
-    writing(|log| Ok(log.acknowledge(&mut Chip, below))).unwrap_or(true)
+/// The phone has everything below `below`. Erases at most one block; true when done. An error: it
+/// was not taken (nothing may be written now), and the sound is still there.
+pub fn acknowledge(below: u32) -> Result<bool, Error> {
+    writing(|log| Ok(log.acknowledge(&mut Chip, below)))
 }
 
 /// Erases what is stored, a block a call. Returns true when nothing is left.
@@ -593,12 +654,23 @@ pub fn forget() -> bool {
 pub fn answer(kind: u32, meta: &[u8], json: &mut heapless::String<192>, data: &mut [u8; io_local_storage::backup::CHUNK]) -> usize {
     let get = |key: &str| io_local_storage::backup::json_u32(meta, key);
     let asked = |key: &str| get(key).unwrap_or(0);
+    // With the bone-conduction pickup open the chip is left alone (`wearer::store_waits`): asked
+    // again a little later, the pickup is closed.
+    let uses_chip = match kind {
+        KIND_READ => crate::wearer::open() && oldest().is_some(),
+        KIND_KEEP => get("set").is_some() || get("take").is_some(),
+        KIND_STATUS => false,
+        _ => true,
+    };
+    if uses_chip && crate::wearer::store_waits() {
+        let _ = write!(json, "{{\"ok\":0,\"err\":\"busy\"}}");
+        return 0;
+    }
     if kind == KIND_READ {
-        // What the phone has may go, a block a request, if writing is allowed now.
-        if let Some(below) = get("ack") {
-            let _ = acknowledge(below);
-        }
-        return with(|state| {
+        // What the phone has may go, a block a request, if writing is allowed now. If it is not,
+        // the answer says so and the phone says it again later.
+        let acked = get("ack").map(acknowledge);
+        let size = with(|state| {
             if !look(state) {
                 let _ = write!(json, "{{\"ok\":1,\"c\":0,\"off\":0,\"size\":0,\"next\":0,\"end\":0}}");
                 return 0;
@@ -613,6 +685,10 @@ pub fn answer(kind: u32, meta: &[u8], json: &mut heapless::String<192>, data: &m
             let _ = write!(json, "{{\"ok\":0,\"err\":\"busy\"}}");
             0
         });
+        if let Some(result) = acked {
+            audio_ack::add(json, &result);
+        }
+        return size;
     }
     let _ = match kind {
         KIND_KEEP => with(|state| {
@@ -620,20 +696,26 @@ pub fn answer(kind: u32, meta: &[u8], json: &mut heapless::String<192>, data: &m
                 Some(on) => keep(state, on == 1).map(|done| (on == 1, done)),
                 None => {
                     look(state);
-                    Ok((keeps(state), true))
+                    // `take`: the area for dashboards and settings, whether or not sound is kept.
+                    let taken = if asked("take") == 1 { take_area(state) } else { Ok(()) };
+                    taken.map(|()| (keeps(state), true))
                 }
             };
+            // `area`: the glasses may store in it; `dash`: how many of the dashboards' four blocks
+            // the block map has not replaced; `not`: why nothing may be written now, if so.
             match result {
                 Ok((on, done)) => write!(
                     json,
-                    "{{\"ok\":1,\"keep\":{},\"done\":{},\"tested\":{},\"chip\":{}}}",
-                    keeps(state) as u8, (done && keeps(state) == on) as u8, tested(state) as u8, (CHIP.load(Ordering::Relaxed) == 1 && UNLOCKED.load(Ordering::Relaxed)) as u8
+                    "{{\"ok\":1,\"keep\":{},\"done\":{},\"tested\":{},\"chip\":{},\"area\":{},\"dash\":{},\"not\":\"{}\"",
+                    keeps(state) as u8, (done && keeps(state) == on) as u8, tested(state) as u8, (CHIP.load(Ordering::Relaxed) == 1 && UNLOCKED.load(Ordering::Relaxed)) as u8,
+                    (CHIP.load(Ordering::Relaxed) == 1 && ours(state)) as u8, state.dash_reserve.iter().filter(|&&usable| usable).count(), refused(state).unwrap_or("")
                 ),
-                Err(why) => write!(json, "{{\"ok\":1,\"keep\":{},\"done\":1,\"why\":\"{}\"}}", keeps(state) as u8, why),
+                Err(why) => write!(json, "{{\"ok\":1,\"keep\":{},\"done\":1,\"why\":\"{}\"", keeps(state) as u8, why),
             }
+            .and_then(|()| write_end(json))
         })
         .unwrap_or_else(|_| write!(json, "{{\"ok\":0,\"err\":\"busy\"}}")),
-        KIND_TEST => match with(|state| test_step(state, asked("again") == 1)) {
+        KIND_TEST => match with(|state| test_step(state, asked("again") == 1, asked("any") == 1, asked("dash") == 1)) {
             Ok(()) => with(|state| test_report(state, json)).unwrap_or(Ok(())),
             Err(_) => write!(json, "{{\"ok\":0,\"err\":\"busy\"}}"),
         },
@@ -654,11 +736,19 @@ pub fn answer(kind: u32, meta: &[u8], json: &mut heapless::String<192>, data: &m
     0
 }
 
-fn test_step(state: &mut State, again: bool) {
+/// `any` and `dash` are for a new test: a block with something in it may be used if none is blank
+/// (the wearer has given the area up); and only the dashboards' four blocks are to be tested.
+/// Not `any` while sound is kept, nor `dash` once the area is io-local's: what is there then is the
+/// wearer's.
+fn test_step(state: &mut State, again: bool, any: bool, dash: bool) {
     if state.has_test && !state.test.finished() {
         let test = &mut state.test;
         let mut clock = || embassy_time::Instant::now().as_micros();
+        let tries = test.tries;
         let phase = test.step(&mut Chip, &mut clock);
+        if test.tries != tries && let Some((why, block, page)) = test.last {
+            crate::log_println!("[STORE] test: block {} did not do: {} at page {}", block, why, page);
+        }
         match phase {
             TestPhase::Passed => {
                 PASSED.store(true, Ordering::Relaxed);
@@ -690,8 +780,9 @@ fn test_step(state: &mut State, again: bool) {
     if let Some((blocks, count)) = ring() {
         // Never one of the eight blocks set aside for dashboards and saved settings (they are
         // the list's last).
-        let count = blocks[..count].iter().filter(|&&block| block < DASH_FIRST).count();
-        state.test.reset(&blocks[..count]);
+        let from = |first: u16| blocks[..count].iter().filter(|&&block| block < first).count();
+        let range = if dash && !ours(state) { from(DASH_FIRST)..from(RESERVE_FIRST) } else { 0..from(DASH_FIRST) };
+        state.test.reset(&blocks[range], any && !kept(state));
         state.has_test = true;
     }
 }
@@ -703,15 +794,24 @@ fn test_report(state: &mut State, json: &mut heapless::String<192>) -> core::fmt
         } else {
             refused(state).unwrap_or_else(why_not_usable)
         };
-        return write!(json, "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"{}\",\"block\":{}}}", why, note().1);
+        crate::log_println!("[STORE] test not made: {}, block {}", why, note().1);
+        write!(json, "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"{}\",\"block\":{}", why, note().1)?;
+        return write_end(json);
     };
+    // A lock that came back fails every erase: that is the reason, not the block.
+    let locked = !UNLOCKED.load(Ordering::Relaxed);
     match test.phase() {
         TestPhase::Passed => write!(
             json,
             "{{\"ok\":1,\"done\":1,\"pass\":1,\"block\":{},\"eraseUs\":{},\"programUs\":{},\"fixed\":{}}}",
             test.block(), test.erase_us, test.program_us, test.corrected
         ),
-        TestPhase::Failed(why, page) => write!(json, "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"{}\",\"block\":{},\"page\":{}}}", why, test.block(), page),
+        TestPhase::Failed(why, page) => write!(
+            json,
+            "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"{}\",\"block\":{},\"page\":{},\"tried\":{}",
+            if locked { LOCKED } else { why }, test.block(), page, test.tries
+        )
+        .and_then(|()| write_end(json)),
         phase => write!(json, "{{\"ok\":1,\"done\":0,\"phase\":\"{}\",\"block\":{},\"page\":{}}}", phase.name(), test.block(), test.page()),
     }
 }

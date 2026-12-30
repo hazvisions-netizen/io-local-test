@@ -72,7 +72,6 @@ pub enum Icon {
 
     // --- Apps: 4-in-1 Spatial Hub (8) ---
     AppNav,
-    AppReader,
     AppMusic,
     AppSettings,
     AppClock,
@@ -130,7 +129,6 @@ pub const ALL_ICONS: &[Icon] = &[
     Icon::EgoArrow,
     // Apps
     Icon::AppNav,
-    Icon::AppReader,
     Icon::AppMusic,
     Icon::AppSettings,
     Icon::AppClock,
@@ -199,7 +197,6 @@ pub const fn icon_name(icon: Icon) -> &'static str {
         Icon::PoiDiamond => "poi_diamond",
         Icon::EgoArrow => "ego_arrow",
         Icon::AppNav => "app_nav",
-        Icon::AppReader => "app_reader",
         Icon::AppMusic => "app_music",
         Icon::AppSettings => "app_settings",
         Icon::AppClock => "app_clock",
@@ -700,7 +697,6 @@ pub fn emit_icon(icon: Icon, sink: &mut impl IconSink) {
         | Icon::EgoArrow => nav::emit_nav(icon, sink),
 
         Icon::AppNav
-        | Icon::AppReader
         | Icon::AppMusic
         | Icon::AppSettings
         | Icon::AppClock

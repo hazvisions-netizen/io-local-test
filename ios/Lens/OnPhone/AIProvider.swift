@@ -26,7 +26,7 @@ struct AIRequest: Sendable {
     /// How good a model is wanted: the best, the quickest, or the one between, for live translation.
     enum Tier: String, Codable, Sendable, CaseIterable { case smart, fast, draft }
     /// What it is for, to be counted by. Cards are the first to stop when the day's money runs low.
-    enum Purpose: String, Codable, Sendable, CaseIterable { case cards, ask, translate, reminders }
+    enum Purpose: String, Codable, Sendable, CaseIterable { case cards, ask, translate, reminders, days, meetings }
 
     var purpose: Purpose
     var tier: Tier

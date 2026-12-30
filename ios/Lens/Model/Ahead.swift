@@ -5,7 +5,8 @@ import Observation
 /// What Lens brings up before it is asked: a briefing the first time the glasses connect in the
 /// morning, a nudge about something promised and not done, and a few lines ten minutes before a
 /// meeting. The desktop works each out from the days it has written up; this decides when to ask
-/// and puts the lines on the glasses' Live page. Each has its own switch in Settings.
+/// and puts the lines on the glasses' Live page. Each has its own switch in Settings. With no relay
+/// the phone works them out itself (`PhoneAhead`), and an evening summary too.
 @MainActor
 @Observable
 final class Ahead {
@@ -32,15 +33,20 @@ final class Ahead {
     private static let briefingKey = "aheadBriefing"
     private static let nudgesKey = "aheadNudges"
     private static let prepKey = "aheadPrep"
+    private static let eveningKey = "aheadEvening"
+    private static let eveningDayKey = "aheadEveningDay"
     private static let briefedKey = "aheadBriefedDay"
     private static let nudgedKey = "aheadNudgedDay"
     private static let lastNudgeKey = "aheadLastNudge"
-    private static let preppedKey = "aheadPrepped"
 
     /// The briefing is for the morning: not before this hour.
     private static let morning = 5
     /// A nudge comes in the day, not first thing and not at night.
     private static let nudgeHours = 9..<21
+    /// The day is looked back on from this hour, until midnight.
+    private static let evening = 20
+    /// The most of it on the glasses; Lens has all of it.
+    private static let eveningLines = 6
     /// How long before a meeting its lines come up.
     private static let before: TimeInterval = 10 * 60
 
@@ -60,7 +66,8 @@ final class Ahead {
     var nudgesOn: Bool {
         get {
             access(keyPath: \.nudgesOn)
-            return Self.flag(Self.nudgesKey)
+            // Without a relay it is off until it is switched on.
+            return BrainMode.isPhone ? UserDefaults.standard.bool(forKey: Self.nudgesKey) : Self.flag(Self.nudgesKey)
         }
         set {
             withMutation(keyPath: \.nudgesOn) { UserDefaults.standard.set(newValue, forKey: Self.nudgesKey) }
@@ -74,6 +81,17 @@ final class Ahead {
         }
         set {
             withMutation(keyPath: \.prepOn) { UserDefaults.standard.set(newValue, forKey: Self.prepKey) }
+        }
+    }
+
+    /// The evening summary: only without a relay, and off until it is switched on.
+    var eveningOn: Bool {
+        get {
+            access(keyPath: \.eveningOn)
+            return UserDefaults.standard.bool(forKey: Self.eveningKey)
+        }
+        set {
+            withMutation(keyPath: \.eveningOn) { UserDefaults.standard.set(newValue, forKey: Self.eveningKey) }
         }
     }
 
@@ -94,6 +112,8 @@ final class Ahead {
     @ObservationIgnored private var briefingBusy = false
     @ObservationIgnored private var prepBusy = false
     @ObservationIgnored private var nudgeBusy = false
+    @ObservationIgnored private var eveningBusy = false
+    @ObservationIgnored private var eveningNext = Date.distantPast
     /// Not asked again before these: a briefing with nothing in it, or a desktop that did not answer.
     @ObservationIgnored private var briefingNext = Date.distantPast
     @ObservationIgnored private var nudgesNext = Date.distantPast
@@ -120,6 +140,7 @@ final class Ahead {
         Task { await self.morningBriefing() }
         Task { await self.beforeMeetings() }
         Task { await self.nudge() }
+        if BrainMode.isPhone { Task { await self.eveningSummary() } }
     }
 
     // MARK: The morning briefing
@@ -150,10 +171,36 @@ final class Ahead {
     }
 
     private func fetchBriefing(_ day: String) async -> Briefing? {
-        guard let relay = Relay.current, let reply = try? await relay.briefing(day) else { return nil }
+        let reply: Briefing
+        if BrainMode.isPhone {
+            reply = await AheadOnPhone.briefing()
+        } else {
+            guard let relay = Relay.current, let made = try? await relay.briefing(day) else { return nil }
+            reply = made
+        }
         briefing = reply
         briefingDay = day
         return reply
+    }
+
+    // MARK: The evening summary
+
+    /// Once a day, the first time the glasses are connected in the evening, and not while listening is paused.
+    private func eveningSummary() async {
+        let now = Date()
+        let today = MemoryDates.key(now)
+        guard eveningOn, !eveningBusy, GlassesLink.shared.connected, !ListeningPause.shared.isPaused, now >= eveningNext,
+              Calendar.current.component(.hour, from: now) >= Self.evening,
+              UserDefaults.standard.string(forKey: Self.eveningDayKey) != today else { return }
+        eveningBusy = true
+        defer { eveningBusy = false }
+        eveningNext = now.addingTimeInterval(30 * 60)
+        let lines = await AheadOnPhone.mind.evening().lines
+        guard !lines.isEmpty, GlassesLink.shared.connected else { return }
+        GlassesLink.shared.post(.live(kind: .card, text: "Today:"))
+        for line in lines.prefix(Self.eveningLines) { GlassesLink.shared.post(.live(kind: .card, text: line)) }
+        UserDefaults.standard.set(today, forKey: Self.eveningDayKey)
+        LinkJournal.note("evening: \(min(lines.count, Self.eveningLines)) lines to the glasses")
     }
 
     // MARK: Before a meeting
@@ -162,6 +209,7 @@ final class Ahead {
         let title: String
         let start: Date
         let people: [String]
+        let place: String?
         var key: String { "\(title)|\(ISO8601DateFormatter().string(from: start))" }
     }
 
@@ -171,31 +219,38 @@ final class Ahead {
         guard DashboardFeed.shared.calendarEnabled, EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return [] }
         let now = Date()
         let until = now.addingTimeInterval(Self.before)
-        return store.events(matching: store.predicateForEvents(withStart: now, end: until, calendars: nil))
+        // Only from the calendars that are shown; with none, EventKit would look in all.
+        let chosen = DayKeeper.shared.chosenCalendars(store)
+        guard !chosen.isEmpty else { return [] }
+        return store.events(matching: store.predicateForEvents(withStart: now, end: until, calendars: chosen))
             .compactMap { event in
                 guard !event.isAllDay, event.status != .canceled, let start = event.startDate, start > now, start <= until,
                       let title = event.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
                 let people = (event.attendees ?? []).filter { !$0.isCurrentUser }.compactMap(\.name)
-                return Coming(title: title, start: start, people: people)
+                return Coming(title: title, start: start, people: people, place: event.location)
             }
     }
 
     /// Once for each event: what was decided last time and what is owed, when anything was kept.
     private func beforeMeetings() async {
-        guard prepOn, !prepBusy, GlassesLink.shared.connected, let relay = Relay.current else { return }
+        guard prepOn, !prepBusy, GlassesLink.shared.connected, BrainMode.isPhone || Relay.current != nil else { return }
         prepBusy = true
         defer { prepBusy = false }
         for event in coming() {
-            let done = UserDefaults.standard.stringArray(forKey: Self.preppedKey) ?? []
-            guard !done.contains(event.key) else { continue }
+            guard let done = try? DayTitles.shared.now().prepped, !done.contains(event.key) else { continue }
             // No answer: asked again in a minute, while the meeting has still not begun.
-            guard let lines = try? await relay.prep(title: event.title, start: event.start, people: event.people) else { continue }
-            UserDefaults.standard.set(Array((done + [event.key]).suffix(30)), forKey: Self.preppedKey)
+            guard let lines = await lines(before: event) else { continue }
+            try? DayTitles.shared.change { $0.prepped = Array(($0.prepped + [event.key]).suffix(30)) }
             guard !lines.isEmpty, GlassesLink.shared.connected else { continue }
             GlassesLink.shared.post(.live(kind: .card, text: "Before \(event.title):"))
             for line in lines { GlassesLink.shared.post(.live(kind: .card, text: line)) }
             LinkJournal.note("prep: \(lines.count) lines to the glasses")
         }
+    }
+
+    private func lines(before event: Coming) async -> [String]? {
+        if BrainMode.isPhone { return await AheadOnPhone.mind.before(event.title, people: event.people, place: event.place) }
+        return try? await Relay.current?.prep(title: event.title, start: event.start, people: event.people)
     }
 
     // MARK: Still open
@@ -213,6 +268,10 @@ final class Ahead {
 
     /// False when the desktop did not answer: what was listed before may no longer be so.
     private func loadNudges() async -> Bool {
+        if BrainMode.isPhone {
+            nudges = await AheadOnPhone.nudges()
+            return true
+        }
         guard let relay = Relay.current, let found = try? await relay.nudges() else { return false }
         nudges = found
         return true
@@ -220,6 +279,11 @@ final class Ahead {
 
     /// The wearer's answer to one. Returns what went wrong, if anything did.
     func answer(_ nudge: Nudge, _ answer: Answer) async -> String? {
+        if BrainMode.isPhone {
+            let problem = await AheadOnPhone.settle(nudge.id, answer)
+            _ = await loadNudges()
+            return problem
+        }
         do {
             guard let relay = Relay.current else { throw RelayError.badURL }
             nudges = try await relay.answerNudge(nudge.id, answer.rawValue)

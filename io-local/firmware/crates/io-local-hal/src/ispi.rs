@@ -1,4 +1,4 @@
-//! Internal SPI (`0x4000_A000`) for BEST1700 PMU, Chip ID, and Battery-Backed Calendar RTC.
+//! Internal SPI (`0x4000_A000`) for BEST1700 PMU and Chip ID. (The PMU's calendar: `calendar`.)
 //!
 //! Uses the cross-core PMU hardware semaphore (`CMU + 0x0C8`) and initializes the 29-bit
 //! ISPI framing on first access for real BEST1700 silicon while staying 100% compatible with
@@ -201,37 +201,4 @@ pub fn read_chip_id() -> u16 {
 /// Read PMU silicon ID (expected `0x18F0` on RayNeo iO).
 pub fn read_pmu_id() -> u16 {
     read_reg(SLAVE_PMU, 0x00)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RtcDateTime {
-    pub year: u16,
-    pub month: u8,
-    pub day: u8,
-    pub weekday: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
-}
-
-#[inline]
-fn bcd(tens: u16, units: u16) -> u8 {
-    ((tens * 10) + (units & 0xF)) as u8
-}
-
-/// Read the battery-backed PMU calendar RTC (`0x17D..0x180`).
-pub fn read_rtc() -> RtcDateTime {
-    let ms = read_reg(SLAVE_PMU, 0x17D);
-    let hr = read_reg(SLAVE_PMU, 0x17E);
-    let dt = read_reg(SLAVE_PMU, 0x17F);
-    let yr = read_reg(SLAVE_PMU, 0x180);
-    RtcDateTime {
-        year: 2000 + bcd((yr >> 4) & 0xF, yr & 0xF) as u16,
-        month: bcd((dt >> 12) & 0x1, (dt >> 8) & 0xF),
-        day: bcd((dt >> 4) & 0x3, dt & 0xF),
-        weekday: ((dt >> 13) & 0x7) as u8,
-        hour: bcd((hr >> 4) & 0x3, hr & 0xF),
-        minute: bcd((ms >> 12) & 0x7, (ms >> 8) & 0xF),
-        second: bcd((ms >> 4) & 0x7, ms & 0xF),
-    }
 }

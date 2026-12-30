@@ -179,7 +179,12 @@ pub(crate) fn lay(layout: &Layout<'_>, w: &Widget, facts: &Facts<'_>, hot: bool,
     let mut buf = String::<256>::new();
     match w.kind {
         Kind::Clock => {
-            home::clock_words(facts.now, false, &mut buf);
+            // "--:--" until the time is known, as on the built-in dashboard.
+            if facts.number(field::TIME).is_some() {
+                home::clock_words(facts.now, false, &mut buf);
+            } else {
+                let _ = buf.push_str("--:--");
+            }
             let mut date = String::<16>::new();
             if w.date {
                 facts.words(field::DATE, &mut date);

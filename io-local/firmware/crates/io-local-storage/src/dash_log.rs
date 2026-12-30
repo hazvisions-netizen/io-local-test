@@ -15,6 +15,13 @@
 //! Looking erases and programs nothing. [`DashLog::put`] does at most one erase or one page
 //! program a call, and says when there is more to do.
 //!
+//! After the eight dashboards come the teleprompter's places: one for its list of scripts and
+//! [`TEXT_PAGES`] for pages of their text. They are records like the others, and move with them,
+//! so a copy into the next block takes up to 43 pages and leaves 21. At the start only the heads of
+//! the text pages are looked at: what is in them is checked when it is read, and a page being
+//! written is one that the list does not name. A firmware from before them passes over
+//! these records, and leaves them behind the first time it copies.
+//!
 //! What a dashboard's bytes mean is not known here (`io-local-layout` checks them). A block
 //! with the audio log's header is left alone until the audio log has erased it.
 
@@ -27,12 +34,18 @@ pub const SLOTS: usize = 8;
 pub const MAX_BYTES: usize = 1984;
 /// Bytes in a name.
 pub const NAME: usize = 20;
+/// Pages of the teleprompter's scripts, and every place there is: the dashboards, the list of
+/// scripts, and those.
+pub const TEXT_PAGES: usize = 32;
+pub const PLACES: usize = SLOTS + 1 + TEXT_PAGES;
 const BLOCKS: usize = crate::saved_log::RESERVE_BLOCKS;
 const FIRST: u16 = DASH_FIRST;
 const LAST: u16 = DASH_FIRST + BLOCKS as u16 - 1;
 
 const _: () = assert!(FIRST == 996 && LAST == 999 && LAST < crate::saved_log::RESERVE_FIRST);
 const _: () = assert!(HEAD + MAX_BYTES <= PAGE - 4);
+// A block's copy: its header, every place, the record that makes it count, and room after that.
+const _: () = assert!(PLACES + 2 + 10 <= PAGES as usize);
 
 const BLOCK_MAGIC: u32 = 0x4244_534F; // "OSDB"
 const RECORD_MAGIC: u32 = 0x5244_534F; // "OSDR"
@@ -94,7 +107,7 @@ struct Move {
     dest: u8,
     page: u8,
     at: u8,
-    moved: [u8; SLOTS],
+    moved: [u8; PLACES],
 }
 
 pub struct DashLog {
@@ -107,8 +120,8 @@ pub struct DashLog {
     failing: bool,
     next_record: u32,
     /// Where each slot's record is in the active block (0: the slot is empty), and what it says.
-    pages: [u8; SLOTS],
-    infos: [Info; SLOTS],
+    pages: [u8; PLACES],
+    infos: [Info; PLACES],
     moving: Option<Move>,
     pub programs: u32,
     pub erases: u32,
@@ -153,6 +166,11 @@ fn record(page: &mut [u8; PAGE], slot: u8, kind: u8, sequence: u32, info: &Info,
     page[HEAD..HEAD + bytes.len()].copy_from_slice(bytes);
 }
 
+/// Whether these bytes (the first 20 of a block's first page, or more) are this store's header.
+pub fn is_block_header(head: &[u8]) -> bool {
+    head.len() >= BLOCK_HEAD && block_header_read(head).is_some()
+}
+
 enum Page {
     Blank,
     Spoiled,
@@ -171,8 +189,8 @@ impl DashLog {
             fails: 0,
             failing: false,
             next_record: 1,
-            pages: [0; SLOTS],
-            infos: [EMPTY; SLOTS],
+            pages: [0; PLACES],
+            infos: [EMPTY; PLACES],
             moving: None,
             programs: 0,
             erases: 0,
@@ -226,8 +244,12 @@ impl DashLog {
             && head[4..6] == VERSION.to_le_bytes()
             && word(&head, HEAD - 4) == crc32(&head[..HEAD - 4])
             && match kind {
-                KIND_PUT => (slot as usize) < SLOTS && (1..=MAX_BYTES).contains(&(info.len as usize)) && Self::sound(chip, at, page, &info, |_, _| {}),
-                KIND_EMPTY => (slot as usize) < SLOTS,
+                KIND_PUT => {
+                    (slot as usize) < PLACES
+                        && (1..=MAX_BYTES).contains(&(info.len as usize))
+                        && (slot as usize > SLOTS || Self::sound(chip, at, page, &info, |_, _| {}))
+                }
+                KIND_EMPTY => (slot as usize) < PLACES,
                 KIND_WHOLE => true,
                 _ => false,
             };
@@ -249,7 +271,7 @@ impl DashLog {
 
     /// Reads a block's records. `None`: its copy was cut short. Otherwise its first blank page.
     fn read_block<C: AudioChip + ?Sized>(&mut self, chip: &mut C, at: u8) -> Option<u8> {
-        (self.pages, self.infos) = ([0; SLOTS], [EMPTY; SLOTS]);
+        (self.pages, self.infos) = ([0; PLACES], [EMPTY; PLACES]);
         let mut whole = false;
         let mut page = 1;
         while (page as u32) < PAGES {
@@ -292,7 +314,7 @@ impl DashLog {
             }
             self.slot[at] = Slot::Free;
         }
-        (self.pages, self.infos) = ([0; SLOTS], [EMPTY; SLOTS]);
+        (self.pages, self.infos) = ([0; PLACES], [EMPTY; PLACES]);
     }
 
     /// Whether there is anything to store in.
@@ -310,7 +332,7 @@ impl DashLog {
 
     pub fn info(&self, slot: u8) -> Option<Info> {
         let at = slot as usize;
-        (at < SLOTS && self.pages[at] != 0).then(|| self.infos[at])
+        (at < PLACES && self.pages[at] != 0).then(|| self.infos[at])
     }
 
     /// The bytes of the dashboard in `slot`, into `out`: how many. `None`: there is none, or it
@@ -336,7 +358,7 @@ impl DashLog {
     /// one erase or one page program a call; [`Put::More`] means call again. `scratch` is a
     /// page to build in.
     pub fn put<C: AudioChip + ?Sized>(&mut self, chip: &mut C, reserve: Reserve, scratch: &mut [u8; PAGE], slot: u8, what: Option<(&str, &[u8])>) -> Result<Put, SaveError> {
-        if slot as usize >= SLOTS || what.is_some_and(|(name, bytes)| name.len() > NAME || bytes.is_empty() || bytes.len() > MAX_BYTES) {
+        if slot as usize >= PLACES || what.is_some_and(|(name, bytes)| name.len() > NAME || bytes.is_empty() || bytes.len() > MAX_BYTES) {
             return Err(SaveError::Refused);
         }
         self.available()?;
@@ -393,7 +415,7 @@ impl DashLog {
                 return Ok(());
             }
             self.slot[at] = Slot::Free;
-            self.moving = Some(Move { dest: at as u8, page: 0, at: 0, moved: [0; SLOTS] });
+            self.moving = Some(Move { dest: at as u8, page: 0, at: 0, moved: [0; PLACES] });
             return Ok(());
         }
         Err(self.available().err().unwrap_or(SaveError::NoRoom))
@@ -404,13 +426,13 @@ impl DashLog {
         let Some(mut moving) = self.moving.take() else { return };
         let dest = moving.dest;
         let sequence = if self.active == NONE { 1 } else { self.sequence[self.active as usize].saturating_add(1) };
-        while (moving.at as usize) < SLOTS && self.pages[moving.at as usize] == 0 {
+        while (moving.at as usize) < PLACES && self.pages[moving.at as usize] == 0 {
             moving.at += 1;
         }
         let written = if moving.page == 0 {
             block_header(scratch, sequence);
             self.program(chip, dest, 0, scratch)
-        } else if (moving.at as usize) < SLOTS {
+        } else if (moving.at as usize) < PLACES {
             let at = moving.at as usize;
             moving.at += 1;
             let info = self.infos[at];
@@ -435,7 +457,7 @@ impl DashLog {
                 self.slot[self.active as usize] = Slot::Bad;
             }
             self.pages = moving.moved;
-            for at in 0..SLOTS {
+            for at in 0..PLACES {
                 if self.pages[at] == 0 {
                     self.infos[at] = EMPTY;
                 }

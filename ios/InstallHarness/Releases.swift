@@ -218,7 +218,7 @@ import Foundation
     // MARK: The whole flow
 
     @MainActor func flow(_ glasses: PaperGlasses, _ folder: URL, free: Int64 = .max) throws -> FirstInstall {
-        FirstInstall(glasses: glasses, releases: try releases(), stock: file, folder: folder, layout: c.layout, freeSpace: { _ in free })
+        FirstInstall(glasses: glasses, sources: FirmwareSources(bundled: BundledFirmware(folder: nil), online: try releases()), stock: file, folder: folder, layout: c.layout, freeSpace: { _ in free })
     }
     @MainActor func empty(_ folder: URL) throws { try expect(!files.fileExists(atPath: folder.path), "left behind: \(listing(folder))") }
     @MainActor func settled() async { for _ in 0..<20 { await Task.yield() } }

@@ -25,6 +25,7 @@ use core::arch::global_asm;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
+use io_local_hal::blame::{self, Blame};
 use io_local_pac::{base, cmu, irq, mem, nvic_enable, pins, read32, write32};
 
 // ============================================================================
@@ -830,6 +831,29 @@ pub fn spend_boot_latch() {
     }
 }
 
+/// Something that can be switched off is being tried: a crash now is put down to it.
+static TO_BLAME: Blame = Blame::new();
+
+/// While `true`, a crash starts io-local again and not stock. Only for a trial that is off again
+/// after any reset, so it cannot crash the next start too, and only for as long as the crash is
+/// likely its doing. This start had armed the latch; the next one runs with it spent until it has
+/// shown that it runs, so a second crash then still ends in stock.
+pub fn blame_trial(on: bool) {
+    TO_BLAME.set(blame::BLOCKS, on);
+}
+
+/// The same for the extra memory. Only while its note is on the storage chip: the next start finds
+/// that and leaves the memory alone.
+pub fn blame_memory(on: bool) {
+    TO_BLAME.set(blame::MEMORY, on);
+}
+
+fn spend_boot_latch_for_crash() {
+    if TO_BLAME.crash_starts_stock() {
+        spend_boot_latch();
+    }
+}
+
 /// Safely write a 16-byte non-volatile milestone into the 1.0.8.13 Trial Latch sector
 /// (`slot_off` MUST be one of `0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0, 0x100, 0x110`).
 pub fn record_flight_slot(slot_off: u32, w0: u32, w1: u32, w2: u32, w3: u32) {
@@ -954,7 +978,7 @@ extern "C" fn _io_local_fault_dispatch(reason: u32, frame: *const u32) -> ! {
         core::ptr::write_volatile(&mut (*rec).mmfar, mmfar);
         core::ptr::write_volatile(&mut (*rec).bfar, bfar);
         // A crash sends the glasses back to stock, where the record below can be read.
-        spend_boot_latch();
+        spend_boot_latch_for_crash();
         record_flight_slot(0x100, reason, stage, cfsr, hfsr);
         record_flight_slot(0x110, stacked_pc, stacked_lr, mmfar, bfar);
     }
@@ -989,7 +1013,7 @@ fn io_local_panic(info: &PanicInfo) -> ! {
         let rec = mem::BOOT_RECORD_ADDR as *mut BootRecord;
         let stage = core::ptr::read_volatile(&(*rec).stage);
         core::ptr::write_volatile(&mut (*rec).reason, 1);
-        spend_boot_latch();
+        spend_boot_latch_for_crash();
         record_flight_slot(0x100, 1, stage, 0x5041_4E49, 0);
     }
     let _ = writeln!(io_local_hal::uart::UartWriter, "\n[IO-LOCAL-PANIC] {}", info);
@@ -1074,21 +1098,21 @@ pub extern "C" fn _io_local_rust_entry() -> ! {
         pmu_id as u32,
     );
 
-    io_local_hal::log_println!(
+    io_local_hal::log_plain!(
         "[BOOT] io-local OS v0.1.0 | chip=0x{:04X} pmu=0x{:04X} | WDT=8s armed",
         chip_id,
         pmu_id
     );
 
     if mpu_report.enabled {
-        io_local_hal::log_println!(
+        io_local_hal::log_plain!(
             "[BOOT] MPU enabled ({} regions, NOR_CTRL RO, icache={}, dcache={})",
             mpu_report.region_count,
             mpu_report.icache_enabled,
             mpu_report.dcache_enabled
         );
     } else {
-        io_local_hal::log_println!(
+        io_local_hal::log_plain!(
             "[BOOT] WARNING: MPU reports {} regions (< {}), skipping MPU enable",
             mpu_report.region_count,
             mpu::REQUIRED_REGIONS
@@ -1098,10 +1122,10 @@ pub extern "C" fn _io_local_rust_entry() -> ! {
     match mpu_report.nor_remap {
         mpu::NorRemapStatus::AlreadyClear => {}
         mpu::NorRemapStatus::Cleared => {
-            io_local_hal::log_println!("[BOOT] NOR remap bit (0x4019_00B0[1]) cleared");
+            io_local_hal::log_plain!("[BOOT] NOR remap bit (0x4019_00B0[1]) cleared");
         }
         mpu::NorRemapStatus::ClearFailed(raw) => {
-            io_local_hal::log_println!(
+            io_local_hal::log_plain!(
                 "[BOOT] WARNING: NOR remap bit failed to clear (0x4019_00B0=0x{:08X})",
                 raw
             );
@@ -1109,7 +1133,7 @@ pub extern "C" fn _io_local_rust_entry() -> ! {
     }
 
     if let Some(prev) = prev_record {
-        io_local_hal::log_println!(
+        io_local_hal::log_plain!(
             "[BOOT] prev boot={} stage={} reason={} cfsr=0x{:08X} mmfar=0x{:08X} analog={}",
             prev.boot_count,
             prev.stage,

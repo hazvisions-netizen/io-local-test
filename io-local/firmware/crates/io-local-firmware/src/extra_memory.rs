@@ -1,15 +1,16 @@
 //! The extra memory (PSRAM, 64 MiB in the map): the setting "Extra memory", which keeps its
-//! clock on once it has been checked, and the trial, a step at a time, each asked for by hand
-//! from Lens's Maintenance (diagnostics kind 38). What may be touched, when, and what a result means
-//! are in `io_local_hal::psram_keep` (the setting) and `psram_trial` (the checks and the steps); this
-//! is the glasses' side: the real registers and memory, the conditions, and the log (`[XMEM]` lines).
+//! clock on once it has been checked, and one test asked for by hand from Lens's Maintenance
+//! (diagnostics kind 38): whether it keeps its contents without the clock. What may be touched, when,
+//! and what a result means are in `io_local_hal::psram_keep` (the setting) and `psram_trial` (the
+//! checks and the test, step 5 of a trial whose other steps are gone); this is the glasses' side: the
+//! real registers and memory, the conditions, and the log (`[XMEM]` lines).
 //!
 //! Nothing uses the memory yet. What will has to ask [`available`].
 //!
 //! On 27 December 2026 an earlier trial hung the glasses, and only the crown held for ten seconds
 //! brought them back. The likely reason: the memory's clock comes from PLL1, which io-local
 //! switches off whenever neither the display nor the GPU draws, and a read of the memory then never
-//! ends. So its clock is held first (step 2), and looked at right before every touch.
+//! ends. So its clock is held first, and looked at right before every touch.
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -23,31 +24,25 @@ use io_local_bt::black_box::What;
 use io_local_protocol::system::{OwnSettings, SystemMessage};
 use io_local_hal::psram_keep::{self, Act, Around, Keep};
 use io_local_hal::psram_trial::{
-    self, Bad, CHECK_NOW, CMU, Changed, Conditions, FIRST_TOUCH, Found, FullTest, Memory, OffWait, Outcome, PLL1_ON, Retention, Step, Trial, Values,
-    Why, Wrong,
+    self, Bad, CHECK_NOW, CMU, Changed, Conditions, Found, Memory, OffWait, Outcome, PLL1_ON, RETAIN, Retention, SIX_WORDS, Trial, Values, Why,
 };
 use io_local_hal::{log_println, silicon, time};
 use io_local_storage::saved_log::key;
 
 const _: () = assert!(psram_trial::QUIET_MS >= crate::mic_capture::CHANGE_AFTER_MS);
 
-/// How long the display is given to draw the banner, and then to come to rest.
-const DRAWS_WITHIN_MS: u64 = 6_000;
-const RESTS_WITHIN_MS: u64 = 30_000;
 /// After the step's name has left for the phone and the storage chip, before the memory.
 const BEFORE_TOUCH_MS: u64 = 1_000;
-/// One piece of step 4, and the pause after it for everything else.
-const PIECE_US: u64 = 2_000;
-const PAUSE_MS: u64 = 4;
-/// Step 5: words written or read in one piece.
+/// Words the test writes or reads in one piece, and the pause after it for everything else.
 const RETAIN_PIECE: u32 = 2_048;
+const PAUSE_MS: u64 = 4;
 /// How long the controller may take to come to rest before the clock is kept after all.
 const AT_REST_WITHIN_US: u64 = 1_000;
 
 static TRIAL: Mutex<Cell<Trial>> = Mutex::new(Cell::new(Trial::new()));
 static FOUND: Mutex<Cell<Found>> =
-    Mutex::new(Cell::new(Found { pct: 0, kib: 0, wrote: 0, read: 0, bad: None, changed: Changed { words: 0, bits: 0 }, off_s: 0, want_s: 0 }));
-static ASKED: Signal<CriticalSectionRawMutex, Step> = Signal::new();
+    Mutex::new(Cell::new(Found { bad: None, changed: Changed { words: 0, bits: 0 }, off_s: 0, want_s: 0 }));
+static ASKED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static KEEP: Mutex<Cell<Keep>> = Mutex::new(Cell::new(Keep::new()));
 /// Step 5's pattern: how long it is to lie, and has lain; and that it is to be read back.
 static PATTERN: Mutex<Cell<OffWait>> = Mutex::new(Cell::new(OffWait::new(0)));
@@ -194,13 +189,20 @@ fn saved_setting() -> Option<u8> {
 }
 
 fn tell_cut() {
-    log_println!("[XMEM] the last check of the memory never ended: it is not tried again, and the setting is off");
+    log_println!("[XMEM] the glasses stopped or were restarted while the memory was tried, or in the minute after: it is not tried again, and the setting is off");
     crate::battery_care::tell("Extra memory is off", "Its last check did not finish");
+}
+
+/// The storage chip can be written from now on.
+pub fn storage_ready() {
+    keep(|keep| keep.storage_ready());
 }
 
 /// The setting was changed, on the glasses or from the phone.
 pub fn switched(on: bool) {
     let value = keep(|keep| keep.switched(on));
+    // This writes over the note, and without it a crash is not to be put down to the memory.
+    io_local_boot::blame_memory(false);
     crate::saved::set_u8(key::EXTRA_MEMORY, value);
     look();
 }
@@ -215,18 +217,18 @@ pub fn note() -> u8 {
 }
 
 /// The extra memory, while it may be used: its size in bytes. `Some` only when it was checked since
-/// the start, its clock is held and seen on, and no step of the trial is under way (steps 4
-/// and 5 write over it). It is reached through [`with_memory`] alone. For whoever uses it:
+/// the start, its clock is held and seen on, and the test is not under way (it writes over
+/// part of it). It is reached through [`with_memory`] alone. For whoever uses it:
 ///
 /// - It is not there while the glasses are folded or rest, during an update, with a low battery
 ///   or at a bad temperature: have something to fall back on.
-/// - What was written is not to be counted on after such a time, nor after a restart, until step 5
-///   of the trial has shown that it lasts without the clock.
+/// - What was written is not to be counted on after such a time, nor after a restart, until the
+///   test has shown that it lasts without the clock.
 /// - It is not cached, and the first 2 MiB are BOOT2's at every start.
 #[allow(dead_code)]
 pub fn available() -> Option<u32> {
     let ready = keep(|keep| keep.ready())
-        && with(|trial| trial.going().is_none())
+        && with(|trial| !trial.going())
         && (AROUND_ACCESS || (HOLDING.load(Relaxed) && pll() & PLL1_ON == PLL1_ON));
     ready.then_some(psram_trial::ROOM)
 }
@@ -298,27 +300,14 @@ async fn check() {
         Err(Why::Latch) => return unavailable(Why::Latch),
         Err(_) => return,
     }
-    if let Err(why) = psram_keep::as_tested(&look_at("by itself")).and_then(|()| take()) {
-        return unavailable(why);
-    }
-    // Before the first touch, and on the chip itself: a read that never ends must not come
-    // again at every start.
-    if !crate::saved::save_now(key::EXTRA_MEMORY, &[psram_keep::TRYING]) {
-        crate::saved::set_u8(key::EXTRA_MEMORY, keep(|keep| keep.to_save()));
-        return unavailable(Why::NoMark);
-    }
-    let step = (Step::SixWords as u8) << 4;
-    crate::black_box::note_at_once(What::Memory, step | 1);
-    Timer::after(Duration::from_millis(BEFORE_TOUCH_MS)).await;
-    let result = six_words_by_itself();
-    // Unless the wearer switched it meanwhile, which has written over the marker.
-    end_touch();
-    crate::black_box::note_at_once(What::Memory, step | match result { Ok(true) => 2, Ok(false) => 4, Err(_) => 3 });
-    match result {
+    match psram_keep::check(&mut Glasses).await {
         Ok(true) => {
             keep(|keep| keep.passed());
             log_println!("[XMEM] the extra memory is checked and its clock held: 64 MB ready");
             crate::events::post_os_event(crate::events::OsEvent::TimerTick);
+            // A test asked for in this minute begins after it.
+            Timer::after(Duration::from_millis(psram_keep::STEADY_AFTER_MS)).await;
+            psram_keep::steady(&mut Glasses);
         }
         Ok(false) => {
             if !keep(|keep| keep.put_off()) {
@@ -328,6 +317,49 @@ async fn check() {
             log_println!("[XMEM] the check is put off: the glasses were folded, switched or updated meanwhile");
         }
         Err(why) => unavailable(why),
+    }
+}
+
+/// The setting's check, on these glasses.
+struct Glasses;
+
+impl psram_keep::Side for Glasses {
+    // On the chip itself: a read that never ends must not come again at every start.
+    fn mark(&mut self) -> bool {
+        mark()
+    }
+    fn unmark(&mut self) {
+        unmark();
+    }
+    fn blame(&mut self, on: bool) {
+        io_local_boot::blame_memory(on);
+    }
+    fn take(&mut self) -> Result<(), Why> {
+        psram_keep::as_tested(&look_at("by itself")).and_then(|()| take())
+    }
+    async fn words(&mut self) -> Result<bool, Why> {
+        let step = SIX_WORDS << 4;
+        crate::black_box::note_at_once(What::Memory, step | 1);
+        Timer::after(Duration::from_millis(BEFORE_TOUCH_MS)).await;
+        let result = six_words_by_itself();
+        crate::black_box::note_at_once(What::Memory, step | match result { Ok(true) => 2, Ok(false) => 4, Err(_) => 3 });
+        result
+    }
+}
+
+fn mark() -> bool {
+    let marked = crate::saved::save_now(key::EXTRA_MEMORY, &[psram_keep::TRYING]);
+    if !marked {
+        // It waits to be written like any other value, and must not be later.
+        crate::saved::set_u8(key::EXTRA_MEMORY, keep(|keep| keep.to_save()));
+    }
+    marked
+}
+
+/// Unless the wearer switched it meanwhile, which has written over the note.
+fn unmark() {
+    if saved_setting() == Some(psram_keep::TRYING) {
+        crate::saved::save_now(key::EXTRA_MEMORY, &[keep(|keep| keep.to_save())]);
     }
 }
 
@@ -360,31 +392,13 @@ fn six_words_by_itself() -> Result<bool, Why> {
 }
 
 /// A message from the phone, and the answer to it.
-pub fn answer(step: Option<u32>, release: bool, json: &mut heapless::String<192>) {
+pub fn answer(step: Option<u32>, json: &mut heapless::String<192>) {
     let mut refused = None;
-    if release {
-        match with(Trial::let_go) {
-            Ok(true) => {
-                settle_hold();
-                log_println!("[XMEM] the trial lets the clock go; CMU E4={:08X}", pll());
-            }
-            Ok(false) => {}
-            Err(why) => refused = Some(why),
-        }
-    } else if step == Some(CHECK_NOW) {
+    if step == Some(CHECK_NOW) {
         refused = check_now().err();
     } else if let Some(number) = step {
-        let free = if keep(|keep| keep.checking()) { Err(Why::Busy) } else { Ok(()) };
-        let now = conditions();
-        match free.and(Step::from_number(number).ok_or(Why::Order)).and_then(|step| with(|trial| trial.ask(step, &now)).map(|()| step)) {
-            Ok(step) => {
-                found(|found| if step == Step::All { *found = Found::default() } else { found.bad = None });
-                if let Some(want_ms) = psram_trial::off_time_ms(number) {
-                    critical_section::with(|cs| PATTERN.borrow(cs).set(OffWait::new(want_ms)));
-                    found(|found| (found.off_s, found.want_s) = (0, (want_ms / 1_000) as u32));
-                }
-                ASKED.signal(step);
-            }
+        match begin(number) {
+            Ok(()) => ASKED.signal(()),
             Err(why) => {
                 log_println!("[XMEM] step {} refused: {}", number, why.word());
                 refused = Some(why);
@@ -393,6 +407,19 @@ pub fn answer(step: Option<u32>, release: bool, json: &mut heapless::String<192>
     }
     let (trial, found) = critical_section::with(|cs| (TRIAL.borrow(cs).get(), FOUND.borrow(cs).get()));
     let _ = trial.answer(&found, refused, json);
+}
+
+/// The test is asked for, with its time. Any other number is refused.
+fn begin(number: u32) -> Result<(), Why> {
+    let want_ms = psram_trial::off_time_ms(number).ok_or(Why::Order)?;
+    if keep(|keep| keep.checking()) {
+        return Err(Why::Busy);
+    }
+    let now = conditions();
+    with(|trial| trial.ask(&now))?;
+    critical_section::with(|cs| PATTERN.borrow(cs).set(OffWait::new(want_ms)));
+    found(|found| (found.bad, found.off_s, found.want_s) = (None, 0, (want_ms / 1_000) as u32));
+    Ok(())
 }
 
 /// The phone wants step 5's pattern read back now: refused where the memory may not be touched, and
@@ -454,7 +481,7 @@ impl core::fmt::Display for Word {
     }
 }
 
-/// Read and log step 1's registers. Nothing awaits in here: what was true before is true after.
+/// Read and log the registers. Nothing awaits in here: what was true before is true after.
 fn look_at(when: &str) -> Values {
     let values = Values::read(io_local_boot::probe_read32);
     let [choice, gate_a, on, reset, gate_b] = values.aon.map(Word);
@@ -473,139 +500,29 @@ fn look_at(when: &str) -> Values {
     values
 }
 
-fn may_go_on(step: Step) -> Result<(), Why> {
+fn may_go_on() -> Result<(), Outcome> {
     let now = conditions();
-    with(|trial| trial.go_on(step, &now))
+    with(|trial| trial.go_on(&now)).map_err(Outcome::Stopped)
 }
 
-/// Step 1. A banner makes the display draw; when it stands still PLL1 goes off by itself.
-async fn read() -> Result<(), Outcome> {
-    crate::battery_care::tell("Extra memory", "Reading its values");
-    let drawing = wait_for(DRAWS_WITHIN_MS, 2, || silicon::pll1_in_use().0).await.map(|()| look_at("drawing"))?;
-    let resting = wait_for(RESTS_WITHIN_MS, 20, || !silicon::pll1_in_use().1).await.map(|()| look_at("idle"))?;
-    psram_trial::judge(&drawing, &resting).map_err(Outcome::Failed)
-}
-
-/// Until `seen`, looking every few milliseconds. What was seen still holds when this returns.
-async fn wait_for(most_ms: u64, every_ms: u64, seen: impl Fn() -> bool) -> Result<(), Outcome> {
-    let since = time::now_ms();
-    loop {
-        may_go_on(Step::Read).map_err(Outcome::Stopped)?;
-        if seen() {
-            return Ok(());
-        }
-        if time::now_ms() - since > most_ms {
-            return Err(Outcome::Stopped(Why::NotSeen));
-        }
-        Timer::after(Duration::from_millis(every_ms)).await;
-    }
-}
-
-/// Step 2.
-fn hold() -> Result<(), Outcome> {
-    may_go_on(Step::Hold).map_err(Outcome::Stopped)?;
-    let before = pll();
-    with(Trial::hold);
-    settle_hold();
-    let after = pll();
-    log_println!("[XMEM] holding the clock: CMU E4 was {:08X}, is {:08X}", before, after);
-    if after & PLL1_ON != PLL1_ON {
-        with(Trial::undo_hold);
-        settle_hold();
-        return Err(Outcome::Failed(Why::PllOff));
-    }
-    Ok(())
-}
-
-/// Right before the first touch of a step: everything looked at once more, the controller too.
+/// Right before the first touch: everything looked at once more, the controller too.
 /// Nothing awaits between this and the touch.
-fn ready(step: Step) -> Result<(), Outcome> {
-    may_go_on(step).map_err(Outcome::Stopped)?;
+fn ready() -> Result<(), Outcome> {
+    may_go_on()?;
     let values = look_at("before the touch");
     values.set_up().map_err(Outcome::Failed)?;
     if values.pll_on() { Ok(()) } else { Err(Outcome::Failed(Why::PllOff)) }
 }
 
-fn say_bad(step: u32, bad: Bad) -> Outcome {
-    log_println!("[XMEM] step {}: the word at {:08X} read {:08X}, not {:08X}", step, bad.addr, bad.read, bad.want);
+fn say_bad(bad: Bad) -> Outcome {
+    log_println!("[XMEM] step 5: the word at {:08X} read {:08X}, not {:08X}", bad.addr, bad.read, bad.want);
     found(|found| found.bad = Some(bad.addr));
     Outcome::Failed(Why::Word)
 }
 
-/// Step 3.
-fn six_words() -> Result<(), Outcome> {
-    ready(Step::SixWords)?;
-    let start = time::now_us();
-    let first = touch(|memory| memory.read(FIRST_TOUCH)).map_err(Outcome::Failed)?;
-    log_println!("[XMEM] step 3: the first word answered: {:08X}, in {} us", first, time::now_us() - start);
-    let held = touch(psram_trial::six_words).map_err(Outcome::Failed)?.map_err(|bad| say_bad(3, bad))?;
-    log_println!("[XMEM] step 3: six words written twice, read back and put back; they held {:08X?}", held);
-    Ok(())
-}
-
-/// Step 4.
-async fn all() -> Result<(), Outcome> {
-    ready(Step::All)?;
-    let mut test = touch(FullTest::begin).map_err(Outcome::Failed)?.map_err(|bad| say_bad(4, bad))?;
-    let size = test.size();
-    found(|found| found.kib = size >> 10);
-    log_println!(
-        "[XMEM] step 4: {} KiB answer{}; testing all of it",
-        size >> 10,
-        if size == psram_trial::ROOM { "" } else { ", and the addresses above them are the same words again" }
-    );
-    let since = time::now_ms();
-    // Time spent writing and reading alone, for the speeds.
-    let mut busy_us = [0u64; 2];
-    let mut said = 0;
-    loop {
-        may_go_on(Step::All).map_err(Outcome::Stopped)?;
-        let kind = test.pass() as usize & 1;
-        let start = time::now_us();
-        let piece = touch(|memory| {
-            loop {
-                // A piece may end a pass, and then the next piece is of the other kind.
-                match test.step(memory, 256) {
-                    Ok(more) if !more || test.pass() as usize & 1 != kind || time::now_us() - start >= PIECE_US => return Ok(more),
-                    Ok(_) => {}
-                    Err(wrong) => return Err(wrong),
-                }
-            }
-        });
-        let more = match piece.map_err(Outcome::Failed)? {
-            Ok(more) => more,
-            Err(Wrong::Word(bad)) => return Err(say_bad(4, bad)),
-            Err(Wrong::Shared { bad, apart }) => {
-                log_println!("[XMEM] step 4: two addresses {} KiB apart are the same word", apart >> 10);
-                return Err(say_bad(4, bad));
-            }
-        };
-        busy_us[kind] += time::now_us() - start;
-        let done = test.done_pct();
-        found(|found| found.pct = done);
-        if done / 10 != said {
-            said = done / 10;
-            log_println!("[XMEM] step 4: {}%", done);
-        }
-        if !more {
-            break;
-        }
-        Timer::after(Duration::from_millis(PAUSE_MS)).await;
-    }
-    // Each kind went over the whole twice.
-    let rate = |us: u64| (2 * u64::from(size >> 10) * 1_000_000 / us.max(1)) as u32;
-    let (wrote, read) = (rate(busy_us[0]), rate(busy_us[1]));
-    found(|found| (found.wrote, found.read) = (wrote, read));
-    log_println!(
-        "[XMEM] step 4: {} MiB, every word its own address and then turned over, read back whole; {} KiB/s written, {} KiB/s read; {} s",
-        size >> 20, wrote, read, (time::now_ms() - since) / 1_000
-    );
-    Ok(())
-}
-
-/// Step 5 wants the clock on or off, whatever the setting and step 2 hold.
+/// Step 5 wants the clock on or off, whatever the setting holds.
 fn part(on: bool) {
-    with(|trial| trial.part(Some(on)));
+    with(|trial| trial.part(on));
     look();
     settle_hold();
 }
@@ -619,7 +536,7 @@ fn watch_pattern() {
     let (due, off_ms) = critical_section::with(|cs| {
         let cell = PATTERN.borrow(cs);
         let mut wait = cell.get();
-        let due = wait.look(time::now_ms(), pll(), silicon::pll1_in_use().1, silicon::pll1_starts());
+        let due = wait.look(time::now_ms(), pll(), silicon::pll1_in_use(), silicon::pll1_starts());
         cell.set(wait);
         (due, wait.off_ms)
     });
@@ -633,18 +550,18 @@ fn watch_pattern() {
 async fn retain() -> Result<(), Outcome> {
     let test = Retention::new(time::now_us() as u32);
     part(true);
-    begin_touch(Step::Retain).await;
+    begin_touch().await?;
     let written = write_pattern(test).await;
     end_touch();
     written?;
     DUE.reset();
     part(false);
-    crate::black_box::note_at_once(What::Memory, (Step::Retain as u8) << 4 | 5);
+    crate::black_box::note_at_once(What::Memory, RETAIN << 4 | 5);
     log_println!("[XMEM] step 5: 1 MiB written; it now lies there with the clock let go; CMU E4={:08X}", pll());
     loop {
         DUE.wait().await;
         part(true);
-        begin_touch(Step::Retain).await;
+        begin_touch().await?;
         let read = read_pattern(test).await;
         end_touch();
         match read {
@@ -668,71 +585,61 @@ async fn retain() -> Result<(), Outcome> {
 }
 
 async fn write_pattern(test: Retention) -> Result<(), Outcome> {
-    ready(Step::Retain)?;
+    ready()?;
     for from in (0..Retention::WORDS).step_by(RETAIN_PIECE as usize) {
-        may_go_on(Step::Retain).map_err(Outcome::Stopped)?;
-        touch(|memory| test.write(memory, from, RETAIN_PIECE)).map_err(Outcome::Failed)?.map_err(|bad| say_bad(5, bad))?;
+        may_go_on()?;
+        touch(|memory| test.write(memory, from, RETAIN_PIECE)).map_err(Outcome::Failed)?.map_err(say_bad)?;
         Timer::after(Duration::from_millis(PAUSE_MS)).await;
     }
     Ok(())
 }
 
 async fn read_pattern(test: Retention) -> Result<Changed, Outcome> {
-    ready(Step::Retain)?;
+    ready()?;
     let mut changed = Changed::default();
     for from in (0..Retention::WORDS).step_by(RETAIN_PIECE as usize) {
-        may_go_on(Step::Retain).map_err(Outcome::Stopped)?;
+        may_go_on()?;
         touch(|memory| test.compare(memory, from, RETAIN_PIECE, &mut changed)).map_err(Outcome::Failed)?;
         Timer::after(Duration::from_millis(PAUSE_MS)).await;
     }
     Ok(changed)
 }
 
-/// Before a step touches the memory. Should it hang: the next start says at which step, even after
-/// the crown was held; and with the setting on, that start does not make its own check.
-async fn begin_touch(step: Step) {
+/// Before the test touches the memory. Should it hang: the next start says so, even after
+/// the crown was held; and with the setting on, that start does not make its own check. Without
+/// that note on the chip nothing is touched. (Switched off since, the clock goes and [`ready`] refuses.)
+async fn begin_touch() -> Result<(), Outcome> {
     if keep(|keep| keep.on()) {
-        crate::saved::save_now(key::EXTRA_MEMORY, &[psram_keep::TRYING]);
-    }
-    crate::black_box::note_at_once(What::Memory, (step as u8) << 4 | 1);
-    Timer::after(Duration::from_millis(BEFORE_TOUCH_MS)).await;
-}
-
-/// It did not hang: the marker goes at once, or a restart soon after would be taken for a hang. Also
-/// before an update, which nothing is written during and which ends in a restart.
-pub fn end_touch() {
-    if saved_setting() == Some(psram_keep::TRYING) {
-        crate::saved::save_now(key::EXTRA_MEMORY, &[keep(|keep| keep.to_save())]);
-    }
-}
-
-async fn make(step: Step) -> Result<(), Outcome> {
-    let result = match step {
-        Step::Read => return read().await,
-        Step::Hold => return hold(),
-        Step::Retain => retain().await,
-        Step::SixWords | Step::All => {
-            begin_touch(step).await;
-            let result = if step == Step::All { all().await } else { six_words() };
-            end_touch();
-            result
+        if !mark() {
+            return Err(Outcome::Failed(Why::NoMark));
         }
-    };
-    let end = match result {
-        Ok(()) if step == Step::Retain && critical_section::with(|cs| FOUND.borrow(cs).get().changed.words) > 0 => 6,
-        Ok(()) => 2,
-        Err(outcome) => outcome.number(),
-    };
-    crate::black_box::note_at_once(What::Memory, (step as u8) << 4 | end);
-    result
+        io_local_boot::blame_memory(true);
+    }
+    crate::black_box::note_at_once(What::Memory, RETAIN << 4 | 1);
+    Timer::after(Duration::from_millis(BEFORE_TOUCH_MS)).await;
+    Ok(())
 }
 
-/// Asleep until a step is asked for, and makes that one, once; or until the setting's check is due.
+/// It did not hang: the note goes at once, or a restart soon after would be taken for a hang. Also
+/// before an update, which nothing is written during, and any other restart the glasses choose.
+pub fn end_touch() {
+    psram_keep::steady(&mut Glasses);
+}
+
+async fn make() -> Outcome {
+    let outcome = retain().await.err().unwrap_or(Outcome::Passed);
+    let kept = critical_section::with(|cs| FOUND.borrow(cs).get().changed.words) == 0;
+    let end = if outcome == Outcome::Passed && !kept { 6 } else { outcome.number() };
+    crate::black_box::note_at_once(What::Memory, RETAIN << 4 | end);
+    outcome
+}
+
+/// Asleep until the test is asked for, and makes it, once; or until the setting's check is due.
 #[embassy_executor::task]
 pub async fn task() {
     loop {
-        let step = match select3(ASKED.wait(), CHECK.wait(), LET_GO.wait()).await {
-            Either3::First(step) => step,
+        match select3(ASKED.wait(), CHECK.wait(), LET_GO.wait()).await {
+            Either3::First(()) => {}
             Either3::Second(()) => {
                 check().await;
                 continue;
@@ -746,18 +653,17 @@ pub async fn task() {
                 }
                 continue;
             }
-        };
-        // Step 1 has to see the clock go off with the display.
+        }
         look();
-        log_println!("[XMEM] step {} begun, as the phone asked", step as u32);
-        let outcome = make(step).await.err().unwrap_or(Outcome::Passed);
-        with(|trial| trial.finish(step, outcome));
+        log_println!("[XMEM] step 5 begun, as the phone asked");
+        let outcome = make().await;
+        with(|trial| trial.finish(outcome));
         settle_hold();
         look();
         match outcome.why() {
-            None => log_println!("[XMEM] step {} PASSED", step as u32),
-            Some(why) if outcome.number() == 3 => log_println!("[XMEM] step {} FAILED: {}", step as u32, why.word()),
-            Some(why) => log_println!("[XMEM] step {} STOPPED: {}", step as u32, why.word()),
+            None => log_println!("[XMEM] step 5 PASSED"),
+            Some(why) if outcome.number() == 3 => log_println!("[XMEM] step 5 FAILED: {}", why.word()),
+            Some(why) => log_println!("[XMEM] step 5 STOPPED: {}", why.word()),
         }
     }
 }

@@ -21,11 +21,21 @@ struct RelayBackend: GlassesBackend {
         let feed = try await brain.glance()
         // Asked for from the desktop, so a fault can be looked into without a tap on the phone.
         if feed.wantLog == true { await GlassesLink.shared.sendLogWhenAsked() }
+        // The relay is there: what was marked while it was not goes to it.
+        await MomentsRunner.shared.handOver()
         return feed
     }
+    func mark(id: String, at: Date) async throws { try await MomentsRunner.shared.tapped(id: id, at: at) }
     func agents() async throws -> [AgentInfo] { try await brain.agents() }
     func recent() async throws -> [RecentMeeting] { try await brain.recent() }
     func todoDone(title: String) async throws { try await brain.todoDone(title) }
+    func todoDone(_ todo: GlanceFeed.Todo) async throws {
+        if let id = todo.reminder { try await DayKeeper.shared.done(id) } else { try await brain.todoDone(todo.title) }
+    }
+    func todoLate(tag: UInt32, known: GlanceFeed.Todo?) async throws {
+        if let known { try await todoDone(known) } else if await DayKeeper.shared.remindersOn { try await DayKeeper.shared.done(tag: tag) }
+    }
+    func lists() async -> DayLists? { await DayKeeper.shared.today() }
     func agentSummary(pane: String) async throws -> AgentSummary { try await relay.agentSummary(pane) }
     func agentAnswer(pane: String, choice: String, mark: String) async throws {
         try await relay.agentAnswer(pane, choice: choice, mark: mark)
@@ -109,7 +119,7 @@ final class GlassesLink {
         sendingLog = true
         Task {
             defer { sendingLog = false }
-            LinkJournal.note("the desktop asked for the glasses' log")
+            LinkJournal.note("the desktop asked for the glasses' log", soon: true)
             try? await sendLog()
         }
     }
@@ -123,6 +133,18 @@ final class GlassesLink {
     /// Whether the glasses keep sound on their own storage while the phone is away.
     func keepsSound() async throws -> Bool {
         try await GlassesStorage.keeping(live()).keep
+    }
+
+    /// Whether the glasses may save dashboards and settings on their storage; nil if they do not say.
+    func storageStanding() async throws -> GlassesStorage.Standing {
+        try await GlassesStorage.standing(live())
+    }
+
+    /// Agreed to in Maintenance: test the storage and take it, without keeping sound.
+    func takeStorage() async throws {
+        let session = try live()
+        UserDefaults.standard.set(true, forKey: GlassesStorage.storeAgreedKey)
+        try await GlassesStorage.prepare(session, agreed: true)
     }
 
     /// Switch keeping sound on the glasses on or off, from Maintenance. The choice is noted:
@@ -181,22 +203,37 @@ final class GlassesLink {
         try await GlassesStorage.forget(live())
     }
 
-    /// The trial of the glasses' extra memory (`ExtraMemory`): how it stands; one step of it, to
-    /// its end; its clock let go. Each is written in the phone's log.
+    /// The test of the glasses' extra memory (`ExtraMemory`): how it stands; begun; its pattern read
+    /// back now. Each is written in the phone's log.
     func memoryState() async throws -> ExtraMemory.State {
         try await ExtraMemory.ask(live())
     }
 
-    func memoryStep(_ step: ExtraMemory.Step, off: ExtraMemory.OffTime, progress: @escaping @Sendable (ExtraMemory.State) -> Void) async throws -> ExtraMemory.State {
-        try await ExtraMemory.make(live(), step, off: off, note: { LinkJournal.note($0) }, progress: progress)
+    func testMemory(off: ExtraMemory.OffTime) async throws -> ExtraMemory.State {
+        try await ExtraMemory.test(live(), off: off, note: { LinkJournal.note($0) })
     }
 
     func checkMemoryPattern() async throws -> ExtraMemory.State {
         try await ExtraMemory.checkNow(live(), note: { LinkJournal.note($0) })
     }
 
-    func releaseMemory() async throws -> ExtraMemory.State {
-        try await ExtraMemory.release(live(), note: { LinkJournal.note($0) })
+    /// The kept settings of the battery-powered chips (`HeldRecord`): how they compare. Only asked.
+    func heldRecord() async throws -> HeldRecord.State {
+        try await HeldRecord.ask(live())
+    }
+
+    /// "Mark my own voice" (`WearerMark`): how it stands on the glasses, or switched there.
+    func wearerMark(on: Bool? = nil) async throws -> WearerMark.State {
+        let state = try await WearerMark.ask(live(), on: on)
+        if let on { LinkJournal.note("mark my own voice: switched \(on ? "on" : "off")") }
+        return state
+    }
+
+    /// The microphone's sound collected in blocks (`MicBlocks`): how it stands, or switched.
+    func micBlocks(on: Bool? = nil) async throws -> MicBlocks.State {
+        let state = try await MicBlocks.ask(live(), on: on)
+        if let on { LinkJournal.note("microphone in blocks: switched \(on ? "on" : "off")") }
+        return state
     }
 
     /// One step of setting up the glasses' compass (`CompassSetup`): asked, and waited for.
@@ -258,8 +295,22 @@ final class GlassesLink {
         return made
     }
 
+    @ObservationIgnored private var timeWatch: [any NSObjectProtocol] = []
+
+    /// The glasses keep the time and the time zone's rule by themselves; what they cannot know is that
+    /// the phone was taken to another zone or its clock was set.
+    private func watchTime() {
+        guard timeWatch.isEmpty else { return }
+        for name in [Notification.Name.NSSystemTimeZoneDidChange, .NSSystemClockDidChange, UIApplication.significantTimeChangeNotification] {
+            timeWatch.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { GlassesLink.shared.post(.clock) }
+            })
+        }
+    }
+
     func start() {
         guard enabled, loop == nil else { return }
+        watchTime()
         UIDevice.current.isBatteryMonitoringEnabled = true
         loop = Task { [weak self] in
             while !Task.isCancelled {
@@ -283,6 +334,7 @@ final class GlassesLink {
         loop?.cancel()
         loop = nil
         BluetoothCentral.shared.letGo()
+        LostGlasses.shared.clear()
         session = nil
         state = .off
     }
@@ -317,7 +369,12 @@ final class GlassesLink {
         Task { try? await Relay.current?.releaseGlasses() }
         readyAt = nil
         let known = UserDefaults.standard.string(forKey: Self.knownKey).flatMap(UUID.init(uuidString:))
-        let link = BluetoothLink(known: known)
+        let link = BluetoothLink(known: known) { [weak self] why in
+            Task { @MainActor in
+                guard let self, self.enabled, self.state != .connected else { return }
+                self.state = why.map(State.waiting) ?? .searching
+            }
+        }
         defer { link.close() }
         do {
             let found = try await link.open()
@@ -334,16 +391,24 @@ final class GlassesLink {
             bridge.post(.pause(until: ListeningPause.shared.until))
             bridge.post(.timers(Timers.shared.wire))
             let ticker = Task {
+                var turn = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(15))
                     bridge.post(.refresh)
+                    // Once an hour: the glasses' own clock drifts.
+                    turn += 1
+                    if turn % 240 == 0 { bridge.post(.clock) }
                 }
             }
+            // Whether they are open or folded, as they last said it: folded glasses are not missed.
+            let wear = Task { for await open in session.opened { LostGlasses.shared.seen(worn: open) } }
             defer {
+                wear.cancel()
                 ticker.cancel()
                 self.session = nil
                 self.bridge = nil
                 GlassesEars.shared.disconnected()
+                WakeAlarms.shared.disconnected()
                 HostedApps.shared.disconnected()
                 GlassesMirror.shared.disconnected()
             }
@@ -357,7 +422,10 @@ final class GlassesLink {
             return false
         } catch {
             LinkJournal.note("Lens gave the link up: \(error.localizedDescription)")
-            if !Task.isCancelled { state = .waiting(error.localizedDescription) }
+            if !Task.isCancelled {
+                state = .waiting(error.localizedDescription)
+                if readyAt != nil { LostGlasses.shared.down() }
+            }
         }
         return readyAt.map { Date().timeIntervalSince($0) > 10 } ?? false
     }
@@ -365,45 +433,51 @@ final class GlassesLink {
     private func ready(_ session: GlassesSession) async {
         self.session = session
         own.connected()
+        alerts.connected()
         state = .connected
         readyAt = Date()
+        LostGlasses.shared.back()
         if let status = try? await session.status() {
             firmware = status.firmware
             battery = status.battery
         }
-        // io-local starts with its own defaults every time. Put back what was last saved from Lens.
+        // io-local starts with its own defaults every time. Put back what was last saved from Lens; another
+        // firmware may have more settings or fewer, and then those that both know (`SavedSettings`).
         if let saved = UserDefaults.standard.data(forKey: Self.settingsKey),
-           let current = try? await session.readSettings(), current.count == saved.count, current != saved {
-            _ = try? await session.writeSettings(saved)
+           let current = try? await session.readSettings(), let restored = SavedSettings.restored(saved, onto: current) {
+            _ = try? await session.writeSettings(restored)
+            if saved.count != current.count { LinkJournal.note("the glasses have \(current.count) bytes of settings and \(saved.count) were saved: those both know were put back") }
         }
+        Task { await WakeAlarms.shared.connected(session) }
         Ahead.shared.glassesConnected()
         GlassesEars.shared.connected(session)
         keepSoundByDefault(session)
         CompassKeeper.shared.glassesConnected()
         HostedApps.shared.connected(session)
         GlassesDashboards.shared.connected(session)
+        Teleprompter.shared.connected(session)
         GlassesMirror.shared.connected(session)
     }
 
     // MARK: Settings, straight to the glasses
 
     /// Send an io-local build to the glasses over this connection: the desktop's, or with `published` that
-    /// release from GitHub. They check it, write it and restart; the connection ends there and Lens
-    /// finds them again by itself.
+    /// release, from GitHub or from this Lens itself. They check it, write it and
+    /// restart; the connection ends there and Lens finds them again by itself.
     func install(_ offer: Relay.IoLocalUpdate, published: PublishedRelease? = nil, progress: @escaping @Sendable (Double) -> Void) async throws {
         let relay = Relay.current
         guard published != nil || relay != nil else { throw RelayError.badURL }
         let session = try live()
         let payload: Data
         if let published {
-            payload = try await PublishedReleases().piece(.payload, of: published)
+            payload = try await FirmwareSources().piece(.payload, of: published)
         } else {
             guard let relay else { throw RelayError.badURL }
             payload = try await relay.ioLocalPayload()
         }
         let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         guard payload.count == offer.size, hash == offer.sha256 else {
-            throw RNLink.Failure("The update changed on your relay while it was being fetched. Check again.")
+            throw RNLink.Failure(published != nil ? "The update from GitHub is not the one that was offered. Check again." : "The update changed on your relay while it was being fetched. Check again.")
         }
         LinkJournal.note("sending \(offer.version) to the glasses")
         try await session.install(payload, crc32: offer.crc32, sha256: offer.sha256, progress: progress)
@@ -443,6 +517,38 @@ final class GlassesLink {
             own.failed(turn: turn)
             throw error
         }
+    }
+
+    /// The rules for alerts, kept on the glasses in the same way (`AlertRules`).
+    private(set) var alerts = AlertRulesShown()
+
+    func readAlertRules() async {
+        guard let session, connected, alerts.has != false else { return }
+        for _ in 0..<(alerts.has == nil ? 2 : 1) {
+            let turn = alerts.turn
+            guard let answer = try? await session.alertRules() else { continue }
+            if session === self.session { alerts.answered(answer.rules, turn: turn) }
+            return
+        }
+        if session === self.session, connected, alerts.has == nil { alerts.unknown() }
+    }
+
+    func changeAlertRules(_ rules: AlertRules) async throws {
+        let session = try live()
+        alerts.changing(rules)
+        let turn = alerts.turn
+        do {
+            let answer = try await session.alertRules(rules)
+            if session === self.session { alerts.answered(answer.rules, turn: turn) }
+        } catch {
+            alerts.failed(turn: turn)
+            throw error
+        }
+    }
+
+    /// How far up the wearer looks now, in degrees; nil when the glasses do not know.
+    func headNow() async throws -> Double? {
+        try await live().alertRules().head
     }
 
     private static func settings(from raw: Data) -> GlassesSettings {
@@ -487,7 +593,7 @@ final class GlassesLink {
         }
         let back = try await session.writeSettings(Data(raw))
         // io-local forgets its settings when it restarts, so Lens puts them back on the next connection.
-        UserDefaults.standard.set(back, forKey: Self.settingsKey)
+        UserDefaults.standard.set(SavedSettings.kept(back, over: UserDefaults.standard.data(forKey: Self.settingsKey)), forKey: Self.settingsKey)
         return (Self.settings(from: back), Self.picture(from: back))
     }
 }

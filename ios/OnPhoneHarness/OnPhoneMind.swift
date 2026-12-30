@@ -137,6 +137,33 @@ private func relayLike(sorts: JSONValue = Say.claude("GENERAL"), answers: String
         try same(Stub.asked.count, 0)
     }
 
+    await test("an alarm needs no AI and no network, and is told apart from a timer") {
+        Stub.lay()
+        let bench = Bench(PhoneFirst())
+        let made = try await bench.mind.answer("Set an alarm for 6:30 on weekdays")
+        try same(made, ["answer": "Alarm set for 6:30 AM on weekdays.", "from": "timer", "timer": ["alarm": ["minute": 390, "days": 31, "date": "", "label": ""], "at": .string(PhoneMind.stamp(bench.clock.now))]])
+        let rest = await bench.later(try await bench.say("Hey Claude, cancel all my alarms."))
+        try same(rest["timers"]?[0]?["alarm"]?["all"], true)
+        try same(try await bench.mind.answer("cancel the timer")["timer"]?["cancel"], true)
+        try same(Stub.asked.count, 0)
+    }
+
+    await test("a moment is marked with no AI and no network, and nothing is said to be thought about") {
+        Stub.lay()
+        let bench = Bench(PhoneFirst())
+        let reply = try await bench.say("So it is forty. Hey Claude, mark that")
+        try expect(reply["pushes"] == nil, reply.text)
+        let rest = await bench.later(reply)
+        try same(rest["pushes"], ["Marked 11:04"])
+        try same(rest["mark"], ["at": .string(PhoneMind.stamp(bench.clock.now)), "note": ""])
+        let noted = try await bench.mind.answer("Note: the blue one was better.")
+        try same(noted["mark"]?["note"], "The blue one was better.")
+        try same(noted["from"], "mark")
+        // Without the pause it is something to do, as ever.
+        try expect(try await bench.mind.answer("Note buy stamps")["mark"] == nil, "a to-do became a mark")
+        try same(Stub.asked.count, 0)
+    }
+
     await test("something to be kept goes to Reminders with its time, and never twice") {
         relayLike(sorts: call("add_todo", ["title": "Call the front desk", "due": "2026-03-13T16:00"]))
         let bench = Bench()
@@ -187,6 +214,46 @@ private func relayLike(sorts: JSONValue = Say.claude("GENERAL"), answers: String
                               ("New task call Ann", "Call Ann"), ("make a note that Sam is off", "Sam is off"), ("Remember the milk", "The milk"), ("set a reminder to pay rent", "Pay rent")] {
             try same(PhoneMind.title(of: said), title, said)
         }
+    }
+
+    await test("with Apple's model and no relay what is heard is kept in Memory, a to-do is taken, and a question is answered from it") {
+        Stub.lay()
+        let defaults = UserDefaults(suiteName: "lens-onphone-\(UUID().uuidString)")!, clock = Watch(), ears = Script()
+        let phone = FakePhone(.success(AIReply(text: "", data: ["found": true, "answer": "The valve is worn out.", "lines": [1], "agreed": []])))
+        let setup = PhoneSetup(defaults: defaults, keys: KeysInMemory([:]), meter: freshMeter(), phone: phone)
+        let text = try KeptText(folder: FileManager.default.temporaryDirectory.appendingPathComponent("lens-apple-\(UUID().uuidString)"))
+        let memory = PhoneMemory(text: { text }, ai: { setup.ai() }, keeps: { setup.kept.keepsText == true }, now: { clock.now })
+        let mind = PhoneMind(.init(recogniser: { _ in ears }, ai: { setup.ai() }, translation: FakeTranslation(), settings: { setup.mind(phrase: nil) },
+                                   day: { .init() }, now: { clock.now }, past: { try await memory.reply($0, $1) }))
+        /// As `PhoneBrain.proactive` does it.
+        func hear(_ said: String) async throws -> JSONValue {
+            let made = try await mind.heard(ears.sound(said))
+            if let line = setup.kept.line(made, at: clock.now) { try text.add(line) }
+            clock.pass(60)
+            return made
+        }
+        // As it comes live talk is let go, whoever answers, and that is said.
+        _ = try await hear("The boiler man said the pressure valve is worn out.")
+        try same(try text.span() == nil, true, "kept without having been asked to")
+        let none = try await mind.answer("What did the boiler man tell me?")["answer"]?.string ?? ""
+        try expect(none.contains("Live talk is not kept"), none)
+        // Switched on in the Memory tab while "This phone" was open with its older copy, where Apple's model is then chosen.
+        var page = setup.kept
+        setup.kept.keepsText = true
+        setup.kept.usesWords = true
+        page.account = false
+        setup.answer(as: page)
+        try expect(setup.kept.keepsText == true && setup.kept.usesWords == true && !setup.usesAccount, "choosing Apple's model switched it off")
+        try same(PhoneSetup(defaults: defaults, keys: KeysInMemory([:]), meter: freshMeter(), phone: phone).kept, setup.kept, "after a restart")
+        _ = try await hear("The boiler man said the pressure valve is worn out.")
+        let asked = try await hear("Hey Assistant, remind me to call the boiler man.")
+        try same(await mind.rest(asked["pending"]?.string ?? "")["reminders"], [["title": "Call the boiler man", "due": .null]])
+        try same(try text.lines(from: .distantPast, to: .distantFuture).count, 2)
+        let answer = try await mind.answer("What did the boiler man tell me about the valve?")
+        try same(answer["from"], "memory")
+        try expect(answer["answer"]?.string?.hasPrefix("The valve is worn out. (") == true, answer.text)
+        try same(phone.asked.count, 1)
+        try same(Stub.asked.count, 0, "something left the phone")
     }
 
     await test("no key and no Apple model is said plainly, in Lens and on the glasses, and nothing breaks") {
@@ -359,6 +426,7 @@ private func relayLike(sorts: JSONValue = Say.claude("GENERAL"), answers: String
         try same(made["todos"]?.array?.compactMap { $0["dueShort"]?.string }, ["overdue 2h", "tmrw", ""])
         try same([made["lastQuestion"], made["lastAnswer"]], ["What is the capital of France?", "Paris."])
         try same(made["rain"]?["bars"], "000120000000")
+        try same(made["hasAgents"], JSONValue.bool(false))
         try expect(!Stub.asked.contains { $0.body.text.contains("Lunch") || $0.body.text.contains("Pay rent") }, "the calendar or Reminders were sent")
         var wet = day
         wet.weather?.rainStart = now + 1200

@@ -17,7 +17,10 @@ final class PieceQueue {
         pieces.append(Piece(url: url, seq: seq))
     }
 
-    /// Lets go of what is left, files and all: the meeting is over.
+    /// Starts afresh. The files of what is left stay where they are (`PieceShelf` sends them).
+    func setAside() { pieces = [] }
+
+    /// Lets go of what is left, files and all.
     func discard() {
         for piece in pieces { try? FileManager.default.removeItem(at: piece.url) }
         pieces = []

@@ -18,15 +18,17 @@ enum GlassesWire {
         case pause
         /// The timers running on this phone (see `timers(_:now:)`), or empty.
         case timers
-
-        /// Fields added after the first firmware with a dashboard. Glasses that do not know one
-        /// yet refuse it, and that is not an error.
-        var isExtra: Bool {
-            switch self {
-            case .agenda, .rain, .sun, .place, .live, .pause, .timers: true
-            default: false
-            }
-        }
+        /// Whether there are coding agents to show (`1` or `0`). The glasses save it, and have Agents in
+        /// their menu only after a `1`.
+        case hasAgents
+        /// What on the dashboard cannot be relied on, the calendar and the to-dos (see `stale`), or empty.
+        case stale
+        /// Where the next event is (see `place(_:)`), or empty.
+        case eventPlace
+        /// A marked moment is safe on the phone: its `at` (see `GlassesMark`). The glasses then forget it.
+        case marked
+        /// How many minutes old what they were last sent is (see `fresh(weather:calendar:todos:agents:battery:)`).
+        case fresh
 
         /// How many bytes the glasses keep.
         var capacity: Int {
@@ -47,8 +49,19 @@ enum GlassesWire {
             case .navRoute: 256
             case .live: liveBytes + 16
             case .timers: timersBytes
+            case .hasAgents: 1
+            case .stale: 64
+            case .eventPlace: 48
+            case .marked: 10
+            case .fresh: 32
             }
         }
+    }
+
+    /// How old each part of the dashboard is, in minutes, by the phone's knowledge; nil says nothing
+    /// about one, and the glasses go on counting. They mark by themselves what has become old.
+    static func fresh(weather: Int?, calendar: Int?, todos: Int?, agents: Int?, battery: Int?) -> String {
+        [weather, calendar, todos, agents, battery].map { $0.map(String.init) ?? "-" }.joined(separator: " ")
     }
 
     enum List: String, Sendable {
@@ -184,18 +197,27 @@ enum GlassesWire {
             /// `pause`: keep nothing heard for `arg` minutes, or with 0 listen again. `approve`: answer what
             /// agent `index` is waiting on; `arg` is its number times four plus the answer's (see `answers`).
             case pause, approve
+            /// Two taps on the temple marked a moment: see `GlassesMark`.
+            case mark
+            /// A to-do ticked off while the phone was away: `index`, `rev` and `arg` are the bytes of its tag.
+            case todoLate
         }
         let kind: Kind
         let index: Int
         let rev: Int
         let arg: Int
+        /// Only with `mark`.
+        var at: Int?
+        var age: Int?
+
+        var tag: UInt32 { UInt32(index & 0xFF) << 16 | UInt32(rev & 0xFF) << 8 | UInt32(arg & 0xFF) }
     }
 
     static func action(from envelope: RNLink.Envelope) -> Action? {
         guard envelope.kind == 7, let name = envelope.json["action"]?.string, let kind = Action.Kind(rawValue: name),
               let index = envelope.json["index"]?.int, let rev = envelope.json["rev"]?.int, let arg = envelope.json["arg"]?.int
         else { return nil }
-        return Action(kind: kind, index: index, rev: rev, arg: arg)
+        return Action(kind: kind, index: index, rev: rev, arg: arg, at: envelope.json["at"]?.int, age: envelope.json["age"]?.int)
     }
 
     /// Text the way the glasses can show it: one line of spaces, plain punctuation, and no longer than
@@ -245,6 +267,19 @@ enum GlassesWire {
             let title = text(entry.title, bytes: 26).replacingOccurrences(of: "\n", with: " ")
             return title.isEmpty ? nil : "\(start) \(end) \(leave) \(title)"
         }.joined(separator: "\n")
+    }
+
+    /// The words for the calendar, then those for the to-dos.
+    static func stale(calendar: String, todos: String) -> String {
+        calendar.isEmpty && todos.isEmpty ? "" : text(calendar, bytes: 31) + separator + text(todos, bytes: 31)
+    }
+
+    /// The minute the event starts, as in `agenda`, and where it is.
+    static func place(_ place: DayLists.Place?, calendar: Calendar = .current) -> String {
+        guard let place else { return "" }
+        let parts = calendar.dateComponents([.hour, .minute], from: place.start)
+        let name = text(place.name, bytes: 32)
+        return name.isEmpty ? "" : "\((parts.hour ?? 0) * 60 + (parts.minute ?? 0)) \(name)"
     }
 
     /// `bytes` in UTF-8, cut between characters and ending in "..." when something was cut.

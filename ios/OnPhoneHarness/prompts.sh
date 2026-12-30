@@ -3,7 +3,7 @@
 # change. With --check it only says whether the copies are in step, as test.sh does.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-for name in prompts.json rules.mjs VERSION; do
+for name in prompts.json rules.mjs media.mjs VERSION; do
   copy="ios/Lens/Resources/prompts/$name"
   [ "$name" = VERSION ] && copy="ios/Lens/Resources/prompts/prompts-version.txt"
   if [ "${1:-}" = --check ]; then

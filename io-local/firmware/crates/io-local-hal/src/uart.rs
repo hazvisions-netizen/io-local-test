@@ -201,20 +201,101 @@ pub fn _print(args: fmt::Arguments<'_>) {
     writer.flush();
 }
 
+/// A line of the log. The end of the line is written here, once, and not at each of the lines.
+#[inline(never)]
+pub fn _println(args: fmt::Arguments<'_>) {
+    _print(format_args!("{}\n", args));
+}
+
+/// Which table has this build's words: six letters or figures, a new one for each build. A line
+/// says it, so a table never expands the lines of another build.
+#[cfg(feature = "log-codes")]
+const LOG_ID: &[u8; 6] = match option_env!("IO_LOCAL_LOG_ID") {
+    Some(id) => match id.as_bytes().first_chunk() {
+        Some(six) if id.len() == 6 => six,
+        _ => panic!("IO_LOCAL_LOG_ID is six letters or figures"),
+    },
+    None => panic!("the feature log-codes needs IO_LOCAL_LOG_ID, see build-candidate.sh"),
+};
+
+/// The same in the ELF, beside the words, for `tools/log_words.py`.
+#[cfg(feature = "log-codes")]
+#[used]
+#[unsafe(link_section = ".logtext.id")]
+static LOG_ID_KEPT: [u8; 6] = *LOG_ID;
+
+/// A line of the log without its words. `words` is never read: it is not in the image, and where
+/// it lies in its section of the ELF is the line's code.
+#[cfg(feature = "log-codes")]
+#[inline(never)]
+pub fn _coded(words: &'static [u8], args: fmt::Arguments<'_>) {
+    let _guard = UartTxGuard::acquire();
+    let mut writer = LineBufWriter::new();
+    let _ = write_coded(&mut writer, LOG_ID, words.as_ptr() as usize as u16, args);
+    writer.flush();
+}
+
+/// `~`, the build's six, the code as four hexadecimal figures, the values parted by `\x1f`, a sum
+/// over code and values as four more, and the end of the line. An end of line within a value is
+/// written `\x1e`. The relay (`relay/glasses-log.mjs`) shows a line whose sum is wrong as it is.
+pub fn write_coded(out: &mut impl Write, id: &[u8; 6], code: u16, args: fmt::Arguments<'_>) -> fmt::Result {
+    struct Summed<'a, W: Write> {
+        out: &'a mut W,
+        sum: u16,
+    }
+    impl<W: Write> Write for Summed<'_, W> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for (i, part) in s.split('\n').enumerate() {
+                if i > 0 {
+                    self.add("\x1e")?;
+                }
+                self.add(part)?;
+            }
+            Ok(())
+        }
+    }
+    impl<W: Write> Summed<'_, W> {
+        fn add(&mut self, s: &str) -> fmt::Result {
+            self.sum = s.bytes().fold(self.sum, |sum, b| sum.wrapping_mul(31).wrapping_add(b as u16));
+            self.out.write_str(s)
+        }
+    }
+    out.write_str("~")?;
+    out.write_str(core::str::from_utf8(id).unwrap_or("??????"))?;
+    let mut line = Summed { out, sum: 0 };
+    write!(line, "{:04x}", code)?;
+    line.write_fmt(args)?;
+    let sum = line.sum;
+    write!(line.out, "{:04x}\n", sum)
+}
+
+#[doc(hidden)]
+#[cfg(feature = "log-codes")]
+pub use io_local_log_words::coded;
+
+/// A line of the log. With the feature `log-codes` its words are not in the image.
+#[cfg(feature = "log-codes")]
 #[macro_export]
-macro_rules! log_print {
+macro_rules! log_println {
     ($($arg:tt)*) => {
-        $crate::uart::_print(core::format_args!($($arg)*))
+        $crate::uart::coded!($crate::uart::_coded; $($arg)*)
     };
 }
 
+#[cfg(not(feature = "log-codes"))]
 #[macro_export]
 macro_rules! log_println {
-    () => {
-        $crate::uart::_print(core::format_args!("\n"))
-    };
     ($($arg:tt)*) => {
-        $crate::uart::_print(core::format_args!("{}\n", core::format_args!($($arg)*)))
+        $crate::log_plain!($($arg)*)
+    };
+}
+
+/// A line of the log that is whole in every build: what must be readable with nothing but the
+/// glasses, such as how the last run ended.
+#[macro_export]
+macro_rules! log_plain {
+    ($($arg:tt)*) => {
+        $crate::uart::_println(core::format_args!($($arg)*))
     };
 }
 
@@ -316,5 +397,18 @@ mod places_tests {
             bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             same(f32::from_bits(bits));
         }
+    }
+}
+
+#[cfg(test)]
+mod coded_tests {
+    extern crate std;
+
+    /// The same line is in `relay/test/glasses-log.test.mjs`.
+    #[test]
+    fn a_coded_line_is_what_the_relay_reads() {
+        let mut out = std::string::String::new();
+        super::write_coded(&mut out, b"k3f2ab", 0x1f3, format_args!("{}\x1f{:.1}", "a\nb", 2.5)).unwrap();
+        assert_eq!(out, "~k3f2ab01f3a\x1eb\x1f2.50491\n");
     }
 }

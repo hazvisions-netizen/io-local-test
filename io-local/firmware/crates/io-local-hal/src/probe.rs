@@ -14,6 +14,7 @@ use core::fmt;
 use io_local_pac::{mem, read32};
 
 use crate::mic::{self, Journal, SpiStep};
+use crate::mic_blocks::{self, Before};
 use crate::{ispi, silicon};
 
 /// Where the note is kept: in the RAM that survives a warm reset, between the boot records
@@ -48,6 +49,23 @@ pub fn cut_count_read() -> u8 {
 
 pub fn cut_count_write(count: u8) {
     unsafe { core::ptr::write_volatile(CUT_COUNT_ADDR as *mut u32, CUT_COUNT_MARK | count as u32) }
+}
+
+/// How many resets came with the bone-conduction pickup open since the phone last switched it: a
+/// word between the note and the count above, with a mark of its own in the same way.
+const PICKUP_RESETS_ADDR: u32 = MARKER_ADDR + 4;
+const PICKUP_RESETS_MARK: u32 = 0x4D56_5200;
+
+pub const fn pickup_resets_unpack(word: u32) -> u8 {
+    if word & 0xFFFF_FF00 == PICKUP_RESETS_MARK { word as u8 } else { 0 }
+}
+
+pub fn pickup_resets_read() -> u8 {
+    pickup_resets_unpack(unsafe { read32(PICKUP_RESETS_ADDR) })
+}
+
+pub fn pickup_resets_write(count: u8) {
+    unsafe { core::ptr::write_volatile(PICKUP_RESETS_ADDR as *mut u32, PICKUP_RESETS_MARK | count as u32) }
 }
 
 /// What became of trying the DMA unit for the microphone (`mic_dma::Tried`): the word between
@@ -212,6 +230,26 @@ pub fn journal_write(journal: &Journal) {
     }
 }
 
+/// Where the note of how the DMA unit and its lines were is kept, while the sound is collected in
+/// blocks: after the journal, in the same RAM.
+pub const BLOCKS_BEFORE_ADDR: u32 = MARKER_ADDR + 0x40;
+
+/// That note, or `None` if there is none.
+pub fn blocks_before_read() -> Option<Before> {
+    let mut words = [0u32; mic_blocks::BEFORE_WORDS];
+    for (i, word) in words.iter_mut().enumerate() {
+        *word = unsafe { read32(BLOCKS_BEFORE_ADDR + 4 * i as u32) };
+    }
+    Before::unpack(&words)
+}
+
+/// Keep that note. Plain RAM; not a hardware register and not flash.
+pub fn blocks_before_write(before: &Before) {
+    for (i, word) in before.pack().iter().enumerate() {
+        unsafe { core::ptr::write_volatile((BLOCKS_BEFORE_ADDR + 4 * i as u32) as *mut u32, *word) }
+    }
+}
+
 /// Make one register change on an internal-SPI slave: read, then write `(old & !clear) | set`,
 /// under the same semaphore every other user of that bus takes. Returns the value read and the
 /// value written; `None`, with nothing written, if the read did not come.
@@ -298,6 +336,9 @@ mod tests {
         // The count's word is not the note's, nor inside the journal that follows.
         assert!(CUT_COUNT_ADDR > MARKER_ADDR && CUT_COUNT_ADDR + 4 <= JOURNAL_ADDR);
         assert!(DMA_TRIED_ADDR == CUT_COUNT_ADDR + 4 && DMA_TRIED_ADDR + 4 <= JOURNAL_ADDR);
+        // So for the resets with the pickup open.
+        assert_eq!([0, u32::MAX, CUT_COUNT_MARK | 1, PICKUP_RESETS_MARK, PICKUP_RESETS_MARK | 2].map(pickup_resets_unpack), [0, 0, 0, 0, 2]);
+        assert!(PICKUP_RESETS_ADDR == MARKER_ADDR + 4 && PICKUP_RESETS_ADDR + 4 == CUT_COUNT_ADDR);
     }
 
     #[test]
@@ -380,6 +421,9 @@ mod tests {
         assert_eq!(JOURNAL_ADDR, 0x202E_1010);
         assert!(JOURNAL_ADDR >= MARKER_ADDR + 4);
         assert!(JOURNAL_ADDR + 4 * mic::JOURNAL_WORDS as u32 <= mem::RAM_LOG_ADDR);
+        // And the note after it, clear of the notes other parts keep from 0x202E_1800 on.
+        assert!(JOURNAL_ADDR + 4 * mic::JOURNAL_WORDS as u32 <= BLOCKS_BEFORE_ADDR);
+        assert!(BLOCKS_BEFORE_ADDR + 4 * mic_blocks::BEFORE_WORDS as u32 <= mem::BOOT_RECORD_ADDR + 0x1800);
     }
 
     #[test]

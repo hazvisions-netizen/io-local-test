@@ -227,6 +227,10 @@ pub fn glasses_battery_pct(sys: &SystemSnapshot) -> u8 {
 /// Format the quiet top-left corner clock whisper (`"18:47 周日 20日"`).
 pub fn format_corner_clock(sys: &SystemSnapshot) -> String<24> {
     let mut out = String::new();
+    if !sys.clock_known {
+        let _ = out.push_str("--:--");
+        return out;
+    }
     let wd = sys.weekday_zh();
     match (!wd.is_empty(), sys.day > 0) {
         (true, true) => {

@@ -10,7 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ -f local.env ] && . ./local.env
 MAC="${LENS_MAC_HOST:-mac}"
-THERE=Developer/lens-install-check
+# LENS_MAC_SUFFIX: an end for the folder, for a second copy of this tree at the same time.
+THERE="Developer/lens-install-check${LENS_MAC_SUFFIX:-}"
 if [ "${1:-}" = --fixtures ]; then
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT

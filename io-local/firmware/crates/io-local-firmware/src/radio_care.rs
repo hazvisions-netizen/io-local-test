@@ -180,6 +180,7 @@ impl Care {
         black_box::set_radio_restarts(restarts + 1);
         black_box::note(What::RadioRestart, restarts + 1);
         log_println!("[BT] watch: restarting the glasses for the radio (time {} in a row)", restarts + 1);
+        crate::extra_memory::end_touch();
         saved::flush("a restart for the radio");
         charge_feed::poke();
         io_local_boot::soc_reset(false);

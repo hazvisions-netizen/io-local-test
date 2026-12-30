@@ -220,6 +220,9 @@ function wake(text, waiting, now, phrase = DEFAULT_PHRASE) {
   const said = after(heard, phrase);
   if (said !== null) {
     const rest = tidyLine(said);
+    // "Mark that" is all there is to it, and a note that has come to its end is one: neither waits for more.
+    const mark = markSaid(rest);
+    if (mark && (!mark.note || /[.!]$/.test(rest))) return { question: rest, waiting: null };
     // A few words and no end to the sentence: the rest is probably in the next piece.
     if (wordCount(rest) < 3 || (wordCount(rest) < 6 && !/[.?!]$/.test(rest))) return { question: "", waiting: { said: rest, at: now } };
     return { question: rest, waiting: null };
@@ -470,6 +473,34 @@ function nowWords(now) {
   return `It is ${time(new Date(now))} on ${day(0)}, local time. The days before: ${days([-1, -2, -3, -4, -5, -6, -7])}. ` +
     `The days ahead: ${days([1, 2, 3, 4, 5, 6, 7])}.`;
 }
+
+// Whether the words mark this moment, and with what: { note: "" } for "mark that", { note } for "note: the blue
+// one was better", or null. "Note buy stamps", with no pause after it, "make a note to ...", "remind me" and
+// "remember to" stay things to do: `isCapture`.
+function markSaid(said) {
+  const text = clean(said, 2000).replace(/[\u2019`]/g, "'")
+    .replace(/^(?:(?:hey|ok|okay|so|and|um|uh|please)[,.]?\s+)*(?:(?:can|could|would|will) you\s+)?(?:please\s+)?/i, "");
+  if (/^(?:mark|bookmark|flag|save|remember|highlight)[,:]?\s+(?:that|this|it|(?:that|this|the) (?:moment|bit|part|point|spot|time))(?:[,]?\s+(?:please|for me|for later|down|now))*[.!?\s]*$/i.test(text)) return { note: "" };
+  const note = /^note(?:[,:.]\s*(?:that\s+)?|\s+that\s+|\s+this[,:]\s+)([\p{L}\p{N}"'$].*)$/iu.exec(text);
+  if (!note || text.endsWith("?")) return null;
+  return { note: note[1][0].toUpperCase() + note[1].slice(1, 300) };
+}
+
+// A line of what was heard without the marking in it, for showing what was being said at a mark: "it is forty.
+// Hey Claude, mark that" is "it is forty.", and a line that is nothing else is "".
+function withoutMark(text, phrase = DEFAULT_PHRASE) {
+  const heard = String(text || "").replace(/\s+/g, " ").trim();
+  const said = after(heard, phrase);
+  if (said === null) return markSaid(heard)?.note === "" ? "" : heard;
+  if (!markSaid(tidyLine(said))) return heard;
+  let from = 0;
+  if (phrase === DEFAULT_PHRASE) for (const match of heard.matchAll(CALL)) from = match.index;
+  else from = made.find(heard)[0];
+  return heard.slice(0, from).trim();
+}
+
+// What is said back, and on the glasses' own banner: the time on a 24-hour clock.
+const markedAt = (now) => `Marked ${two(new Date(now).getHours())}:${two(new Date(now).getMinutes())}`;
 
 // Whether the wearer plainly told it to keep something, as against asking something. Only these openings
 // count, so a question is never put on the list by accident: "remember when we ...?" is a question.
@@ -855,18 +886,450 @@ function sayCards(phrases, language, limits = LENS, { say: wanted = true } = {})
   return cards;
 }
 
+// --- alarms ---------------------------------------------------------------------------------------------------
+// An alarm asked for out loud: "set an alarm for seven", "wake me up at half past six on weekdays", "cancel my
+// 7 AM alarm", "snooze". Like the timers above: the words in, and what they ask for out. The phone keeps the
+// alarms and gives them to the glasses.
+
+const DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+const dayAt = (word) => DAY_NAMES.findIndex((name) => word === name || word === name + "s");
+const HALVES = new Map([["am", "am"], ["morning", "am"], ["pm", "pm"], ["afternoon", "pm"], ["evening", "pm"], ["night", "pm"], ["tonight", "pm"]]);
+const ALARM_FILLER = new Set(("alarm alarms wake me up clock o'clock am pm morning mornings afternoon evening night tonight today tomorrow every each day days daily " +
+  "everyday weekday weekdays weekend weekends through until off switch turn shut only once next this i i'd i'll need want like would get noon midnight").split(" "));
+
+// The words alone, with "7:30" kept whole: "Set an alarm for 7:30 a.m." is set an alarm for 7:30 am.
+function alarmWords(said) {
+  return String(said ?? "").toLowerCase().replace(/[’`]/g, "'")
+    .replace(/(\d)\.(\d\d)\b/g, "$1:$2").replace(/\b([ap])\s?\.?\s?m\b\.?/g, " $1m ").replace(/(\d)([ap]m)\b/g, "$1 $2").replace(/(\d)([ap])\.?\s?m\b\.?/g, "$1 $2m ")
+    .replace(/(\d)([a-z])/g, "$1 $2").replace(/([a-z])(\d)/g, "$1 $2")
+    .replace(/[^a-z0-9:' ]+/g, " ").replace(/:(?!\d)/g, " ").replace(/'s\b/g, "")
+    .split(/\s+/).filter((word) => word && word !== "o'clock" && word !== "oclock");
+}
+
+// A whole number at `at` that is no "a": [value, words taken], or null.
+const countAt = (words, at) => {
+  const number = words[at] === undefined || words[at] === "a" || words[at] === "an" ? null : numberAt(words, at);
+  return number && Number.isInteger(number[0]) ? number : null;
+};
+
+// A time of day at `at`: { hour, minute, exact, taken }, or null. `exact`: morning or evening cannot be asked about.
+function clockAt(words, at) {
+  const fixed = { noon: 12, midday: 12, midnight: 0 }[words[at]];
+  if (fixed !== undefined) return { hour: fixed, minute: 0, exact: true, taken: 1 };
+  const figures = /^(\d{1,2}):(\d\d)$/.exec(words[at]) || /^(\d{1,2})([0-5]\d)$/.exec(words[at]);
+  if (figures) {
+    const [hour, minute] = [Number(figures[1]), Number(figures[2])];
+    return hour < 24 && minute < 60 ? { hour, minute, exact: hour === 0 || hour > 12, taken: 1 } : null;
+  }
+  // "half past seven", "quarter to eight", "ten past six".
+  const part = { half: 30, quarter: 15 }[words[at]];
+  const some = part ? [part, 1] : countAt(words, at);
+  if (some && some[0] > 0 && some[0] < 60) {
+    let next = at + some[1];
+    if (words[next] === "minutes" || words[next] === "minute") next += 1;
+    const back = ["to", "till", "before"].includes(words[next]);
+    const hour = back || words[next] === "past" || words[next] === "after" ? countAt(words, next + 1) : null;
+    if (hour && hour[0] >= 1 && hour[0] <= 12) {
+      return { hour: back ? (hour[0] + 10) % 12 + 1 : hour[0], minute: back ? 60 - some[0] : some[0], exact: false, taken: next + 1 + hour[1] - at };
+    }
+  }
+  const hour = part ? null : countAt(words, at);
+  if (!hour || hour[0] > 23) return null;
+  // "seven thirty", "seven oh five".
+  let taken = hour[1];
+  let minute = 0;
+  const oh = ["oh", "o", "zero"].includes(words[at + taken]) ? 1 : 0;
+  const more = countAt(words, at + taken + oh);
+  if (more && (oh ? more[0] < 10 : more[0] >= 10 && more[0] < 60)) {
+    minute = more[0];
+    taken += oh + more[1];
+  }
+  return { hour: hour[0], minute, exact: hour[0] === 0 || hour[0] > 12, taken };
+}
+
+// The first time of day in the words, and whether it is said to be in the morning or not: { at, taken, minutes },
+// the one or two minutes of the day it can be. A number just after "at" or "for" is looked at first.
+function timeIn(words) {
+  const starts = words.map((_, at) => at).sort((a, b) => ["at", "for"].includes(words[b - 1]) - ["at", "for"].includes(words[a - 1]) || a - b);
+  for (const at of starts) {
+    const clock = clockAt(words, at);
+    if (!clock) continue;
+    const half = clock.exact ? "" : HALVES.get(words[at + clock.taken]) || words.map((word) => HALVES.get(word)).find(Boolean) || "";
+    // Twelve at night is midnight.
+    const night = clock.hour === 12 && half === "pm" && words.some((word) => word === "night" || word === "tonight");
+    const hours = clock.exact ? [clock.hour] : half === "am" || night ? [clock.hour % 12] : half === "pm" ? [clock.hour % 12 + 12] : [clock.hour % 12, clock.hour % 12 + 12];
+    return { at, taken: clock.taken, minutes: hours.map((hour) => hour * 60 + clock.minute) };
+  }
+  return null;
+}
+
+// The days it is to ring: { days } for every week, a bit for each from Monday, or { ahead } for the one day
+// 1 to 7 days on; both 0 when no day is said.
+function daysIn(words, today) {
+  const has = (...some) => some.some((word) => words.includes(word));
+  const each = has("every", "each");
+  if (has("daily", "everyday") || (each && words.some((word, at) => (word === "every" || word === "each") && ["day", "morning", "evening", "night"].includes(words[at + 1])))) return { days: 127, ahead: 0 };
+  let days = (has("weekday", "weekdays", "workday", "workdays") ? 31 : 0) | (has("weekends") || (each && has("weekend")) ? 96 : 0);
+  const named = words.map((word, at) => [dayAt(word), at]).filter(([day]) => day >= 0);
+  named.forEach(([day, at], index) => {
+    days |= 1 << day;
+    // "Monday to Friday".
+    if (index && ["to", "through", "until"].includes(words[at - 1]) && named[index - 1][1] === at - 2) {
+      for (let d = named[index - 1][0]; d !== day; d = (d + 1) % 7) days |= 1 << d;
+    }
+  });
+  if (named.length === 1 && days === 1 << named[0][0] && !each && !words[named[0][1]].endsWith("ys")) {
+    return { days: 0, ahead: (named[0][0] - today + 6) % 7 + 1 };
+  }
+  return { days, ahead: !days && has("tomorrow") ? 1 : 0 };
+}
+
+const minuteSaid = (minute) => `${Math.floor(minute / 60) % 12 || 12}:${two(minute % 60)} ${minute < 720 ? "AM" : "PM"}`;
+function daysSaid(days) {
+  if (days === 127) return "every day";
+  if (days === 31) return "on weekdays";
+  if (days === 96) return "on weekends";
+  const names = DAY_NAMES.filter((_, day) => days >> day & 1).map((name) => name[0].toUpperCase() + name.slice(1, 3));
+  return "every " + (names.length > 1 ? names.slice(0, -1).join(", ") + " and " : "") + names[names.length - 1];
+}
+
+// What alarm the words ask for at `now`, or null when they ask for none. `timer` is where the phone looks for it,
+// beside the timers. One of:
+//   { answer, timer: { alarm: { minute, days, date, label } } }   set one: `minute` after midnight; `days` a bit for
+//       each day of the week from Monday, or 0 and `date` ("2026-12-30") for one that rings once
+//   { answer, timer: { alarm: { cancel: true, all, minutes, label } } }   take away the one at one of `minutes`, the one
+//       called `label`, every one, or the only one; one that rings is stopped
+//   { answer, timer: { alarm: { snooze: true } } }   nine minutes more for the one that rings
+//   { answer }   no alarm that can be set; the answer says why
+function alarmSaid(said, now) {
+  let words = alarmWords(said);
+  while (["hey", "ok", "okay", "so", "and", "um", "uh", "please"].includes(words[0])) words = words.slice(1);
+  if (["can", "could", "would", "will"].includes(words[0]) && words[1] === "you") words = words.slice(2);
+  if (words[0] === "please") words = words.slice(1);
+  if (words.includes("timer") || words.includes("timers")) return null;
+  const alarm = words.findIndex((word) => word === "alarm" || word === "alarms");
+  const plain = (word) => FILLER.has(word) || ALARM_FILLER.has(word);
+  if (words[0] === "snooze" && words.slice(1).every((word) => plain(word) || ["nine", "9", "minute", "minutes"].includes(word))) {
+    return { answer: "Nine more minutes.", timer: { alarm: { snooze: true } } };
+  }
+  const waking = words[0] === "wake" && words[1] === "me";
+  if (alarm < 0 && !waking) return null;
+
+  const clock = timeIn(words);
+  const labelled = (gone, taken) => labelOf([...words.slice(0, gone), ...words.slice(gone + taken)].filter((word) => !plain(word) && dayAt(word) < 0));
+  const off = ["turn", "switch", "shut"].includes(words[0]) && words.includes("off");
+  if (off || ["cancel", "stop", "clear", "delete", "remove", "end", "kill", "dismiss"].includes(words[0])) {
+    if (alarm < 0) return null;
+    const all = words[alarm] === "alarms" || words.slice(1, alarm).some((word) => word === "all" || word === "every");
+    const minutes = !all && clock ? clock.minutes : [];
+    const label = all ? "" : labelOf((clock ? [...words.slice(1, clock.at), ...words.slice(clock.at + clock.taken)] : words.slice(1)).filter((word) => !plain(word) && dayAt(word) < 0));
+    return { answer: all ? "Alarms cancelled." : "Alarm cancelled.", timer: { alarm: { cancel: true, all, minutes, label } } };
+  }
+  const wanting = ["i", "i'd", "i'll"].includes(words[0]) && ["need", "want", "like", "would"].includes(words[1]) && alarm <= 5;
+  if (!(waking || wanting || alarm === 0 || ["set", "start", "create", "make", "put", "give", "add", "new", "another"].includes(words[0]))) return null;
+
+  const at = new Date(now);
+  const dayOn = (ahead) => new Date(at.getFullYear(), at.getMonth(), at.getDate() + ahead);
+  const set = (minute, days, ahead, label) => {
+    const day = dayOn(ahead);
+    const when = days ? daysSaid(days) : ahead === 0 ? "today" : ahead === 1 ? "tomorrow" : "on " + weekday(day);
+    const name = label ? label[0].toUpperCase() + label.slice(1) + " alarm" : "Alarm";
+    const alarm = { minute, days, date: days ? "" : `${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())}`, label };
+    return { answer: `${name} set for ${minuteSaid(minute)} ${when}.`, timer: { alarm } };
+  };
+  const minuteNow = at.getHours() * 60 + at.getMinutes();
+
+  // "In twenty minutes": the first whole minute after that.
+  const length = lengthIn(words);
+  if (length) {
+    if (length.seconds < 1 || length.seconds >= TIMER_MAX) return { answer: "Say the time and the day it should ring." };
+    const minute = Math.ceil((at.getHours() * 3600 + at.getMinutes() * 60 + at.getSeconds() + length.seconds) / 60);
+    return set(minute % 1440, 0, Math.floor(minute / 1440), labelled(length.from, length.to - length.from));
+  }
+  if (!clock) return waking && words.length > 3 ? null : { answer: "For what time? Say: set an alarm for seven." };
+  const label = labelled(clock.at, clock.taken);
+  const { days, ahead } = daysIn(words, (at.getDay() + 6) % 7);
+  // Neither morning nor evening was said. On another day, or to wake up by: the morning from five on, else the afternoon.
+  const usual = clock.minutes.length === 1 || clock.minutes[0] >= 300 ? clock.minutes[0] : clock.minutes[1];
+  // "On Wednesday", said on a Wednesday: today while there is still time.
+  if (days || ahead) return set(usual, days, ahead === 7 && usual > minuteNow ? 0 : ahead, label);
+  const minutes = waking && clock.minutes[0] >= 300 ? [clock.minutes[0]] : clock.minutes;
+  const later = minutes.find((minute) => minute > minuteNow);
+  return later === undefined ? set(minutes[0], 0, 1, label) : set(later, 0, 0, label);
+}
+
+// --- a meeting written up -------------------------------------------------------------------------------------
+// A write-up is { title, point, summary, decisions, tasks, questions }: `point` is the main point in a line or two,
+// each list holds { text, spans }, and a task is { who, task, due, when, spans }. `spans` are the stretches of the
+// transcript a line was taken from, as [time of the first line, time of the last], so that it can be looked up.
+// Nothing is in there without one. `who` is a name that was heard, "you" for the wearer, or "someone".
+//
+// The lines of a transcript come in as { at, text, who }: `at` as ISO 8601, `who` the name a voice was matched with,
+// "" for none, with "(the wearer)" after or in place of the wearer's own.
+
+const MEETING_MOST = { point: 2, summary: 8, decisions: 15, tasks: 25, questions: 12, text: 300, who: 40, due: 60 };
+
+const formOf = (properties) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+const listOf = (items) => ({ type: "array", items });
+const WORDS = { type: "string" };
+const SOURCES = listOf({ type: "integer" });
+const LINES = listOf(formOf({ text: WORDS, lines: SOURCES }));
+const MEETING_TOP = formOf({ title: WORDS, point: LINES, summary: LINES });
+const MEETING_FORM = formOf({
+  title: WORDS, point: LINES, summary: LINES, decisions: LINES,
+  tasks: listOf(formOf({ who: WORDS, task: WORDS, due: WORDS, when: WORDS, lines: SOURCES })), questions: LINES,
+});
+
+const numbered = (lines) => lines.map((line, index) => `[${index + 1}] ${line.who ? `${line.who}: ` : ""}${line.text}`).join("\n");
+
+// The rules for writing one up, `overheard` for a stretch of all-day listening that may be no meeting at all.
+const meetingRules = (overheard = false) => (overheard ? prompt("meeting.overheard") : "") + prompt("meeting");
+
+// What goes with them. The numbers are the places in `lines`, from 1. `parts` is above 1 for a piece of a long one.
+const meetingMaterial = (lines, started, part = 1, parts = 1) => prompt("meeting.user", {
+  part: parts > 1 ? prompt("meeting.part", { part, parts }) : "",
+  local: localStamp(started), weekday: weekday(new Date(started)), lines: numbered(lines),
+});
+
+// A transcript cut into parts of at most `most` characters as they are sent. A part ends at the longest pause of
+// its last fifth, and the next begins two lines back, so that an answer is not parted from its question.
+function meetingParts(lines, most) {
+  const parts = [];
+  let from = 0;
+  while (from < lines.length) {
+    let size = 0;
+    let to = from;
+    while (to < lines.length) {
+      size += lines[to].text.length + (lines[to].who ? lines[to].who.length + 2 : 0) + 8;
+      if (size > most && to > from) break;
+      to += 1;
+    }
+    if (to < lines.length) {
+      let longest = -1;
+      let best = to;
+      for (let at = Math.max(from + 1, to - Math.floor((to - from) / 5)); at <= to; at += 1) {
+        const pause = Date.parse(lines[at].at) - Date.parse(lines[at - 1].at);
+        if (pause >= longest) [longest, best] = [pause, at];
+      }
+      to = best;
+    }
+    parts.push([from, to]);
+    if (to >= lines.length) break;
+    from = to - from > 6 ? to - 2 : to;
+  }
+  return parts;
+}
+
+// Words as they are compared: small letters, figures without the commas in them, small numbers as figures.
+const COUNTED = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+const plainWords = (text) => (String(text).toLowerCase().replace(/(\d)[,\u00a0\u202f](?=\d{3})/g, "$1").match(/[\p{L}\p{M}]+|\d+(?:[.:]\d+)*/gu) || [])
+  .map((word) => (COUNTED.includes(word) ? String(COUNTED.indexOf(word)) : word));
+const SAY_NOTHING = new Set(["about", "after", "also", "been", "before", "from", "have", "into", "meeting", "more", "need", "needs", "needed", "someone", "that", "their", "them",
+  "then", "there", "they", "this", "were", "what", "when", "which", "will", "with", "would"]);
+const telling = (text) => plainWords(text).filter((word) => word.length > 3 && !/^\d/.test(word) && !SAY_NOTHING.has(word)).map((word) => word.slice(0, 5));
+const LITTLE = new Set(("all and any are been but can did for get got had has her him his how its let may new not now off old one our out own say see she the too two use was who "
+  + "why yes yet you").split(" "));
+const evidence = (text) => plainWords(text).filter((word) => word.length > 2 && !/^\d/.test(word) && !SAY_NOTHING.has(word) && !LITTLE.has(word)).map((word) => word.slice(0, 5));
+const CALENDAR = /^(?:mon|tues|wednes|thurs|fri|satur|sun)days?$|^(?:january|february|march|april|may|june|july|august|september|october|november|december)$/;
+
+// For a small model, which makes things up: whether what it wrote is borne out by the lines it names. A word that
+// tells something or a figure is in them, every figure was said, and so was every name.
+function borneOut(text, cited, heard) {
+  const words = evidence(text);
+  const there = new Set(cited.flatMap((line) => evidence(line.text)));
+  const figures = plainWords(text).filter((word) => /^\d/.test(word));
+  const counted = new Set(cited.flatMap((line) => plainWords(line.text)));
+  if (words.length && !words.some((word) => there.has(word)) && !figures.some((word) => word.length > 1 && counted.has(word))) return false;
+  if (figures.some((word) => !heard.has(word))) return false;
+  const names = text.match(/(?<=[\p{L}\p{N},;:'\u2019] )\p{Lu}[\p{L}\p{M}]+/gu) || [];
+  return names.every((name) => heard.has(name.toLowerCase()) || CALENDAR.test(name.toLowerCase()));
+}
+
+// The same for a title, where a capital tells no name: at least half of its words were said.
+function titled(title, lines) {
+  const words = evidence(title);
+  const there = new Set(lines.flatMap((line) => evidence(line.text)));
+  return words.length > 0 && words.filter((word) => there.has(word)).length * 2 >= words.length;
+}
+
+// Whose a task is. A name counts only when it was heard, stands on a line, or is one the wearer taught.
+function ownerOf(who, heard, wearerCited, wearer) {
+  const said = clean(who, MEETING_MOST.who);
+  if (/\(the wearer\)/i.test(said) || /^(?:you|(?:the )?wearer)$/i.test(said) || wearer.has(said.toLowerCase())) return wearerCited ? "you" : "someone";
+  const small = plainWords(said).filter((word) => !["and", "the", "or"].includes(word));
+  if (!small.length || /^(?:i|me|we|us|he|she|they|him|her|them|it|someone|somebody|anyone|nobody|none|no one|unknown|unclear|unassigned|tbd|not (?:stated|said|clear).*)$/i.test(said)) return "someone";
+  // "Voice 2" is somebody not named yet.
+  if (/^(?:voice|speaker|person)\s*\d+$/i.test(said)) return "someone";
+  return small.every((word) => heard.has(word)) ? said : "someone";
+}
+
+// The stretches the lines numbered `numbers` stand for, in order. Lines that follow one another are one stretch.
+// Lines of an earlier write-up bring their own.
+function spansOf(numbers, lines) {
+  const wanted = [...new Set((Array.isArray(numbers) ? numbers : []).map(Number))]
+    .filter((one) => Number.isInteger(one) && one >= 1 && one <= lines.length).sort((a, b) => a - b);
+  const spans = [];
+  let before = -1;
+  for (const one of wanted) {
+    const line = lines[one - 1];
+    if (line.spans) spans.push(...line.spans.map((span) => [...span]));
+    else if (one === before + 1 && spans.length) spans[spans.length - 1][1] = line.at;
+    else spans.push([line.at, line.at]);
+    before = one;
+  }
+  return { cited: wanted.map((one) => lines[one - 1]), spans: joined(spans) };
+}
+
+// Stretches in order, those that touch made one.
+function joined(spans) {
+  const made = [];
+  for (const [from, to] of [...spans].sort((a, b) => Date.parse(a[0]) - Date.parse(b[0]))) {
+    const last = made[made.length - 1];
+    if (last && Date.parse(from) <= Date.parse(last[1])) {
+      if (Date.parse(to) > Date.parse(last[1])) last[1] = to;
+    } else made.push([from, to]);
+  }
+  return made;
+}
+
+// The reply to the write-up rules as a write-up, or null when it cannot be read, or { skip: true }. `lines` are those
+// it was given, `known` the names the wearer taught. What names no line that is there is left out. `strict` is for the
+// phone's own small model: what its lines do not bear out is left out as well, and it is not trusted with a date.
+function meetingOf(reply, lines, { known = [], strict = false } = {}) {
+  let found = reply;
+  if (typeof reply === "string") {
+    try {
+      found = JSON.parse(reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1));
+    } catch {
+      return null;
+    }
+  }
+  if (!found || typeof found !== "object" || Array.isArray(found)) return null;
+  const heard = new Set([...lines.flatMap((line) => [...plainWords(line.text), ...plainWords(line.who || "")]), ...known.flatMap(plainWords)]);
+  // The wearer's own name, as it stands before "(the wearer)".
+  const wearer = new Set(lines.filter((line) => /\(the wearer\)/.test(line.who || "")).map((line) => line.who.replace(/\(the wearer\).*/, "").trim().toLowerCase()).filter(Boolean));
+  const list = (name) => (Array.isArray(found[name]) ? found[name] : []);
+  const kept = (name) => {
+    const made = [];
+    for (const one of list(name)) {
+      const text = clean(typeof one?.text === "string" ? one.text.replace(/^[-*#\s]+/, "") : "", MEETING_MOST.text);
+      const { cited, spans } = spansOf(one?.lines, lines);
+      if (!text || !spans.length || (strict && !borneOut(text, cited, heard)) || made.some((other) => alike(other.text, text))) continue;
+      made.push({ text, spans });
+    }
+    return made.slice(0, MEETING_MOST[name]);
+  };
+  const title = clean(typeof found.title === "string" ? found.title.replace(/^#+\s*/, "") : "", 120);
+  if (/^skip\.?$/i.test(title)) return { skip: true };
+  const tasks = [];
+  for (const one of list("tasks")) {
+    const task = clean(typeof one?.task === "string" ? one.task : "", MEETING_MOST.text);
+    const { cited, spans } = spansOf(one?.lines, lines);
+    if (!task || !spans.length || (strict && !borneOut(task, cited, heard))) continue;
+    const wearerCited = !strict || cited.some((line) => /\(the wearer\)/.test(line.who || ""));
+    let due = clean(typeof one.due === "string" ? one.due : "", MEETING_MOST.due).replace(/^(?:none|n\/a|not (?:stated|said|given).*|unknown)\.?$/i, "");
+    // By when is taken from words that were said.
+    const days = plainWords(due).filter((word) => !["by", "on", "the", "before", "at", "of", "in", "end", "until"].includes(word));
+    if (strict && !(days.length && days.every((word) => heard.has(word)))) due = "";
+    const when = !strict && due && typeof one.when === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(one.when) && !Number.isNaN(Date.parse(one.when)) ? one.when : "";
+    tasks.push({ who: ownerOf(one.who, heard, wearerCited, wearer), task, due, when, spans });
+  }
+  return {
+    title: strict && !titled(title, lines) ? "" : title, point: kept("point"), summary: kept("summary"), decisions: kept("decisions"),
+    tasks: withoutTwins(tasks).slice(0, MEETING_MOST.tasks), questions: kept("questions"),
+  };
+}
+
+// Whether two lines say the same: nearly all the words that tell something are in both.
+function alike(a, b) {
+  if (a.toLowerCase() === b.toLowerCase()) return true;
+  const [one, other] = [a, b].map((text) => new Set([...telling(text), ...plainWords(text).filter((word) => /^\d/.test(word))]));
+  if (one.size < 2 || other.size < 2) return false;
+  const both = [...one].filter((word) => other.has(word)).length;
+  return both / (one.size + other.size - both) >= 0.8;
+}
+
+// A task that comes twice is one, with what either says of who and by when.
+function withoutTwins(tasks) {
+  const made = [];
+  for (const one of tasks) {
+    const twin = made.find((other) => alike(other.task, one.task) && (other.who === one.who || [other.who, one.who].includes("someone")));
+    if (!twin) {
+      made.push({ ...one });
+      continue;
+    }
+    if (twin.who === "someone") twin.who = one.who;
+    // The later word on it counts.
+    if (one.due) [twin.due, twin.when] = [one.due, one.when];
+    twin.spans = joined([...twin.spans, ...one.spans]);
+  }
+  return made;
+}
+
+// The write-ups of the parts of a long meeting, as numbered lines to make its top from: { text, spans } each.
+const partLines = (parts) => parts.flatMap((part) => [...part.point, ...part.summary, ...part.decisions.map((one) => ({ ...one, text: `Decided: ${one.text}` }))]);
+const mergeRules = () => prompt("meeting.merge");
+const mergeMaterial = (lines) => prompt("meeting.merge.user", { lines: numbered(lines) });
+
+// The parts and the reply to the merge rules as one write-up. With no reply that can be read the top is made of the
+// parts' own main points. Decisions, tasks and questions are the parts' own.
+function meetingMerged(parts, reply, lines, options = {}) {
+  const top = reply ? meetingOf(reply, lines, options) : null;
+  const once = (name) => {
+    const made = [];
+    for (const one of parts.flatMap((part) => part[name])) {
+      const twin = made.find((other) => alike(other.text, one.text));
+      if (twin) twin.spans = joined([...twin.spans, ...one.spans]);
+      else made.push({ ...one });
+    }
+    return made;
+  };
+  const points = once("point");
+  const good = Boolean(top && !top.skip && top.point.length);
+  const first = parts.find((part) => part.title);
+  return {
+    title: (good && top.title) || (first ? first.title : ""), point: good ? top.point : points.slice(0, MEETING_MOST.point),
+    summary: good ? top.summary : points.slice(MEETING_MOST.point, MEETING_MOST.point + MEETING_MOST.summary),
+    decisions: once("decisions").slice(0, MEETING_MOST.decisions * 2), tasks: withoutTwins(parts.flatMap((part) => part.tasks)).slice(0, MEETING_MOST.tasks * 2),
+    questions: once("questions").slice(0, MEETING_MOST.questions * 2),
+  };
+}
+
+const ended = (text) => (/[.!?]$/.test(text) ? text : text + ".");
+const upper = (text) => text.slice(0, 1).toUpperCase() + text.slice(1);
+const taskSaid = ({ who, task, due }) => `${upper(who)}: ${task}${due ? ` (${due})` : ""}`;
+
+// The write-up as text with headings: what a reader that knows no `spans` is given, and what is shared.
+function meetingText(made) {
+  const list = (lines) => (lines.length ? lines.map((line) => `- ${line}`).join("\n") : "None recorded.");
+  const texts = (name) => made[name].map((one) => one.text);
+  const whole = (name) => texts(name).map(ended).join(" ");
+  return [
+    made.title || "Meeting", ...(made.point.length ? [`## Main point\n${whole("point")}`] : []),
+    `## Summary\n${whole("summary") || (made.point.length ? whole("point") : "Nothing in the transcript could be written up.")}`,
+    `## Decisions\n${list(texts("decisions"))}`, `## Action items\n${list(made.tasks.map(taskSaid))}`, `## Open questions\n${list(texts("questions"))}`,
+  ].join("\n\n");
+}
+
+// The same for the glasses, main point first: { summary, actions }, a line each.
+const meetingShort = (made) => ({
+  summary: clean([...made.point, ...made.summary].map((one) => ended(one.text)).join(" "), 400),
+  actions: clean(made.tasks.map((one) => taskSaid(one).replace(/\.$/, "")).join(". "), 400),
+});
+
 // --- what is here ---------------------------------------------------------------------------------------------
 
 const rules = {
   load, prompt, tools, bytes,
   DEFAULT_PHRASE, syllables, checkPhrase, soundOf, apart, onlyCalled, wake, firstPhrase,
   CARD_MAX, cardKind, fitCard, isNone, lookupIn, cardMaterial,
-  TIMER_MAX, lengthSaid, timerSaid,
-  ANSWER_MAX, shortWhen, dueSaid, nowWords, isCapture, withoutAsides, fitAnswer, stamp,
+  TIMER_MAX, lengthSaid, timerSaid, alarmSaid,
+  ANSWER_MAX, shortWhen, dueSaid, nowWords, isCapture, markSaid, withoutMark, markedAt, withoutAsides, fitAnswer, stamp,
   sortedAs, todoOf, todoSaid, reminderIn, localStamp, reminderMaterial, whereSaid,
   OWN, ownVerdict,
   SAID, TONGUES, TONGUE_KEPT, LENS, pairOf, toldTongue, seenTongue, enoughSaid, learnTongue, wrongTongue,
   sayRules, autoRules, translateRules, translateRest, translateMaterial, drawable, plainSay, sayParsed, sayCards,
+  MEETING_FORM, MEETING_TOP, meetingRules, meetingMaterial, meetingParts, meetingOf, partLines, mergeRules, mergeMaterial, meetingMerged, meetingText, meetingShort,
 };
 
 // For Swift: `name` and its arguments as a JSON list in, { value, state } as JSON out. `state` is the first

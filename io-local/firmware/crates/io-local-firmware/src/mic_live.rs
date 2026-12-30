@@ -26,13 +26,16 @@ use io_local_hal::log_println;
 use io_local_bt::bulk;
 use io_local_hal::mic_stream::{
     self, BLOCK, CODEC_ADPCM, FRAME, LIVE_FRAMES, LOUD_OFF_FRAMES, LOUD_OFF_RMS, LOUD_ON_FRAMES, LOUD_ON_RMS, Levels, PUSH_BUSINESS, PUSH_WINDOW, Pipeline, Pusher,
-    Ring, Status,
+    Ring, Status, Work,
 };
+use io_local_hal::mic_wearer::{ORDER_PROVEN, sound_may_go};
 use io_local_hal::probe;
 use io_local_hal::time::now_ms;
 
+use crate::mic_blocks;
 use crate::mic_capture::{self, Report};
 use crate::mic_clip;
+use crate::wearer;
 
 /// The processor's clock: as the glasses measured it (`[MIC] core clock 47,997,650 Hz`), or
 /// half that while the display is off and half pace is allowed.
@@ -43,6 +46,11 @@ fn core_hz() -> u64 {
 /// Where in the staging buffer the ring starts. (What is before it was the microphone test's
 /// clip; the ring stays where it has always been.)
 const RING_AT: usize = 131_072;
+/// Before it, from the buffer's start: the frames the gate holds back and the block being filled,
+/// which are reached through the ring and so are given up with it.
+/// And right before the ring the mirror's frame (`mirror::with_frame`).
+pub const FRAME_AT: usize = RING_AT - size_of::<io_local_protocol::mirror::Frame>();
+const _: () = assert!(size_of::<Work>() + align_of::<Work>() <= FRAME_AT);
 
 /// What the phone last asked for. Off after every start until it says otherwise.
 static WANT: AtomicBool = AtomicBool::new(false);
@@ -215,18 +223,10 @@ pub fn wanted() -> bool {
     WANT.load(Relaxed)
 }
 
-/// Whether the microphone is open and being listened to right now.
-pub fn capturing() -> bool {
-    CAPTURING.load(Relaxed)
-}
-
 /// Why the microphone is not open although it is wanted: a word for the phone. Empty if it may be.
 fn why_not(update_running: bool) -> &'static str {
     if update_running {
         "update"
-    } else if crate::vpu_test::running() && !CAPTURING.load(Relaxed) {
-        // The ten seconds of the bone-conduction microphone's test: listening is back after it.
-        "test"
     } else if mic_capture::blocked() {
         "blocked"
     } else if !mic_capture::may_change() {
@@ -259,7 +259,7 @@ pub fn control(on: Option<bool>, update_running: bool, json: &mut heapless::Stri
     Status {
         want: wanted(),
         capturing: CAPTURING.load(Relaxed),
-        why: why_not(update_running),
+        why: if wearer::only_measuring() { "measuring" } else { why_not(update_running) },
         boot: boot(),
         now_ms: now_ms() as u32,
         tail,
@@ -334,11 +334,14 @@ fn make_ring(buffer: (*mut u8, usize)) -> bool {
     if buffer.0.is_null() || buffer.1 < from + 8 * BLOCK || RING_BUSY.swap(1, Relaxed) != 0 {
         return false;
     }
-    // SAFETY: the part of the staging buffer from `RING_AT` on, which nothing else uses
-    // unless an update runs; an update calls `give_up_buffer` first, which drops the ring.
+    // SAFETY: the part of the staging buffer from `RING_AT` on, and the `Work` before it: two
+    // pieces that do not overlap (asserted beside `RING_AT`), which nothing else uses unless an
+    // update runs; an update calls `give_up_buffer` first, which drops the ring and both with it.
     unsafe {
         let storage = core::slice::from_raw_parts_mut(buffer.0.add(from), buffer.1 - from);
-        *(&raw mut RING) = Some(Ring::new(storage, NEXT_BLOCK.load(Relaxed)));
+        // Any bytes make a `Work`: it is numbers through and through.
+        let work = &mut *buffer.0.add(buffer.0.align_offset(align_of::<Work>())).cast::<Work>();
+        *(&raw mut RING) = Some(Ring::new(storage, work, NEXT_BLOCK.load(Relaxed)));
     }
     RING_BUSY.store(0, Relaxed);
     true
@@ -376,7 +379,20 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
     }
     // The glasses' own storage is looked at now (a third of a second, once), not while listening.
     let _ = crate::audio_store::keeping();
-    let Some(open) = mic_capture::open(report).await else {
+    // Whether the bone-conduction pickup is opened beside the microphone (`wearer`): off as it comes.
+    let two = wearer::wanted();
+    if !sound_may_go(two, ORDER_PROVEN) {
+        // Which channel is which is not proven: measured, and nothing of it is taken as sound.
+        return wearer::measure(report, stop, push_step).await;
+    }
+    if two {
+        wearer::opening();
+    }
+    let Some(open) = mic_capture::open(report, two).await else {
+        if two {
+            wearer::would_not_open(false);
+            return;
+        }
         log_println!("[MIC] live: the microphone could not be opened; trying again in a minute");
         FAULT_UNTIL_MS.store(now_ms() as u32 + 60_000, Relaxed);
         return;
@@ -406,9 +422,13 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
     // the blocks (a hint for the desktop; it costs nothing, so it is always on).
     pipeline.mark_by_loudness();
     let mut own = OwnSpeech::new();
+    let mut beside = two.then(|| wearer::Beside::new(&mut pipeline));
     'listening: while !stop() {
         let mut taken = 0;
-        while mic_clip::take_frame(&mut frame) {
+        while match &mut beside {
+            None => mic_clip::take_frame(&mut frame),
+            Some(beside) => mic_clip::take_pair(&mut frame, &mut beside.frame),
+        } {
             let counts = mic_clip::stream_counts();
             let lost = counts[1].wrapping_sub(counts_at_start[1]) + counts[2].wrapping_sub(counts_at_start[2]);
             let at_ms = began_ms.wrapping_add((samples.wrapping_add(lost)) / 16);
@@ -416,16 +436,10 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
             // A phone that has everything so far is waiting for this: short blocks, sent as
             // they close. Otherwise full ones.
             pipeline.limit(live.then_some(LIVE_FRAMES));
-            // The bone-conduction test measures one second of this microphone first, as it
-            // comes: the frame is kept aside before the gate uses it as working space.
-            let measured = crate::vpu_test::reference_wanted().then_some(frame);
             let from = mic_clip::cycles();
             if with_ring(|ring| pipeline.push(&mut frame, at_ms, ring)).is_none() {
                 why = "the ring of blocks is gone";
                 break 'listening;
-            }
-            if let Some(measured) = measured {
-                crate::vpu_test::reference(&measured, pipeline.last_marked());
             }
             let took = mic_clip::cycles().wrapping_sub(from);
             longest_frame = longest_frame.max(took);
@@ -438,6 +452,9 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
             levels[regulator_pin_high() as usize].add(pipeline.last_rms(), speech != heard);
             own.add(pipeline.last_rms(), speech != heard, pipeline.last_marked());
             heard = speech;
+            if let Some(beside) = &mut beside {
+                beside.heard(&mut pipeline);
+            }
             samples = samples.wrapping_add(FRAME as u32);
             taken += 1;
             push_step();
@@ -447,10 +464,30 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
         }
 
         push_step();
+        if wearer::wanted() != two {
+            why = "the pickup is switched on or off, or makes way for the storage";
+            break;
+        }
+        if io_local_hal::mic_blocks::turned(mic_blocks::wanted(), mic_blocks::reading(), two) {
+            why = "collecting in blocks is switched on or off";
+            break;
+        }
+        if two && mic_clip::slipped() {
+            why = "the two channels may be out of step";
+            wearer::slipped();
+            break;
+        }
+        if beside.as_ref().is_some_and(|beside| beside.silent()) {
+            why = "the two channels gave nothing";
+            wearer::would_not_open(true);
+            break;
+        }
         let now = now_ms() as u32;
         // The phone is away or not reading: the oldest block it has not had goes to the glasses'
         // own storage, one a pass, if the phone has switched that on (`audio_store::spill`).
-        if now.wrapping_sub(LAST_READ_MS.load(Relaxed)) >= crate::audio_store::SPILL_AFTER_MS {
+        if now.wrapping_sub(LAST_READ_MS.load(Relaxed)) >= crate::audio_store::SPILL_AFTER_MS
+            && !wearer::spill_waits(two, || with_ring(|ring| ring.head() != ring.tail()) == Some(true))
+        {
             crate::audio_store::spill(
                 |block| with_ring(|ring| (ring.read(ring.tail(), 0, block).2 == BLOCK).then(|| ring.tail())).flatten(),
                 |number| {
@@ -461,9 +498,12 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
         // The reader must keep looking: one that has stopped is not waited for.
         if now.wrapping_sub(looks_ms) >= 1_000 {
             let seen = mic_clip::looks();
-            if seen == looks {
+            // (With two channels `silent` above says so, and the microphone alone comes next.)
+            if seen == looks && !two {
                 why = "the reader stopped";
-                FAULT_UNTIL_MS.store(now + 60_000, Relaxed);
+                if !mic_blocks::stopped() {
+                    FAULT_UNTIL_MS.store(now + 60_000, Relaxed);
+                }
                 break;
             }
             (looks, looks_ms) = (seen, now);
@@ -485,6 +525,7 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
             steady = true;
             probe::marker_write(probe::MARKER_STEADY);
             probe::cut_count_write(0);
+            mic_blocks::steady();
         }
         if now.wrapping_sub(said_ms) >= 60_000 {
             said_ms = now;
@@ -498,9 +539,7 @@ pub async fn run(report: &mut Report, buffer: (*mut u8, usize), stop: impl Fn() 
         Timer::after(Duration::from_millis(10)).await;
     }
 
-    if crate::vpu_test::switching() {
-        why = "the bone-conduction microphone's test";
-    }
+    drop(beside);
     let _ = with_ring(|ring| pipeline.stop(ring));
     CAPTURING.store(false, Relaxed);
     log_println!("[MIC] live: stopping ({}) after {} s", why, (now_ms() as u32).wrapping_sub(began_ms) / 1000);

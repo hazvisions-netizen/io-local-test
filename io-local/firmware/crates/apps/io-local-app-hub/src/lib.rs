@@ -54,24 +54,30 @@ const fn view(view: DashboardView, icon: MenuIcon, label: &'static str) -> MenuI
     MenuItem { target: MenuTarget::View(view), icon, label }
 }
 
-/// The one menu. The dashboard first, as the way home; then its four views, the two apps,
-/// the apps that run on the phone, and Settings last, where one step back from the first item finds it. No Music: the glasses
-/// have no speaker, and the launcher this replaces had no tile for it either.
+/// The one menu. The dashboard in the middle, where the menu opens: the apps to its left, its four
+/// views to its right, so no item is more than four along and one turn of the head reaches
+/// either end. Agents is left out where there is nothing behind it (`SystemSnapshot::agents`):
+/// then there are three to the right. No Music: the glasses have no speaker, and the launcher this replaces had no
+/// tile for it either.
 pub const MENU_ITEMS: [MenuItem; 9] = [
+    app(AppId::Nav, MenuIcon::Navigation, "Navigation"),
+    app(AppId::Hosted, MenuIcon::Apps, "Apps"),
+    app(AppId::Prompter, MenuIcon::Teleprompter, "Teleprompter"),
+    app(AppId::Settings, MenuIcon::Settings, "Settings"),
     app(AppId::Dashboard, MenuIcon::Dashboard, "Dashboard"),
     view(DashboardView::Todos, MenuIcon::Todos, "To-dos"),
     view(DashboardView::Live, MenuIcon::Live, "Live"),
     view(DashboardView::Agents, MenuIcon::Agents, "Agents"),
     view(DashboardView::Day, MenuIcon::Day, "Day"),
-    app(AppId::Nav, MenuIcon::Navigation, "Navigation"),
-    app(AppId::Reader, MenuIcon::Reader, "Reader"),
-    app(AppId::Hosted, MenuIcon::Apps, "Apps"),
-    app(AppId::Settings, MenuIcon::Settings, "Settings"),
 ];
 
-/// The item the menu opens on, always: so everything else is in a known place from it, and a
-/// press too many goes home, not somewhere new.
-pub const MENU_START: u8 = 0;
+/// Where Agents stands in [`MENU_ITEMS`].
+const AGENTS_AT: usize = 7;
+const _: () = assert!(matches!(MENU_ITEMS[AGENTS_AT].target, MenuTarget::View(DashboardView::Agents)));
+
+/// The item the menu opens on, always, the dashboard: so everything else is in a known place from
+/// it, and a press too many goes home, not somewhere new.
+pub const MENU_START: u8 = 4;
 
 // The four brightness tiers of the design: 15, 11, 7 and 4 of the display's 15.
 const PEAK: u8 = luma::BRIGHT;
@@ -86,8 +92,9 @@ const COLUMN_R: f32 = 484.0;
 const ICON_Y: f32 = 70.0;
 const LABEL_Y: f32 = 132.0;
 const RAIL_Y: f32 = 186.0;
-/// Nine stops from edge to edge of the column (it was 60 with eight).
-const RAIL_GAP: f32 = 53.0;
+/// The stops of the rail reach from edge to edge of the column: 60 pixels apart with eight, 53
+/// with nine.
+const RAIL_GAPS: [f32; 2] = [60.0, 53.0];
 // The mock-up has 213, which cuts the descenders at the foot of the 220 px display.
 const HINT_Y: f32 = 210.0;
 /// The row and the caret follow the head through a low-pass filter: two stages of this long
@@ -101,6 +108,9 @@ const EASE_TAU_S: f32 = 0.045;
 #[derive(Debug, Clone)]
 pub struct HubApp {
     menu: Menu,
+    /// Whether Agents is in the row. Looked at only as the menu opens, so the row never changes
+    /// under the wearer.
+    agents: bool,
     /// Where the row is drawn, in items: the head's position, smoothed.
     shown: f32,
     /// The filter's first stage.
@@ -123,8 +133,8 @@ impl Default for HubApp {
 impl HubApp {
     pub fn new() -> Self {
         let mut menu = Menu::new();
-        menu.open(MENU_ITEMS.len() as u8, MENU_START);
-        Self { menu, shown: MENU_START as f32, mid: MENU_START as f32, dwell: false, mark: Glide::at(MENU_START as f32), now: 0, part_ms: 0.0, policy: MotionPolicy::Full }
+        menu.open(MENU_ITEMS.len() as u8 - 1, MENU_START);
+        Self { menu, agents: false, shown: MENU_START as f32, mid: MENU_START as f32, dwell: false, mark: Glide::at(MENU_START as f32), now: 0, part_ms: 0.0, policy: MotionPolicy::Full }
     }
 
     /// The model behind the picture.
@@ -136,15 +146,26 @@ impl HubApp {
         self.menu.selected() as usize
     }
 
+    /// How many items there are.
+    pub const fn count(&self) -> usize {
+        MENU_ITEMS.len() - !self.agents as usize
+    }
+
+    /// Item `index` of the row as it is now; past the end, the last.
+    pub const fn item(&self, index: usize) -> &'static MenuItem {
+        let index = if index < self.count() { index } else { self.count() - 1 };
+        &MENU_ITEMS[index + (!self.agents && index >= AGENTS_AT) as usize]
+    }
+
     /// What a press would open now.
     pub const fn focused(&self) -> MenuTarget {
-        MENU_ITEMS[self.menu.selected() as usize].target
+        self.item(self.menu.selected() as usize).target
     }
 
     /// Choose the item that opens `target`, as steps of the crown would. `false` if the menu
     /// has none for it.
     pub fn focus(&mut self, target: MenuTarget) -> bool {
-        match MENU_ITEMS.iter().position(|item| item.target == target) {
+        match (0..self.count()).position(|index| self.item(index).target == target) {
             Some(index) => {
                 self.menu.step(index as i32 - self.menu.selected() as i32);
                 true
@@ -155,7 +176,7 @@ impl HubApp {
 
     /// Back to the item the menu opens on.
     pub fn reset_focus(&mut self) {
-        self.menu.open(MENU_ITEMS.len() as u8, MENU_START);
+        self.menu.open(self.count() as u8, MENU_START);
         self.shown = MENU_START as f32;
         self.mid = self.shown;
         self.mark.snap(MENU_START as f32);
@@ -181,9 +202,8 @@ impl HubApp {
     fn act(&mut self, event: MenuEvent, cmds: &mut ShellCmdQueue) {
         match event {
             MenuEvent::Open(index) => {
-                let index = (index as usize).min(MENU_ITEMS.len() - 1);
-                let anchor = (self.item_x(index), ICON_Y);
-                let _ = cmds.push(match MENU_ITEMS[index].target {
+                let anchor = (self.item_x(index as usize), ICON_Y);
+                let _ = cmds.push(match self.item(index as usize).target {
                     MenuTarget::App(app) => ShellCmd::OpenApp { app, anchor },
                     MenuTarget::View(view) => ShellCmd::OpenDashboard(view),
                 });
@@ -221,6 +241,7 @@ impl IoLocalApp for HubApp {
 
     fn on_enter(&mut self, sys: &SystemSnapshot) {
         self.dwell = sys.dwell_open;
+        self.agents = sys.agents;
         self.reset_focus();
     }
 
@@ -287,6 +308,7 @@ impl IoLocalApp for HubApp {
     fn state_hash(&self, hasher: &mut StateHasher) {
         hasher.write_u8(AppId::Hub.as_u8());
         hasher.write_u8(self.menu.selected());
+        hasher.write_bool(self.agents);
         hasher.write_f32_quantized(self.shown, 0.004);
         hasher.write_f32_quantized(self.mark.value(self.now), 0.004);
         hasher.write_f32_quantized(self.menu.ring().unwrap_or(-1.0), 0.008);
@@ -303,7 +325,8 @@ impl IoLocalApp for HubApp {
         let sel = self.selected_index();
         let ring = self.menu.ring();
 
-        for (index, item) in MENU_ITEMS.iter().enumerate() {
+        for index in 0..self.count() {
+            let item = self.item(index);
             let x = self.item_x(index);
             if !(-40.0..=VIEWPORT_W + 40.0).contains(&x) {
                 continue;
@@ -349,13 +372,14 @@ impl IoLocalApp for HubApp {
         }
 
         // The rail: where the head is among the items.
-        let first = VIEWPORT_CX - (MENU_ITEMS.len() as f32 - 1.0) * 0.5 * RAIL_GAP;
-        let last = first + (MENU_ITEMS.len() as f32 - 1.0) * RAIL_GAP;
+        let gap = RAIL_GAPS[self.agents as usize];
+        let first = VIEWPORT_CX - (self.count() as f32 - 1.0) * 0.5 * gap;
+        let last = first + (self.count() as f32 - 1.0) * gap;
         painter.stroke_line(first, RAIL_Y, last, RAIL_Y, 2.0, true, TRACE, 255);
-        for index in 0..MENU_ITEMS.len() {
-            draw_rail_stop(painter, first + index as f32 * RAIL_GAP, RAIL_Y, index == sel, PEAK, QUIET);
+        for index in 0..self.count() {
+            draw_rail_stop(painter, first + index as f32 * gap, RAIL_Y, index == sel, PEAK, QUIET);
         }
-        let head = first + self.shown * RAIL_GAP;
+        let head = first + self.shown * gap;
         painter.fill_poly(
             &[(head - 7.0, RAIL_Y - 20.0), (head + 7.0, RAIL_Y - 20.0), (head, RAIL_Y - 10.0)],
             PEAK,
@@ -366,7 +390,7 @@ impl IoLocalApp for HubApp {
         let mut opening = String::<48>::new();
         let hint = if ring.is_some() {
             let _ = opening.push_str("Opening ");
-            let _ = opening.push_str(MENU_ITEMS[sel].label);
+            let _ = opening.push_str(self.item(sel).label);
             let _ = opening.push_str("  \u{b7}  look away to cancel");
             opening.as_str()
         } else if self.menu.walking() {

@@ -137,20 +137,10 @@ pub fn say_sensors() {
 #[inline]
 pub fn sleep_until_event() {
     let before = io_local_hal::time::fast_ticks_low();
-    // power: a trial (deep.rs), only while the glasses are in deep sleep folded: the same
-    // wait, asked of the chip as its deep one. The time the counter stood still counts as sleep.
-    let stopped_ms = if crate::deep::clock_may_stop() {
-        crate::deep::idle()
-    } else {
-        // SAFETY: `wfe` only waits; a wake-up that came first is remembered by the processor
-        // and ends the wait at once.
-        unsafe { core::arch::asm!("wfe", options(nomem, nostack, preserves_flags)) };
-        0
-    };
-    ASLEEP_TICKS.fetch_add(
-        io_local_hal::time::fast_ticks_low().wrapping_sub(before).wrapping_add(stopped_ms.wrapping_mul(6_000)),
-        Relaxed,
-    );
+    // SAFETY: `wfe` only waits; a wake-up that came first is remembered by the processor and ends
+    // the wait at once.
+    unsafe { core::arch::asm!("wfe", options(nomem, nostack, preserves_flags)) };
+    ASLEEP_TICKS.fetch_add(io_local_hal::time::fast_ticks_low().wrapping_sub(before), Relaxed);
     SLEEPS.fetch_add(1, Relaxed);
 }
 

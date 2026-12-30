@@ -12,6 +12,10 @@ const claude = () => (client ??= new Anthropic());
 
 const words = (blocks) => blocks.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
 
+function parsed(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
 export async function askClaude(choice, { tier, system, user, maxTokens, effort, quickly, cache, tools, web, schema, stream, fallbacks, timeout, retries }) {
   const model = choice.models[tier];
   // Only the main model is told how hard to think.
@@ -30,7 +34,11 @@ export async function askClaude(choice, { tier, system, user, maxTokens, effort,
   };
   const options = timeout === undefined ? undefined : { timeout, maxRetries: retries };
   let message;
-  if (schema) message = await claude().messages.parse(params, options);
+  // A long answer has to be asked for as a stream, which does not take the object out by itself.
+  if (schema && stream) {
+    message = await claude().beta.messages.stream(params, options).finalMessage();
+    message = { ...message, parsed_output: message.stop_reason === "end_turn" ? parsed(words(message.content)) : null };
+  } else if (schema) message = await claude().messages.parse(params, options);
   else if (stream) message = await claude().beta.messages.stream(params, options).finalMessage();
   else if (fallbacks) message = await claude().beta.messages.create(params, options);
   else {

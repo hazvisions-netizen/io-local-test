@@ -10,7 +10,7 @@ struct RecordView: View {
     @State private var timers = Timers.shared
     @AppStorage(RelayAddress.key) private var relayAddress = ""
     @AppStorage(BrainMode.key) private var brain = ""
-    /// Lens works on this phone alone: no meetings, and nothing kept.
+    /// Lens works on this phone alone: meetings are kept and written up here (`PhoneMeetings`).
     private var alone: Bool { brain == BrainMode.phone.rawValue }
 
     var body: some View {
@@ -22,7 +22,7 @@ struct RecordView: View {
                     timersPanel
                     cardsPanel
                 }
-                .safeAreaInset(edge: .bottom, spacing: 0) { if !alone { RecordControl() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { RecordControl() }
                 .navigationTitle("Record")
             }
         } main: { open in
@@ -37,7 +37,7 @@ struct RecordView: View {
                     }
                 }
                 .task { await VoiceBook.shared.load() }
-                .safeAreaInset(edge: .bottom, spacing: 0) { if !open, !alone { RecordControl() } }
+                .safeAreaInset(edge: .bottom, spacing: 0) { if !open { RecordControl() } }
                 .navigationTitle(open ? "Heard" : "Record")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -53,16 +53,19 @@ struct RecordView: View {
     @ViewBuilder
     private func status(open: Bool) -> some View {
         if relayAddress.isEmpty, !alone { Panel { ProblemBanner(text: RelayAddress.missing) } }
-        if let problem = recorder.problem, !alone, problem != RelayAddress.missing, problem != BrainMode.needsRelay {
+        if let problem = recorder.problem, problem != RelayAddress.missing, problem != BrainMode.needsRelay {
             Panel { ProblemBanner(text: problem) }
         }
         switch recorder.phase {
-        case _ where alone:
+        case .idle where alone, .starting where alone:
+            if !open { PhoneMeetingLatest() }
             Panel {
+                way("record.circle", "Meeting", "Recorded through your glasses, turned into text on this iPhone, and written up when you stop.")
+                Rule()
                 way("iphone", "On this phone",
                     "Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something, set a timer or be reminded. The answer comes up on your glasses.")
             }
-            Text("Sound is turned into text on this iPhone. Neither is kept. Where text goes: \(PhoneBrain.shared.setup.goes)")
+            Text("Sound is turned into text on this iPhone, and is deleted once its text is there. \(KeptWords.text) Where text goes: \(PhoneBrain.shared.setup.goes)")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
         case .idle, .starting:
             if !open { finishedLink }
@@ -73,7 +76,7 @@ struct RecordView: View {
                 way("ear", "All day",
                     "A useful line on your glasses now and then, and what you promise to do goes to Reminders. Say \u{201C}\(WakePhrase.shared.phrase)\u{201D} to ask something.")
             }
-            Text("Audio is not kept. The text is kept on your own computer, which sends it to your AI provider.")
+            Text("Audio is not kept once your relay has turned it into text. While the relay cannot be reached, it waits on this iPhone or on the glasses. The text is kept on your own computer, which sends it to your AI provider.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.horizontal, 6)
         case .recording, .finishing:
             running(heardToo: !open)
@@ -98,7 +101,7 @@ struct RecordView: View {
     @ViewBuilder
     private var heardPane: some View {
         let live = recorder.phase == .recording || recorder.phase == .finishing
-        if !live { finishedLink }
+        if !live { if alone { PhoneMeetingLatest() } else { finishedLink } }
         if live, !recorder.heard.isEmpty {
             Panel {
                 Text("Heard so far").font(Theme.label).foregroundStyle(Theme.dim)
@@ -183,6 +186,8 @@ struct RecordView: View {
                 NamedOnlySwitch()
                 Rule()
             }
+            MediaSwitch()
+            Rule()
             WithGlassesSwitch()
             Rule()
             pauseRow
@@ -231,18 +236,20 @@ struct RecordView: View {
     private var pauseRow: some View {
         if let until = pause.until {
             RowLabel(symbol: "pause.circle", title: "Paused until \(until.formatted(date: .omitted, time: .shortened))",
-                     detail: "Nothing heard is kept or sent. A meeting you record yourself carries on.", leads: false)
+                     detail: "Nothing heard is kept or sent. A meeting you record yourself carries on.\(waits)", leads: false)
             Button("Resume now") { pause.resume() }
                 .buttonStyle(QuietButton())
                 .padding(.top, 12)
         } else {
             RowLabel(symbol: "pause.circle", title: "A private moment",
-                     detail: "Nothing heard is kept or sent until the pause ends. A meeting you record yourself carries on.", leads: false)
+                     detail: "Nothing heard is kept or sent until the pause ends. A meeting you record yourself carries on.\(waits)", leads: false)
             Button("Pause for 30 minutes") { pause.pause(minutes: 30) }
                 .buttonStyle(QuietButton())
                 .padding(.top, 12)
         }
     }
+
+    private var waits: String { alone ? "" : " Sentences heard before the pause that still wait for the relay stay on this iPhone." }
 
     private static func name(_ kind: GlassesWire.LiveKind) -> String {
         switch kind {
@@ -267,6 +274,7 @@ struct RecordView: View {
             }
             Text(recorder.ambient
                  ? "Carries on with the phone locked. Quiet stretches are not sent."
+                 : alone ? "Recorded through the glasses' microphone. Carries on with the phone locked. It is turned into text on this iPhone, a stretch at a time."
                  : "Recorded through the glasses' microphone. Carries on with the phone locked. Words appear about every 15 seconds.")
                 .font(.footnote)
                 .foregroundStyle(Theme.dim)
@@ -333,7 +341,7 @@ private struct RecordControl: View {
                 .font(Theme.heading)
                 .accessibilityHidden(true)
             Text(recorder.listeningID != nil ? "Listening all day"
-                 : (cards.on ? (on ? "Listening comes back after the meeting" : (relayAddress.isEmpty ? "Listening needs the relay" : "Listening is starting")) : "Listening is off"))
+                 : (cards.on ? (BrainMode.isPhone ? "Listening all day" : on ? "Listening comes back after the meeting" : (relayAddress.isEmpty ? "Listening needs the relay" : "Listening is starting")) : "Listening is off"))
                 .font(Theme.readout(.footnote))
                 .foregroundStyle(recorder.listeningID != nil ? Theme.signal : Theme.dim)
         }
@@ -384,7 +392,10 @@ struct AskView: View {
                     .disabled(busy || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if !answer.isEmpty {
-                    Section("Answer") { Text(answer).textSelection(.enabled) }
+                    Section("Answer") {
+                        Text(answer).textSelection(.enabled)
+                        if let past = MemoryDesk.shared.answer(saying: answer) { NavigationLink("Where this was said") { PastAnswerView(answer: past) } }
+                    }
                 }
                 if let problem {
                     Section { ProblemBanner(text: problem) }
@@ -511,7 +522,11 @@ struct MeetingView: View {
                     ProblemBanner(text: problem)
                 }
                 if let meeting = loaded {
-                    if meeting.summary.isEmpty {
+                    if let writeUp = meeting.writeUp, !writeUp.isEmpty {
+                        WriteUpView(writeUp: writeUp, segments: meeting.segments)
+                        // The relay puts the marked moments at the end of the text, and nowhere else.
+                        if let marked = meeting.summary.range(of: "\n## Marked\n") { SummaryText(markdown: String(meeting.summary[marked.lowerBound...])) }
+                    } else if meeting.summary.isEmpty {
                         Text(meeting.segments.isEmpty ? "Nothing was heard in this meeting." : "No write-up yet.")
                             .foregroundStyle(.secondary)
                     } else {
@@ -519,8 +534,14 @@ struct MeetingView: View {
                     }
                     if !meeting.segments.isEmpty {
                         DisclosureGroup("Transcript", isExpanded: $showTranscript) {
-                            TranscriptText(segments: meeting.segments)
-                                .padding(.top, 8)
+                            Group {
+                                if meeting.kind == "ambient" || meeting.heardBy != nil {
+                                    HeardTranscript(meeting: meeting) { loaded = $0 }
+                                } else {
+                                    TranscriptText(segments: meeting.segments)
+                                }
+                            }
+                            .padding(.top, 8)
                         }
                     }
                 } else if problem == nil {
@@ -629,6 +650,7 @@ struct SettingsView: View {
     @State private var weatherLegal: URL?
     @State private var ahead = Ahead.shared
     @AppStorage(BrainMode.key) private var brain = ""
+    @AppStorage(RelayAddress.key) private var relayAddress = ""
     private var alone: Bool { brain == BrainMode.phone.rawValue }
     /// Launching with `-openVoices YES` in a debug build opens Voices, for simulator screenshots.
     @State private var showVoices: Bool = {
@@ -657,7 +679,7 @@ struct SettingsView: View {
                     if !alone { meetingsSection }
                     WakePhraseSection()
                     if !open { dashboardSection }
-                    if !alone {
+                    if alone { AheadPhoneSection() } else {
                         broughtSection
                         peopleSection
                     }
@@ -691,11 +713,13 @@ struct SettingsView: View {
     @ViewBuilder
     private var relaySection: some View {
         Section {
+            if !relayAddress.isEmpty { RelayStandingRow() }
             RelayAddressFields()
+            NavigationLink("Coding agents") { AgentsView() }
         } header: {
             Text("Relay")
         } footer: {
-            Text("The relay is the program on your own computer that Lens talks to. If you reach it over Tailscale, keep Tailscale on.")
+            Text("The relay is the program on your own computer that Lens talks to. One address is enough: a Tailscale name works at home and away, while Tailscale is on. With two, both must lead to the same relay. Lens uses the one at home while it answers, and the other one when it does not. Both need a secure connection (https) that this iPhone trusts. Coding agents says how to get yours on the glasses.")
         }
     }
 
@@ -719,6 +743,7 @@ struct SettingsView: View {
                 get: { feed.calendarEnabled },
                 set: { on in Task { await feed.setCalendar(on) } }
             ))
+            DayListsRows()
             Toggle("Show the weather on the glasses", isOn: Binding(
                 get: { feed.weatherEnabled },
                 set: { on in Task { await feed.setWeather(on) } }
@@ -736,7 +761,7 @@ struct SettingsView: View {
         } header: {
             Text("Dashboard")
         } footer: {
-            Text(alone ? "Your calendar, your reminders and the weather go from this phone to the glasses. The name of your town and the weather go along with a question to your AI provider, if you set one. Your calendar and your reminders do not. Your location goes to Apple Weather and Apple Maps. It updates while Lens is open or connected to the glasses." : "Lens sends your next calendar entries, reminders, the weather with the name of your town, and this phone's battery level to your relay, so the glasses can show them. Your relay can use them when it asks your AI provider something for you. Your location goes to Apple Weather and Apple Maps, and during a route to your relay for the streets around you. It updates while Lens is open or recording.")
+            Text(alone ? "Your calendar, your reminders and the weather go from this phone to the glasses. The name of your town and the weather go along with a question to your AI provider, if you set one. Your calendar and your reminders do not. Your location goes to Apple Weather and Apple Maps. It updates while Lens is open or connected to the glasses." : "Lens sends this phone's battery level and what you switch on here to your relay, so the glasses can show it: your next calendar entries, the open reminders of the lists you choose, and the weather with the name of your town. The weather and the town can go along with a question to your AI provider. Your calendar and your reminders do not. Your location goes to Apple Weather and Apple Maps, and during a route to your relay for the streets around you. It updates while Lens is open or recording.")
         }
     }
 
@@ -787,14 +812,14 @@ struct SettingsView: View {
         } header: {
             Text("Names and terms")
         } footer: {
-            Text(alone ? "One per line: people, products, project names. Speech-to-text listens for them. They go along when something is translated by your AI provider, or a card is made." : "One per line: people, products, project names. Speech-to-text and the write-up use this list to spell them correctly.")
+            Text(alone ? "One per line: people, products, project names. Speech-to-text listens for them. They go to your AI provider with translations, cards, meetings and the text of the day." : "One per line: people, products, project names. Speech-to-text and the write-up use this list to spell them correctly.")
         }
     }
 
     @ViewBuilder
     private var shortcutsSection: some View {
         Section("Shortcuts") {
-            Text("“Start Meeting Notes”, “Stop Meeting Notes”, “Drive To” and “Ask Lens” are in the Shortcuts app. Assign one to the Action button in Settings > Action Button > Shortcut.")
+            Text("“Start Meeting Notes”, “Stop Meeting Notes”, “Start Listening”, “Pause Listening”, “Resume Listening”, “Drive To” and “Ask Lens” are in the Shortcuts app. Assign one to the Action button in Settings > Action Button > Shortcut.")
                 .font(.callout)
         }
     }

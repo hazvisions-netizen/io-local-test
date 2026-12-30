@@ -101,3 +101,27 @@ fn no_two_ascii_letters_share_a_place_for_their_width() {
     assert_eq!(atlas.measure_line_font(0, Some(&ttf), Some(&data), &all, 19), first);
     assert_eq!(data.1.get(), 0, "the font is not read again for a line measured before");
 }
+
+/// The teleprompter's size is between the small letters and the numerals: nearly all its letters
+/// go into the small cells, which are ten times as many, and none is cut to fit one.
+#[test]
+fn the_teleprompters_letters_go_into_small_cells_and_are_whole() {
+    let Some(font) = font() else { return };
+    let bytes = font.data.as_slice();
+    let ttf = TtfFont::parse(bytes).unwrap();
+    let mut atlas = Box::new(GlyphAtlas::<512, 512, 512>::new());
+    let mut alone = Box::new(GlyphAtlas::<512, 512, 512>::new());
+    atlas.begin_frame();
+    let made: Vec<_> = ('!'..='~').map(|ch| (ch, atlas.get_or_rasterize(Some(&ttf), Some(bytes), ch, 28))).collect();
+    assert_eq!((atlas.cache_misses(), atlas.evictions()), (94, 0));
+    for (ch, glyph) in made {
+        alone.begin_frame();
+        let fresh = alone.get_or_rasterize(Some(&ttf), Some(bytes), ch, 28);
+        assert_eq!((glyph.w, glyph.h), (fresh.w, fresh.h), "{ch}");
+        // Whole: the font's own box round it is no larger than what was kept.
+        let row = |atlas: &GlyphAtlas<512, 512, 512>, x: u16, y: u16| atlas.pixels()[y as usize * 512 + x as usize..][..glyph.w as usize].to_vec();
+        for at in 0..glyph.h {
+            assert_eq!(row(&atlas, glyph.atlas_x, glyph.atlas_y + at as u16), row(&alone, fresh.atlas_x, fresh.atlas_y + at as u16), "{ch}");
+        }
+    }
+}

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/io-local-pac",
     "crates/io-local-hal",
+    "crates/io-local-log-words",
     "crates/io-local-boot",
     "crates/io-local-display",
     "crates/io-local-gpu",
@@ -16,11 +17,11 @@ members = [
     "crates/io-local-shell",
     "crates/apps/io-local-app-hub",
     "crates/apps/io-local-app-nav",
-    "crates/apps/io-local-app-reader",
     "crates/apps/io-local-app-music",
     "crates/apps/io-local-app-settings",
     "crates/apps/io-local-app-dashboard",
     "crates/apps/io-local-app-hosted",
+    "crates/apps/io-local-app-prompter",
     "crates/io-local-desktop-sim",
     "crates/io-local-bt",
     "crates/io-local-imu",
@@ -54,6 +55,7 @@ libm = "0.2.16"
 
 io-local-pac = { path = "crates/io-local-pac" }
 io-local-hal = { path = "crates/io-local-hal" }
+io-local-log-words = { path = "crates/io-local-log-words" }
 io-local-boot = { path = "crates/io-local-boot" }
 io-local-display = { path = "crates/io-local-display" }
 io-local-gpu = { path = "crates/io-local-gpu" }
@@ -67,11 +69,11 @@ io-local-app-sdk = { path = "crates/io-local-app-sdk" }
 io-local-shell = { path = "crates/io-local-shell" }
 io-local-app-hub = { path = "crates/apps/io-local-app-hub" }
 io-local-app-nav = { path = "crates/apps/io-local-app-nav" }
-io-local-app-reader = { path = "crates/apps/io-local-app-reader" }
 io-local-app-music = { path = "crates/apps/io-local-app-music" }
 io-local-app-settings = { path = "crates/apps/io-local-app-settings" }
 io-local-app-dashboard = { path = "crates/apps/io-local-app-dashboard" }
 io-local-app-hosted = { path = "crates/apps/io-local-app-hosted" }
+io-local-app-prompter = { path = "crates/apps/io-local-app-prompter" }
 io-local-bt = { path = "crates/io-local-bt" }
 io-local-imu = { path = "crates/io-local-imu" }
 io-local-sensors = { path = "crates/io-local-sensors" }
@@ -107,13 +109,13 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.io-local-app-nav]
 opt-level = "z"
-[profile.release.package.io-local-app-reader]
-opt-level = "z"
 [profile.release.package.io-local-app-music]
 opt-level = "z"
 [profile.release.package.io-local-app-settings]
 opt-level = "z"
 [profile.release.package.io-local-app-dashboard]
+opt-level = "z"
+[profile.release.package.io-local-app-prompter]
 opt-level = "z"
 [profile.release.package.io-local-app-sdk]
 opt-level = "z"
@@ -126,4 +128,12 @@ opt-level = "z"
 [profile.release.package.io-local-sensors]
 opt-level = "z"
 [profile.release.package.io-local-display]
+opt-level = "z"
+
+# These two draw and count for the pages too, but at "z" a page takes at most 0.1 % more instructions.
+# The GPU crate stays at 3 (a page takes 1 to 2 % more at "z"), and io-local-boot stays as it is: at
+# "z" its code in ITCM calls shared pieces that are in the flash, while the flash is busy.
+[profile.release.package.io-local-ui]
+opt-level = "z"
+[profile.release.package.libm]
 opt-level = "z"

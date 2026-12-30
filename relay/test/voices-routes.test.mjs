@@ -235,7 +235,7 @@ test("a longer piece is split between the people in it, by when each was talking
   const later = (await get(`/api/meetings/${meeting.id}`)).body.segments.slice(3);
   assert.deepEqual(later.map((line) => [line.seq, line.text, line.speaker]), [[1, "One. Two. Three. Four.", undefined], [2, "Just me.", "Andrew"]]);
   await call("POST", `/api/meetings/${meeting.id}/finish`);
-  assert.match(lastAsked(), /Sam: One\. Two\.\nAndrew \(the wearer\): Three\.\nFour\./);
+  assert.match(lastAsked(), /\[1\] Sam: One\. Two\.\n\[2\] Andrew \(the wearer\): Three\.\n\[3\] Four\./);
   // All-day listening with named voices only: the stranger's part is left out, and a piece that is all stranger is dropped.
   const day = (await call("POST", "/api/meetings", { kind: "ambient" })).body;
   toHear.push(heard(), "Nobody you know.");
@@ -246,6 +246,25 @@ test("a longer piece is split between the people in it, by when each was talking
   assert.equal(none.body.text, "");
   assert.equal(none.body.ignored, true);
   assert.equal(none.body.segments, 2);
+});
+
+test("what the glasses' pickup marks changes no name, and lets no stranger through while only named people are wanted", { skip: !hasFfmpeg }, async () => {
+  const day = (await call("POST", "/api/meetings", { kind: "ambient" })).body;
+  const [none, all] = [`200.${"0".repeat(50)}`, `200.${"f".repeat(50)}`];
+  // Sam's voice, four seconds and nothing of it loud: Sam's, though the pickup says it was the wearer.
+  const said = (query, voice = 1) => sentence("It is on the table.", recording([voice, 4]), `?meeting=${day.id}${query}`);
+  for (const query of [`&own=${none}`, `&own=${none}&bone=${none}`, `&own=${none}&bone=${all}`, `&bone=${all}`]) {
+    assert.equal((await said(query)).speaker, "Sam", query);
+  }
+  // A stranger at the same: dropped, not kept as the wearer's.
+  assert.equal((await said(`&known=1&own=${none}&bone=${all}`, 6)).ignored, true);
+  // Sound from while the phone was away comes with the marks as well.
+  toHear.push("So it was.");
+  await audio(`/api/meetings/${day.id}/audio?seq=9&notes=0&own=${none}&bone=${all}`, recording([1, 4]));
+  const kept = (await get(`/api/meetings/${day.id}`)).body.segments;
+  assert.deepEqual(kept.map((line) => line.speaker), ["Sam", "Sam", "Sam", "Sam", "Sam"]);
+  // What is kept with them is what was kept before: nothing of the pickup.
+  assert.deepEqual([kept[2].own, kept[2].ownOf, "bone" in kept[2]], [0, 200, false]);
 });
 
 test("folding a voice into another moves its lines, and a deleted voice leaves its lines as they were", { skip: !hasFfmpeg }, async () => {

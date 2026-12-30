@@ -15,9 +15,10 @@ import { SHARED, prompt, rules } from "./shared.mjs";
 import { DEFAULT_PHRASE, checkPhrase, firstPhrase, onlyCalled, wake } from "./wake.mjs";
 import { CARD_MAX, cardKind, cardMaterial, fitCard, isNone, lookupIn } from "./cards.mjs";
 import { Voices, listener, attribute, chunks, turnsIn, MIN_SPEECH } from "./voices.mjs";
-import { timerSaid } from "./timers.mjs";
+import { alarmSaid, timerSaid } from "./timers.mjs";
 import { digestText, dueSaid, findLines, fitAnswer, lastLines, nowWords, whenOf, withoutAsides, wordsOf } from "./recall.mjs";
 import { fingerprint, promptOn } from "./approvals.mjs";
+import { PANE, agentCounts, agentRows, findHerdr, known, tailOf } from "./agents.mjs";
 import { fitLine, openPromises, prepMaterial, sameJob } from "./ahead.mjs";
 import {
   HINT, SAID, TONGUE_KEPT, autoRules, echoes, enoughSaid, learnTongue, likeliest, pairOf, plainWav, sayCards, sayParsed, sayRules,
@@ -25,7 +26,14 @@ import {
 } from "./translate.mjs";
 import { backupDesk } from "./backup.mjs";
 import { MAX_POST as MAX_MIRROR, mirrorDesk, ownPage } from "./mirror.mjs";
+import { expandLog, keepWords, wordsIn } from "./glasses-log.mjs";
+import { keepPhoneLog } from "./phone-log.mjs";
+import { releaseWords } from "./release-words.mjs";
 import { ownMarks, ownSaid, ownShare, ownTeaches, ownVerdict, ownWho, owned } from "./own.mjs";
+import { Marks, markHint, markLine, markSaid, markedAt, passage, withMarked } from "./marks.mjs";
+import { asksMedia, heardOf, lives, mediaDesk, mediaStamp, sharedOut } from "./media.mjs";
+import { unpacked } from "./adpcm.mjs";
+import { alreadyKept, clipName, inTurn } from "./once.mjs";
 import { alreadyPassed, byTime, conversationAt, recordedAt, sessionAt, unwrittenFrom } from "./late.mjs";
 
 const PORT = Number(process.env.GLASSES_RELAY_PORT || 8460);
@@ -351,6 +359,14 @@ function firmwarePackage() {
 const IO_LOCAL_PAYLOAD = process.env.GLASSES_IO_LOCAL_PAYLOAD || process.env.GLASSES_ORANGE_PAYLOAD
   || path.join(import.meta.dirname, "../io-local/firmware/target/dual-10822");
 
+// The words of the glasses' log, a file for each build, written beside the payload by the same
+// build. Kept here too: the glasses may run a build that the build folder no longer has.
+const LOG_WORDS = { built: path.join(IO_LOCAL_PAYLOAD, "log-words"), kept: path.join(DATA, "log-words") };
+const logWords = wordsIn([LOG_WORDS.kept, LOG_WORDS.built]);
+// Firmware from a release on GitHub was built elsewhere: its words are fetched from there, once.
+// GLASSES_RELEASE_WORDS=off: GitHub is never asked, and such a log stays in codes.
+const learnWords = process.env.GLASSES_RELEASE_WORDS === "off" ? async () => [] : releaseWords({ to: LOG_WORDS.kept, known: logWords });
+
 function ioLocalUpdate() {
   const infoFile = path.join(IO_LOCAL_PAYLOAD, "io-local-payload.json");
   const file = path.join(IO_LOCAL_PAYLOAD, "io-local-payload.bin");
@@ -365,6 +381,7 @@ function ioLocalUpdate() {
   }
   // The update is only offered once the whole package it came from has passed its audit.
   firmwarePackage();
+  try { keepWords(LOG_WORDS.built, LOG_WORDS.kept); } catch { /* the update matters more */ }
   return { version: info.version, size: data.length, sha256, crc32, built: fs.statSync(file).mtime.toISOString(), data };
 }
 
@@ -494,9 +511,10 @@ function said(segment) {
   return who ? `${who}: ${segment.text}` : segment.text;
 }
 
-// `plain` leaves the names off, for the lens, where there is no room for them.
+// `plain` leaves the names off, for the lens, where there is no room for them. Lines taken for television, radio or a
+// recording are left out here, and so of every write-up (media.mjs).
 function transcriptOf(meeting, { plain = false } = {}) {
-  return meeting.segments.filter((s) => s.text).map((s) => (plain ? s.text : said(s))).join("\n");
+  return lives(meeting.segments).filter((s) => s.text).map((s) => (plain ? s.text : said(s))).join("\n");
 }
 
 // One meeting is "live" at a time: the newest one that has not ended.
@@ -598,8 +616,10 @@ const transcribe = (audio, options) => transcribeWho(audio, options).then((heard
 
 // Any recording ffmpeg reads, as the 16 kHz mono WAV everything here works on.
 async function asWav(audio) {
-  // Lens sends sentences in that form already, and a sentence being translated cannot wait for ffmpeg to start.
+  // Lens sends sentences in that form already, or packed to a quarter: neither has to wait for ffmpeg to start.
   if (plainWav(audio)) return audio;
+  const plain = unpacked(audio);
+  if (plain) return plain;
   const id =Date.now() + "-" + Math.random().toString(36).slice(2, 8);
   const source = path.join(RUN, `in-${id}`);
   const wav = path.join(RUN, `in-${id}.wav`);
@@ -979,7 +999,8 @@ function once(name, make) {
 // kept to the people they have named: a voice nobody named (the television, a stranger) is heard and shown
 // as it happens but is not remembered. A line too short to tell whose it was stays when somebody named
 // spoke within half a minute of it. A meeting the wearer recorded is always remembered whole.
-function remembered(m) {
+function remembered(whole) {
+  const m = { ...whole, segments: lives(whole.segments) };
   if (m.kind !== "ambient" || !voices.anyKnown()) return m.segments;
   const known = (line) => Boolean(line.voice && voices.people.some((one) => one.id === line.voice && one.known));
   const when = (line) => Date.parse(line.at || m.started) || 0;
@@ -995,10 +1016,15 @@ function dayMemory(day) {
   const sessions = recordedOn(day);
   const heard = sessions.reduce((sum, m) => sum + m.segments.length, 0);
   // Naming a voice changes what is remembered, so it is part of what a write-up was made from.
-  const stamp = "v2;" + sessions.map((m) => `${m.id}:${m.segments.length}:${m.summary ? 1 : 0}`).join(",") +
+  const stamp = "v2;" + sessions.map((m) => `${m.id}:${m.segments.length}:${m.summary ? 1 : 0}${mediaStamp(m.segments)}`).join(",") +
     (voices.anyKnown() ? ":" + voices.people.filter((one) => one.known).map((one) => one.id).join("+") : "");
   // Nothing recorded now may mean the recordings have since been deleted: what was written then still stands.
   if (!heard || kept?.stamp === stamp) return Promise.resolve(kept);
+  // Nothing but television is a day with nothing to remember, and what was written of it before does not stand.
+  if (sessions.every((m) => !lives(m.segments).length && !m.summary)) {
+    fs.rmSync(path.join(MEMORY, `day-${day}.json`), { force: true });
+    return Promise.resolve(null);
+  }
   return once("day-" + day, async () => {
     const material = sessions.map((m) => {
       const lines = remembered(m).map((line) => `[${clock(line.at || m.started)}] ${said(line)}`).join("\n");
@@ -1055,6 +1081,11 @@ function memoryMonth(month) {
     days[day].sessions += 1;
     days[day].heard += row.segments;
   }
+  // A day with nothing but a mark has something to show too.
+  for (const mark of marks.list) {
+    const day = localDay(mark.at);
+    if (day.startsWith(month)) days[day] ??= { day, sessions: 0, heard: 0, headline: "", tasks: 0, written: false };
+  }
   let names = [];
   try {
     names = fs.readdirSync(MEMORY);
@@ -1068,6 +1099,57 @@ function memoryMonth(month) {
     Object.assign(days[kept.day], { headline: kept.headline || "", tasks: kept.mine?.length || 0, written: true });
   }
   return Object.values(days).sort((a, b) => a.day.localeCompare(b.day));
+}
+
+// --- moments the wearer marked (marks.mjs) ---------------------------------------------------------------------
+
+const marks = new Marks(path.join(DATA, "marks.json"));
+
+// Marks with what was being said at each, from every transcript of the days they fall on. All of it, whoever
+// said it: the wearer asked for this moment. For a question about the day television, radio and recordings are left
+// out, as they are everywhere else something is made of the transcript (`media`: whether they are wanted).
+function markedLines(found, media = true) {
+  if (!found.length) return [];
+  const days = new Set(found.flatMap((mark) => [-1, 0, 1].map((back) => localDay(Date.parse(mark.at) + back * 86400000))));
+  const records = list().filter((row) => days.has(localDay(row.started))).map((row) => load(row.id));
+  const ambient = new Set(records.filter((m) => m.kind === "ambient").map((m) => m.id));
+  const lines = records.filter((m) => !(m.heardBy && ambient.has(m.heardBy)))
+    .flatMap((m) => (media ? m.segments : lives(m.segments)).map((line) => ({ ...line, at: line.at || m.started, said: said(line) }))).sort(byTime);
+  return found.map((mark) => ({ ...mark, passage: passage(mark, lines, wakePhrase()) }));
+}
+
+const dayStart = (day) => new Date(day + "T00:00:00").getTime();
+const nextDay = (day) => new Date(day + "T00:00:00").setHours(24, 0, 0, 0);
+const markedOn = (day) => markedLines(marks.between(dayStart(day), nextDay(day) - 1));
+
+// Those made while a meeting ran, or just after the last thing said in a conversation cut out of the day.
+const lastMoment = (meeting) => (meeting.ended ? Date.parse(meeting.ended) + (meeting.heardBy ? 60000 : 0) : Date.now());
+function markedDuring(meeting) {
+  const lines = lives(meeting.segments).map((line) => ({ ...line, at: line.at || meeting.started, said: said(line) }));
+  return marks.between(Date.parse(meeting.started), lastMoment(meeting))
+    .map((mark) => ({ ...mark, passage: passage(mark, lines, wakePhrase()) }));
+}
+
+// One that comes after a meeting was written up goes into the write-up as it stands: nobody is asked again, and
+// nothing is shown. The same when one is taken back.
+function remark(at) {
+  const time = Date.parse(at);
+  for (const row of list().filter((m) => m.hasSummary && m.ended && Date.parse(m.started) <= time && time <= Date.parse(m.ended) + 60000)) {
+    const meeting = load(row.id);
+    if (time > lastMoment(meeting)) continue;
+    const summary = withMarked(meeting.summary, markedDuring(meeting));
+    if (summary !== meeting.summary) save({ ...meeting, summary });
+  }
+}
+
+function addMark(mark) {
+  const made = marks.add(mark);
+  if (made?.added) {
+    // That one was made, never what was said.
+    console.log(`mark kept, from ${made.mark.from}`);
+    remark(made.mark.at);
+  }
+  return made;
 }
 
 // --- cards that come up by themselves ----------------------------------------------------------------------
@@ -1172,7 +1254,8 @@ function defer(job, listening) {
 // While all-day listening is on, what the cards hear is the day's transcript as well, so the phone does not
 // send the same audio twice. `id` is the listening session the phone says it is in; returns it if that is so.
 // `at` is when it was said, where the phone knows that better than the time it arrived.
-function keepHeard(id, text, who = null, at = null, own = null) {
+// `sound` is what the rule for television and radio goes by; it is told there whether this line is some (`sound.media`).
+function keepHeard(id, text, who = null, at = null, own = null, sound = null, clip = "") {
   if (!id || !ID.test(id)) return "";
   let meeting;
   try {
@@ -1182,9 +1265,13 @@ function keepHeard(id, text, who = null, at = null, own = null) {
   }
   if (meeting.kind !== "ambient" || meeting.ended) return "";
   // The phone numbers its own pieces; a sentence takes the number of the piece before it and follows it.
-  meeting.segments.push({ seq: meeting.segments.at(-1)?.seq ?? 0, at: at || new Date().toISOString(), text, ...spoke(who), ...owned(own) });
+  meeting.segments.push({
+    seq: meeting.segments.at(-1)?.seq ?? 0, at: at || new Date().toISOString(), text, ...spoke(who), ...owned(own), ...(sound ? { sound } : {}), ...(clip ? { clip } : {}),
+  });
   if (at) meeting.segments.sort(byTime);
+  const media = sound && broadcast.weigh(meeting);
   save(meeting);
+  if (media) sound.media = true;
   return id;
 }
 
@@ -1204,7 +1291,10 @@ function withTheDay(listening, reply) {
 
 // One sentence, from audio to reply. `meeting` is the all-day listening session the phone is in, if any.
 // `known` is "only people I have named": a sentence in any other voice, the television's included, is dropped.
-async function proactive(audio, { meeting = "", wait = false, known = false, at = null, own = null } = {}) {
+// `about` is the query of the request, for what Lens made out of the sound (`heardOf`).
+async function proactive(packed, { meeting = "", wait = false, known = false, at = null, own = null, about = null, clip = "" } = {}) {
+  const audio = await asWav(packed);
+  const sound = about && heardOf(about, audio);
   // A new conversation after ten quiet minutes: the old one's lines and cards no longer bear on it.
   if (Date.now() - overheard.at > 600000) {
     overheard.lines = [];
@@ -1227,7 +1317,11 @@ async function proactive(audio, { meeting = "", wait = false, known = false, at 
   overheard.lines = [...overheard.lines, { at: new Date().toISOString(), text: heard, ...spoke(who) }].slice(-40);
   overheard.at = Date.now();
   const lines = overheard.lines;
-  const listening = keepHeard(meeting, heard, who, at, parts[0]?.own);
+  const listening = keepHeard(meeting, heard, who, at, parts[0]?.own, sound, clip);
+  if (sound && !listening && broadcast.weighLoose({ at: at || new Date().toISOString(), text: heard, ...spoke(who), ...owned(parts[0]?.own), sound })) sound.media = true;
+  // Television, radio or a song: kept and marked, and nothing comes of it.
+  const media = Boolean(sound?.media);
+  if (media) overheard.lines = overheard.lines.slice(0, -1);
   let made = { card: "", kind: "" };
   let slow = null;
   // "Hey Claude, ..." is answered the way all-day listening answers it, and is not also given a card.
@@ -1235,7 +1329,8 @@ async function proactive(audio, { meeting = "", wait = false, known = false, at 
   const asking = Boolean(listening && hailed.question);
   // Said at once, so the wearer knows they were heard: the answer takes a few seconds more, and a call with
   // nothing after it waits for the rest.
-  if (hailed.question) push(prompt("said.thinking", { assistant: ai.name }));
+  // (not for a mark, which is answered at once)
+  if (hailed.question && !markSaid(hailed.question)) push(prompt("said.thinking", { assistant: ai.name }));
   else if (hailed.waiting) push(prompt("said.goOn", { assistant: ai.name }));
   if (listening) {
     const answered = called(listening, heard);
@@ -1251,7 +1346,7 @@ async function proactive(audio, { meeting = "", wait = false, known = false, at 
       ...(made.timer ? { timers: [made.timer] } : {}),
     }));
   }
-  if (!asking && !alone) {
+  if (!asking && !alone && !media) {
     try {
       const { lookup, ...first } = await proactiveCard(lines);
       made = first;
@@ -1262,7 +1357,7 @@ async function proactive(audio, { meeting = "", wait = false, known = false, at 
   }
   // A job or something to remember, heard while listening all day, goes to Reminders as those always have.
   if (listening && made.card && made.kind !== "card") slow = remind(made.card).catch(() => {}).then(() => ({ card: "", kind: "" }));
-  const reply = withTheDay(listening, { heard, ...made, speaker: who?.name || "", ...asked });
+  const reply = withTheDay(listening, { heard, ...made, speaker: who?.name || "", ...asked, ...(media ? { media } : {}) });
   if (listening) reply.kept = true;
   if (!slow) return reply;
   if (!wait) return { ...reply, pending: defer(slow, listening) };
@@ -1305,33 +1400,38 @@ async function liveNote(meeting) {
   return /^none\.?$/i.test(text) ? "" : text.replace(/\s+/g, " ").slice(0, 160);
 }
 
-function summarize(meeting, overheard = false) {
-  return ask(
-    "summaries",
-    (overheard
-      ? "This transcript was overheard by a device that listens all day, so it may not be a meeting at all. " +
-        "Reply with exactly SKIP, and nothing else, when it is television, radio or music, when it is too " +
-        "garbled to follow, or when it is passing small talk or family chatter with no decisions, plans, " +
-        "commitments or information worth looking back on. Otherwise: "
-      : "") +
-    "You write up meetings from a speech-recognition transcript. Expect misheard words. " + SPEAKER_NOTE +
-      " Do not give a line to a person it is not marked with unless the words make it plain; " +
-      "do not invent names, numbers or decisions that are not in the transcript, and say so where the transcript " +
-      "is too garbled to tell. Write markdown with exactly these sections: a first line that is a short title " +
-      "for the meeting (no heading mark), then '## Summary' (3 to 6 sentences), '## Decisions', " +
-      "'## Action items' (who, what, by when, when stated) and '## Open questions'. Write 'None recorded.' under " +
-      "a section that has nothing." + knownTerms(),
-    `Meeting started ${meeting.started}.\n\nTranscript:\n${transcriptOf(meeting)}`,
-    { effort: "high", maxTokens: 64000, stream: true },
-  );
+// A meeting written up (shared/prompts/rules.mjs, "a meeting written up"): what a record is given of it, or null
+// when there is nothing in it worth writing up. Every line of `writeUp` says where in the transcript it is from;
+// `summary` is the same as text with headings, for readers from before there was a `writeUp`, and with the moments the
+// wearer marked. Lines taken for television, radio or a recording are left out (media.mjs).
+async function summarize(meeting, overheard = false) {
+  const lines = lives(meeting.segments).filter((s) => s.text).map((s) => ({
+    at: s.at || meeting.started, text: s.text, who: s.voice ? voices.label(s.voice, s.speaker) : s.speaker || "",
+  }));
+  let made;
+  try {
+    made = await ai.complete({
+      purpose: "summaries", tier: "smart", system: rules.meetingRules(overheard) + knownTerms(),
+      user: rules.meetingMaterial(lines, Date.parse(meeting.started)) + markHint(markedDuring(meeting)), effort: "high", maxTokens: 64000, stream: true, fallbacks: true,
+      schema: rules.MEETING_FORM,
+    });
+  } catch (error) {
+    throw modelError(error);
+  }
+  if (made.stop === "refusal") throw httpError(422, `${ai.label("summaries")} declined that request.`);
+  const writeUp = made.stop === "end" ? rules.meetingOf(made.data, lines, { known: vocabulary() }) : null;
+  if (!writeUp) throw Object.assign(httpError(502, `${ai.label("summaries")} could not write that up.`), { unreadable: true });
+  if (writeUp.skip && overheard) return null;
+  // A meeting recorded on purpose is always written up, if only to say that nothing in it could be.
+  const kept = writeUp.skip ? rules.meetingOf({}, lines) : writeUp;
+  return { title: kept.title, summary: rules.meetingText(kept), writeUp: kept };
 }
 
 // --- coding agents in Herdr -----------------------------------------------------------------------------------
 // Voice prompts from the glasses go to a Herdr pane; the pane's reply comes back cut down to lens size.
 // The herdr command is run directly with an argument list (no shell). Pane ids are checked against PANE.
 
-const HERDR = process.env.GLASSES_HERDR || path.join(os.homedir(), ".local/bin/herdr");
-const PANE = /^w[0-9]+:p[0-9A-Za-z]+$/;
+let HERDR = findHerdr();
 // `pair` is the conversation's other language when the relay works it out itself (see `learnTongue`), and
 // `session` the run of Translate on the phone it was learnt in.
 const spoken = { lines: [], at: 0, language: "", from: null, session: "", pair: { tongue: null, rival: null, at: 0 } };
@@ -1349,28 +1449,46 @@ async function herdr(args) {
   return result.out;
 }
 
+// Whether there is a Herdr here at all, which is what Lens and the glasses' menu go by. Not whether agents
+// run now, nor whether its server does: that comes and goes in a day. Looked at when the relay starts and then
+// at most every ten minutes, while whoever asks gets what is known. One look that fails does not take it back,
+// because Herdr may just be replacing itself with a newer one.
+const HERDR_LOOK_MS = 600000;
+const herdrSeen = { here: false, misses: 0, at: 0, first: null };
+async function lookForHerdr() {
+  herdrSeen.at = Date.now();
+  HERDR = findHerdr();
+  const { ok } = await run(HERDR, ["--version"], { timeout: 5000 });
+  herdrSeen.misses = ok ? 0 : herdrSeen.misses + 1;
+  herdrSeen.here = ok || (herdrSeen.here && herdrSeen.misses < 2);
+}
+herdrSeen.first = lookForHerdr();
+
+async function hasHerdr() {
+  await herdrSeen.first;
+  if (Date.now() - herdrSeen.at >= HERDR_LOOK_MS) lookForHerdr();
+  return herdrSeen.here;
+}
+
+// For the page in Lens about adding an agent: is Herdr here, does it run, and how many agents are there. Counts
+// and yes or no only. Somebody who has just installed Herdr does not wait ten minutes to be told it was found.
+async function agentsState() {
+  if (!(await hasHerdr()) && Date.now() - herdrSeen.at >= 3000) await lookForHerdr();
+  if (!herdrSeen.here) return { herdr: false, running: false, agents: 0, needsYou: 0, working: 0 };
+  try {
+    return { herdr: true, running: true, ...agentCounts(await agents()) };
+  } catch {
+    return { herdr: true, running: false, agents: 0, needsYou: 0, working: 0 };
+  }
+}
+
 async function agents() {
   const [list, tabs] = await Promise.all([herdr(["agent", "list"]), herdr(["tab", "list"]).catch(() => "{}")]);
-  const labels = new Map();
   try {
-    for (const tab of JSON.parse(tabs).result?.tabs || []) if (tab.tab_id && tab.label) labels.set(tab.tab_id, tab.label);
-  } catch {}
-  let found = [];
-  try {
-    found = JSON.parse(list).result?.agents || [];
+    return agentRows(list, tabs);
   } catch {
     throw httpError(502, "Herdr gave an unreadable answer.");
   }
-  return found
-    .filter((a) => typeof a.pane_id === "string" && PANE.test(a.pane_id))
-    .map((a) => ({
-      pane: a.pane_id,
-      agent: a.agent || "agent",
-      status: a.agent_status || "unknown",
-      title: clean(labels.get(a.tab_id) || a.terminal_title_stripped || a.terminal_title || path.basename(a.cwd || ""), 60),
-      folder: path.basename(String(a.cwd || "").replace(/\/+$/, "")),
-      seq: a.state_change_seq || 0,
-    }));
 }
 
 // Who needs the wearer, for the dashboard. Herdr is asked at most every 15 seconds, and is optional.
@@ -1464,6 +1582,8 @@ async function agentReply(pane) {
   if (cached?.key === key) return { ...found, summary: cached.summary, needs };
   let summary = "";
   if (found.status === "working") summary = "Working…";
+  // A program nobody has described: its own last lines, not somebody's reading of them.
+  else if (!known(found.agent).listed) summary = tailOf(text);
   else if (text.trim()) {
     summary = await ask(
       "agents",
@@ -1831,6 +1951,38 @@ function reopen(session, at, lines) {
 // Late audio comes a piece at a time, oldest first: a conversation is not cut while its pieces are still arriving.
 const LATE_SETTLE_MS = process.env.GLASSES_LATE_SETTLE_MS ? Number(process.env.GLASSES_LATE_SETTLE_MS) : 2 * 60000;
 
+// A write-up there should not have been: it goes, and so do the to-dos that were read out of it.
+function forgetRecord(record) {
+  const theirs = (todo) => todo.from === record.title && record.writtenAt && Math.abs(Date.parse(todo.at) - Date.parse(record.writtenAt)) < 10 * 60000;
+  if (todos().some(theirs)) fs.writeFileSync(TODOS, JSON.stringify(todos().filter((todo) => !theirs(todo)), null, 1), { mode: 0o600 });
+  fs.rmSync(file(record.id), { force: true });
+  console.log(`took back the write-up ${record.id}`);
+}
+
+const recordId = (started) => started.replace(/[-:]/g, "").replace("T", "-").slice(0, 15) + "-" + Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+const broadcast = mediaDesk({
+  file: path.join(DATA, "media.json"), person: (id) => voices.people.find((one) => one.id === id), list, load, save, newId: recordId, gap: GAP_MS, worth: WORTH_CHARS,
+});
+
+// A stretch whose write-up cannot be read is tried again at the next turns and then passed over: it must not hold
+// up the ones after it, nor be paid for once a minute.
+const UNREADABLE_TRIES = 3;
+const unreadable = new Map();
+async function overheardWriteUp(record, name) {
+  try {
+    const made = await summarize(record, true);
+    unreadable.delete(name);
+    return made;
+  } catch (error) {
+    if (!error.unreadable) throw error;
+    const times = (unreadable.get(name) || 0) + 1;
+    unreadable.set(name, times);
+    if (times < UNREADABLE_TRIES) throw error;
+    unreadable.delete(name);
+    return null;
+  }
+}
+
 let writing = false;
 async function writeUps() {
   if (writing) return;
@@ -1838,12 +1990,18 @@ async function writeUps() {
   try {
     // A write-up that late audio added lines to is made again, quietly: nothing on the lens, no new to-dos.
     for (const row of list().filter((m) => m.stale)) {
-      const summary = await summarize(load(row.id), true);
+      const was = load(row.id);
+      const made = transcriptOf(was) ? await overheardWriteUp(was, row.id) : null;
       const fresh = load(row.id);
       delete fresh.stale;
-      if (!/^skip\.?$/i.test(summary.trim())) {
-        fresh.summary = summary;
-        fresh.writtenAt = new Date().toISOString();
+      // The wearer has said that what it was made from was television, or a stretch passed over as that was not worth it.
+      if (!made && (!fresh.summary || !transcriptOf(fresh))) {
+        forgetRecord(fresh);
+        continue;
+      }
+      if (made) {
+        if (!fresh.summary) fresh.title = made.title || "Conversation";
+        Object.assign(fresh, { summary: withMarked(made.summary, markedDuring(fresh)), writeUp: made.writeUp, writtenAt: new Date().toISOString() });
       }
       save(fresh);
       console.log(`wrote up ${row.id} again: late audio added ${fresh.segments.filter((line) => line.late).length} lines to it`);
@@ -1861,14 +2019,14 @@ async function writeUps() {
         const over = end < segments.length || source.ended || Date.now() - Date.parse(segments[end - 1].at) > GAP_MS;
         if (!over) break;
         const block = segments.slice(from, end);
-        if (block.reduce((sum, s) => sum + s.text.length, 0) >= WORTH_CHARS) {
+        if (lives(block).reduce((sum, s) => sum + s.text.length, 0) >= WORTH_CHARS) {
           const started = new Date(Date.parse(block[0].at) - 30000).toISOString();
           const record = {
-            id: started.replace(/[-:]/g, "").replace("T", "-").slice(0, 15) + "-" + Math.random().toString(36).slice(2, 6).padEnd(4, "0"),
+            id: recordId(started),
             title: "Meeting", started, ended: block.at(-1).at, segments: block, notes: [], summary: "", heardBy: row.id,
           };
-          record.summary = await summarize(record, true);
-          if (/^skip\.?$/i.test(record.summary.trim())) {
+          const made = await overheardWriteUp(record, `${row.id} ${segments[end - 1].at}`);
+          if (!made) {
             console.log(`skipped ${block.length} pieces from ${row.id}: not a conversation worth writing up`);
             const passed = load(row.id);
             passed.written = end;
@@ -1876,7 +2034,7 @@ async function writeUps() {
             save(passed);
             continue;
           }
-          record.title = record.summary.split("\n")[0].replace(/^#+\s*/, "").trim().slice(0, 120) || "Conversation";
+          Object.assign(record, { summary: withMarked(made.summary, markedDuring(record)), writeUp: made.writeUp, title: made.title || "Conversation" });
           record.writtenAt = new Date().toISOString();
           save(record);
           const added = await harvest(record).catch((error) => (console.error("to-dos:", error.message), []));
@@ -1963,6 +2121,8 @@ async function called(id, text) {
   try {
     const made = await answer(question);
     const reply = made.answer;
+    // A mark is no question: nothing changes on the glasses but the word that it was made.
+    if (made.from === "mark") return push(reply);
     // Something said to be kept goes to Reminders too, the way a job heard in passing does.
     if (made.captured) newReminders = [...newReminders, made.captured].slice(-30);
     // A timer asked for this way is started by the phone when it next sends what it heard.
@@ -1985,7 +2145,7 @@ function noteLater(id) {
     try {
       const meeting = load(id);
       if (meeting.ended) return;
-      const text = meeting.kind === "ambient" ? await tidbit(meeting) : await liveNote(meeting);
+      const text = meeting.kind === "ambient" ? await tidbit({ ...meeting, segments: lives(meeting.segments) }) : await liveNote(meeting);
       if (!text) return;
       const fresh = load(id);
       fresh.notes.push({ at: new Date().toISOString(), text });
@@ -2011,13 +2171,14 @@ async function glanceFeed() {
     const finished = list().filter((m) => m.ended && m.kind !== "ambient" && m.hasSummary);
     const done = finished[0];
     const day = new Date().toDateString();
-    const feedWeather = dashboard().weather;
+    const fed = dashboard();
+    const feedWeather = fed.weather;
     const open = todos().sort((a, b) => (a.due ? Date.parse(a.due) : Infinity) - (b.due ? Date.parse(b.due) : Infinity) || b.at.localeCompare(a.at));
     let recentAt = "";
     if (done) {
       try {
         const full = load(done.id);
-        const body = (full.summary.split(/^##\s*Summary\s*$/m)[1] || "").split(/^##\s/m)[0];
+        const body = full.writeUp ? rules.meetingShort(full.writeUp).summary : (full.summary.split(/^##\s*Summary\s*$/m)[1] || "").split(/^##\s/m)[0];
         recentTitle = full.title || "Meeting";
         recentAt = full.writtenAt || full.ended;
         recentSummary = body.replace(/[*_`>#]/g, "").replace(/\s+/g, " ").trim().slice(0, 220)
@@ -2056,7 +2217,42 @@ async function glanceFeed() {
       lastQuestion: last?.question || "",
       lastAnswer: last?.answer || "",
       agents: agentLine(await agentBoard()),
+      hasAgents: await hasHerdr(),
+      // When the phone looked at the weather, and when it last sent its calendar: the lens marks what is old.
+      told: { weather: feedWeather?.at || "", calendar: fed.updatedAt || "" },
     };
+}
+
+// The latest written-up meetings, cut down for the glasses: when, title, summary and action items.
+function recentMeetings() {
+  const section = (text, name) =>
+    ((text.split(new RegExp("^##\\s*" + name + "\\s*$", "m"))[1] || "").split(/^##\s/m)[0] || "")
+      .replace(/[*_`>#]/g, "").replace(/\s+/g, " ").trim();
+  return list().filter((m) => m.ended && m.kind !== "ambient" && m.hasSummary).slice(0, 8).map((row) => {
+    const full = load(row.id);
+    // The main point first, and each task with whose it is.
+    const short = full.writeUp ? rules.meetingShort(full.writeUp) : { summary: section(full.summary, "Summary"), actions: section(full.summary, "Action items") };
+    return {
+      id: row.id,
+      title: full.title.replace(/\s*\(\d{4}-\d\d-\d\d\)$/, ""),
+      when: new Date(full.started).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" }),
+      summary: short.summary.slice(0, 400),
+      actions: short.actions.slice(0, 400),
+    };
+  });
+}
+
+// All that the glasses are kept up to date with, in one answer: ?with=agents,recent adds those two lists.
+// It carries a mark of itself; a phone that gives back the mark it has (?mark=) is told in a word when
+// nothing is different.
+async function glanceAnswer(query) {
+  const feed = await glanceFeed();
+  const wanted = (query.get("with") || "").split(",");
+  if (!query.has("with")) return feed;
+  if (wanted.includes("agents")) feed.agentList = await agents().catch(() => null);
+  if (wanted.includes("recent")) feed.recentMeetings = recentMeetings();
+  const mark = crypto.createHash("sha256").update(JSON.stringify(feed)).digest("hex").slice(0, 16);
+  return mark === query.get("mark") ? { same: true, mark } : { ...feed, mark };
 }
 
 // --- brought up before it is asked for ------------------------------------------------------------------------
@@ -2278,7 +2474,8 @@ function recallDays(from, to) {
 // What was recorded on those days, as lines that may be looked through. What is remembered of an all-day record
 // is what `remembered` keeps of it; a conversation cut out of one and written up holds the same lines again,
 // so it is left out while the record it came from is still here, and kept to the same rule when it is not.
-function recordedLines(days, now) {
+// Television, radio and recordings are looked through only when that is what was asked about (`media`), and said to be so.
+function recordedLines(days, now, media = false) {
   const wanted = new Set(days);
   const before = new Date(days.at(-1) + "T12:00:00");
   before.setDate(before.getDate() - 1);
@@ -2290,9 +2487,9 @@ function recordedLines(days, now) {
     .filter((m) => !(m.heardBy && ambient.has(m.heardBy)))
     .map((m) => {
       const kept = m.heardBy ? remembered({ ...m, kind: "ambient" }) : remembered(m);
-      const lines = kept
+      const lines = (media ? [...kept, ...m.segments.filter((line) => line.media)].sort(byTime) : kept)
         .filter((line) => line.text && wanted.has(localDay(line.at || m.started)))
-        .map((line) => ({ at: line.at || m.started, text: said(line) }));
+        .map((line) => ({ at: line.at || m.started, text: (line.media ? "[television, radio or a recording] " : "") + said(line) }));
       const day = new Date(m.started).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
       const title = m.kind === "ambient" || m.heardBy ? `Heard through the day, ${day}` : `A meeting the wearer recorded, "${clean(m.title, 80) || "Meeting"}", ${day}`;
       return { title, day: localDay(m.started), lines };
@@ -2309,6 +2506,10 @@ function recallMaterial({ from, to, words } = {}, question, whens, now = Date.no
   const open = todos().sort((a, b) => (a.due ? Date.parse(a.due) : Infinity) - (b.due ? Date.parse(b.due) : Infinity));
   const listed = open.slice(0, 30).map((t) => `- ${t.title}${t.due ? ` (due ${dueSaid(t.due, now)})` : ""}${t.from ? ` [from: ${clean(t.from, 60)}]` : ""}`).join("\n");
   parts.push(`The wearer's open to-dos:\n${listed.slice(0, 2000) || "(none)"}`);
+  const marked = markedLines(marks.between(dayStart(days.at(-1)), nextDay(days[0]) - 1).slice(-20), asksMedia(question));
+  if (marked.length) {
+    parts.push(`Moments the wearer marked as mattering:\n${marked.map((mark) => `- ${dayLabel(localDay(mark.at))} ${markLine(mark)}`).join("\n").slice(-6000)}`);
+  }
   let room = MATERIAL_MAX - parts.join("\n\n").length - 200;
 
   // The write-ups, newest first, in a bit over half the room.
@@ -2329,7 +2530,7 @@ function recallMaterial({ from, to, words } = {}, question, whens, now = Date.no
   if (written.length) parts.push(`Each day as it was written up, newest first:\n${written.join("\n\n")}`);
   room = MATERIAL_MAX - parts.join("\n\n").length - 200;
 
-  const sessions = recordedLines(days, now);
+  const sessions = recordedLines(days, now, asksMedia(question));
   const named = Array.isArray(words) && words.length ? words : wordsOf(question);
   const { text: matched, hits } = findLines(sessions, named, { max: Math.floor(room * 0.6), now, whens });
   if (matched) parts.push(`Lines from the transcripts that carry the words asked about, with the lines around them:\n${matched}`);
@@ -2374,11 +2575,16 @@ async function sorted(question, now) {
 async function answer(question) {
   const began = Date.now();
   const now = new Date();
-  // A timer is plain enough to need nobody's help: the phone runs it, told when it was asked for.
-  const timed = timerSaid(question);
+  // A timer or an alarm is plain enough to need nobody's help: the phone runs it, told when it was asked for.
+  const timed = alarmSaid(question, now.getTime()) ?? timerSaid(question);
   if (timed) {
     console.log(`ask timer in ${Date.now() - began}ms`);
     return { answer: timed.answer, from: "timer", when: "", ...(timed.timer ? { timer: { ...timed.timer, at: now.toISOString() } } : {}) };
+  }
+  const marked = markSaid(question);
+  if (marked) {
+    addMark({ at: now.toISOString(), from: "voice", note: marked.note });
+    return { answer: markedAt(now.getTime()), from: "mark", when: "" };
   }
   // Begun before it is known to be wanted, so a plain question waits for nothing.
   const plain = ask("ask", prompt("ask"), prompt("ask.user", { question, where: whereWords(now) }), { effort: "low", maxTokens: 2000 });
@@ -2638,12 +2844,12 @@ const routes = [
   // One thing said to the glasses. Answers { answer, from, when } and, when it was something to keep,
   // captured: { title, due }. `from` is "general", "memory", "web" or "capture".
   // A timer asked for is `from` "timer" with timer: { seconds, label, at } to start one, or
-  // { cancel: true, label, all } to stop one; the phone runs it.
+  // { cancel: true, label, all } to stop one; the phone runs it. "Mark that" and "note: ..." are `from` "mark".
   ["POST", /^\/api\/ask$/, async (request) => {
     const question = clean((await json(request)).question, 2000);
     if (!question) throw httpError(400, "Ask something.");
     const made = await answer(question);
-    fs.writeFileSync(path.join(DATA, "last-answer.json"), JSON.stringify({ at: new Date().toISOString(), question, answer: made.answer }), { mode: 0o600 });
+    if (made.from !== "mark") fs.writeFileSync(path.join(DATA, "last-answer.json"), JSON.stringify({ at: new Date().toISOString(), question, answer: made.answer }), { mode: 0o600 });
     return made;
   }],
 
@@ -2696,15 +2902,18 @@ const routes = [
 
   // Dictation for the glasses: speech in, text out, using Whisper here instead of the phone's recogniser.
   // The glasses' own log, fetched by the phone over Bluetooth and kept here for whoever is debugging them.
-  // Lens's own journal of its link to the glasses and its microphone, replaced each time.
-  ["POST", /^\/api\/phone-log$/, async (request) => {
-    const log = await read(request, 256 * 1024);
-    fs.writeFileSync(path.join(DATA, "phone-log.txt"), log, { mode: 0o600 });
-    return { bytes: log.length };
+  // Lens's own journal of its link to the glasses and its microphone: the lines that are new, added to those here.
+  ["POST", /^\/api\/phone-log$/, async (request, match, url) => {
+    const kept = keepPhoneLog(DATA, await read(request, 256 * 1024), url.searchParams.get("journal"), url.searchParams.get("from"));
+    if (!kept) throw httpError(400, "That is not a journal.");
+    return kept;
   }],
 
   ["POST", /^\/api\/glasses-log$/, async (request) => {
-    const log = await read(request, 4 * 1024 * 1024);
+    const sent = await read(request, 4 * 1024 * 1024);
+    // Codes become sentences here, if the build that wrote them is known; the rest stays as it is.
+    await learnWords(sent);
+    const log = expandLog(sent, logWords);
     fs.writeFileSync(path.join(DATA, "glasses-log.txt"), log);
     logWanted = 0;
     // The last thirty are kept by the time they came, so one can be set beside another.
@@ -2712,7 +2921,7 @@ const routes = [
     fs.mkdirSync(kept, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(kept, new Date().toISOString().replace(/[:.]/g, "-") + ".txt"), log, { mode: 0o600 });
     for (const old of fs.readdirSync(kept).sort().slice(0, -30)) fs.rmSync(path.join(kept, old), { force: true });
-    return { bytes: log.length };
+    return { bytes: sent.length };
   }],
   // Ask the phone to read the glasses' log and send it. It does so when it next fetches the glance, if
   // the glasses are connected; the asking lapses after ten minutes.
@@ -2947,20 +3156,44 @@ const routes = [
   ["POST", /^\/api\/proactive$/, async (request, _match, url) => {
     const audio = await read(request, MAX_AUDIO);
     if (!audio.length) throw httpError(400, "No audio.");
-    return proactive(audio, {
-      meeting: url.searchParams.get("meeting") || "", wait: url.searchParams.get("wait") === "1",
+    // ?clip= is the phone's name for the sentence: it sends it again, late, when it got no answer.
+    const clip = clipName(url.searchParams.get("clip"));
+    return inTurn(clip, () => proactive(audio, {
+      clip, meeting: url.searchParams.get("meeting") || "", wait: url.searchParams.get("wait") === "1",
       known: url.searchParams.get("known") === "1",
       // ?at= is when the sentence began, from a microphone that is not the phone's own.
       at: recordedAt(url.searchParams.get("at")),
-      // ?own= is which of it was loud enough at the glasses to be the wearer's own speech.
-      own: ownMarks(url.searchParams.get("own")),
-    });
+      // ?own= is which of it was loud enough at the glasses to be the wearer's own speech; ?bone= is where
+      // their bone-conduction pickup heard the wearer speak, while that is switched on: for the log only.
+      own: ownMarks(url.searchParams.get("own"), url.searchParams.get("bone")),
+      // ?sound= is what Lens made out of the sound, and ?media=0 that television and radio are not to be told apart.
+      about: url.searchParams,
+    }));
   }],
   ["GET", /^\/api\/proactive\/later\/([0-9a-f]{12})$/, async (_request, [id]) => proactiveLater(id)],
 
   // Memory: a month's days for the calendar, one day written up, and a week or month written up from its days.
   ["GET", /^\/api\/memory\/month\/(\d{4}-\d\d)$/, async (_request, [month]) => ({ month, days: memoryMonth(month), todos: todos() })],
-  ["GET", /^\/api\/memory\/day\/(\d{4}-\d\d-\d\d)$/, async (_request, [day]) => ({ day, memory: await dayMemory(day) })],
+  ["GET", /^\/api\/memory\/day\/(\d{4}-\d\d-\d\d)$/, async (_request, [day]) => {
+    const found = markedOn(day);
+    return { day, memory: await dayMemory(day), ...(found.length ? { marks: found } : {}) };
+  }],
+
+  // A moment marked on the glasses: { id, at }. Sent again it is still one mark. The answer has what was being
+  // said then, which may be nothing yet, or ever.
+  ["POST", /^\/api\/marks$/, async (request) => {
+    const body = await json(request);
+    const made = addMark({ id: String(body.id ?? ""), at: body.at, from: "tap", note: body.note });
+    if (!made) throw httpError(400, "Send the time of the mark.");
+    return { mark: markedLines([made.mark])[0], added: made.added };
+  }],
+  ["GET", /^\/api\/marks\/(\d{4}-\d\d-\d\d)$/, async (_request, [day]) => ({ day, marks: markedOn(day) })],
+  ["DELETE", /^\/api\/marks\/([A-Za-z0-9-]{1,40})$/, async (_request, [id]) => {
+    const found = marks.list.find((mark) => mark.id === id);
+    if (!found || !marks.remove(id)) throw httpError(404, "There is no such mark.");
+    remark(found.at);
+    return { deleted: true };
+  }],
   ["GET", /^\/api\/memory\/span\/(\d{4}-\d\d-\d\d)\/(\d{4}-\d\d-\d\d)$/, async (_request, [from, to]) => {
     if (from > to) throw httpError(400, "That span ends before it starts.");
     return { from, to, memory: await spanMemory(from, to), todos: todos() };
@@ -3020,7 +3253,7 @@ const routes = [
     return { ok: true };
   }],
 
-  ["GET", /^\/api\/glance$/, async () => glanceFeed()],
+  ["GET", /^\/api\/glance$/, async (_request, _match, url) => glanceAnswer(url.searchParams)],
 
   // "last" is the pane most recently prompted from the glasses, so the app can open straight onto it.
   ["GET", /^\/api\/agents$/, async () => {
@@ -3030,6 +3263,9 @@ const routes = [
     } catch {}
     return { agents: await agents(), last };
   }],
+
+  // Is there anything for the Agents page of the glasses, and if not, what is missing. No names and no text.
+  ["GET", /^\/api\/agents\/state$/, async () => agentsState()],
 
   // The agent's window as it is, for scrolling through on the glasses.
   ["GET", /^\/api\/agents\/([^/]+)\/output$/, async (request, [pane]) => {
@@ -3051,6 +3287,10 @@ const routes = [
     if (text.startsWith("-")) text = " " + text;
     // Words typed into a dialog would be taken for something else: an approval has its own route, above.
     if (found.status === "blocked") throw httpError(409, "That agent is waiting on an approval. Answer it on the phone or desktop.");
+    // Nor into one Herdr did not notice: the Enter after the words would take the choice that is marked there.
+    if (["permission", "confirm"].includes(promptOn(await paneScreen(found.pane), found.agent)?.kind)) {
+      throw httpError(409, "That agent seems to be asking for a yes or no. Answer it on the desktop.");
+    }
     await herdr(["agent", "prompt", found.pane, text]);
     replies.delete(found.pane);
     fs.writeFileSync(path.join(DATA, "last-pane.txt"), found.pane, { mode: 0o600 });
@@ -3141,8 +3381,14 @@ const routes = [
     const seq = Number(url.searchParams.get("seq"));
     const recorded = recordedAt(url.searchParams.get("at"));
     const late = Boolean(recorded) && url.searchParams.get("late") === "1";
+    // ?clip= is the phone's name for it. One that is in the transcript already is not listened to again.
+    const clip = clipName(url.searchParams.get("clip"));
+    return inTurn(clip, async () => {
+    const kept = clip && load(late ? sessionAt(recorded, list(), named) : named);
+    const said = kept && alreadyKept(kept.segments, clip);
+    if (said) return { text: said, segments: kept.segments.length, note: null, pushes: [], reminders: [], timers: [], ...(late ? { late: true, session: kept.id } : {}) };
     const heard = await transcribeWho(audio, {
-      who: "piece", own: ownMarks(url.searchParams.get("own")), phrase: kind === "ambient" && !late ? phraseToHear() : "",
+      who: "piece", own: ownMarks(url.searchParams.get("own"), url.searchParams.get("bone")), phrase: kind === "ambient" && !late ? phraseToHear() : "",
     });
     // A late piece belongs to the all-day session that was running when it was recorded.
     const id = late ? sessionAt(recorded, list(), named) : named;
@@ -3155,14 +3401,18 @@ const routes = [
       // One line for each stretch a voice said; all of them carry the piece's number, in the order spoken.
       const at = recorded || new Date().toISOString();
       const number = Number.isFinite(seq) ? seq : meeting.segments.length;
-      const lines = parts.map((part) => ({ seq: number, at, text: part.text, ...spoke(part.who), ...owned(part.own), ...(late ? { late: true } : {}) }));
+      const sounds = sharedOut(meeting.kind === "ambient" ? heardOf(url.searchParams, await asWav(audio)) : null, parts);
+      const lines = parts.map((part, index) => ({
+        seq: number, at, text: part.text, ...spoke(part.who), ...owned(part.own), ...(late ? { late: true } : {}), ...sounds[index], ...(clip ? { clip } : {}),
+      }));
       const passed = late && alreadyPassed(at, meeting);
       meeting.segments.push(...lines);
       meeting.segments.sort(byTime);
+      const media = Boolean(sounds[0]?.sound) && broadcast.weigh(meeting, late ? Date.parse(at) : undefined);
       if (late) meeting.lateAt = new Date().toISOString();
       save(meeting);
       if (passed) reopen(id, at, lines);
-      if (!late && !meeting.ended && url.searchParams.get("notes") !== "0") {
+      if (!late && !media && !meeting.ended && url.searchParams.get("notes") !== "0") {
         // All-day listening waits for its line, so it reaches the phone with this piece and not the next one.
         const pending = noteLater(id);
         if (meeting.kind === "ambient") await pending;
@@ -3176,25 +3426,30 @@ const routes = [
       ...(meeting.kind === "ambient" && url.searchParams.get("known") === "1" ? { ignored: filtering && Boolean(heard.text) && !text } : {}),
       ...(late ? { late: true, session: id } : {}),
     };
+    });
   }],
 
-  ["POST", /^\/api\/meetings\/([^/]+)\/finish$/, async (_request, [id]) => {
+  ["POST", /^\/api\/meetings\/([^/]+)\/finish$/, async (_request, [id], url) => {
     const meeting = load(id);
-    if (!meeting.ended) meeting.ended = new Date().toISOString();
+    // ?at= is when it ended, for a meeting whose last pieces the phone could only send afterwards.
+    if (!meeting.ended) meeting.ended = recordedAt(url.searchParams.get("at")) || new Date().toISOString();
     save(meeting);
     if (!transcriptOf(meeting) || meeting.kind === "ambient") return meeting;
-    const summary = await summarize(meeting);
+    const made = await summarize(meeting);
     const fresh = load(id);
-    fresh.summary = summary;
-    const first = summary.split("\n")[0].replace(/^#+\s*/, "").trim();
-    if (first && fresh.title === "Meeting") fresh.title = first.slice(0, 120);
+    Object.assign(fresh, { summary: withMarked(made.summary, markedDuring(fresh)), writeUp: made.writeUp });
+    if (made.title && fresh.title === "Meeting") fresh.title = made.title;
     fresh.writtenAt = new Date().toISOString();
     save(fresh);
     await harvest(fresh).catch((error) => console.error("to-dos:", error.message));
     return fresh;
   }],
 
-  ["GET", /^\/api\/todos$/, async () => ({ todos: todos() })],
+  // The wearer says that a stretch was real, or that it was television, radio or a recording: { from, to, media }.
+  ["POST", /^\/api\/meetings\/([^/]+)\/media$/, async (request, [id]) => broadcast.correct(id, await json(request))],
+
+  // With what was ticked off lately, so that the phone can complete the same in Apple Reminders.
+  ["GET", /^\/api\/todos$/, async () => ({ todos: todos(), done: doneTodos() })],
 
   // Read a meeting's write-up again for to-dos, for one that was written up before something was fixed.
   ["POST", /^\/api\/meetings\/([^/]+)\/todos$/, async (_request, [id]) => ({ added: await harvest(load(id)) })],
@@ -3203,23 +3458,7 @@ const routes = [
     return { left: tickOff(clean((await json(request)).title, 80)) };
   }],
 
-  // The latest written-up meetings, cut down for the glasses: when, title, summary and action items.
-  ["GET", /^\/api\/recent$/, async () => {
-    const section = (text, name) =>
-      ((text.split(new RegExp("^##\\s*" + name + "\\s*$", "m"))[1] || "").split(/^##\s/m)[0] || "")
-        .replace(/[*_`>#]/g, "").replace(/\s+/g, " ").trim();
-    const meetings = list().filter((m) => m.ended && m.kind !== "ambient" && m.hasSummary).slice(0, 8).map((row) => {
-      const full = load(row.id);
-      return {
-        id: row.id,
-        title: full.title.replace(/\s*\(\d{4}-\d\d-\d\d\)$/, ""),
-        when: new Date(full.started).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" }),
-        summary: section(full.summary, "Summary").slice(0, 400),
-        actions: section(full.summary, "Action items").slice(0, 400),
-      };
-    });
-    return { meetings };
-  }],
+  ["GET", /^\/api\/recent$/, async () => ({ meetings: recentMeetings() })],
 
   ["DELETE", /^\/api\/todos$/, async () => {
     fs.rmSync(TODOS, { force: true });

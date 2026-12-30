@@ -11,13 +11,34 @@ enum GlassesStorage {
         let block: Int
         let eraseMicros: Int?
         let programMicros: Int?
+        /// Where in the block it went wrong, how many blocks failed, and the chip's own name (`C881C8`).
+        var page: Int?
+        var tried: Int?
+        var chip: String?
+
+        /// A test that did not pass, for the wearer, and to be sent on.
+        var words: String {
+            if let known = GlassesStorage.passing[why ?? ""] { return known }
+            let what = why == "no blank block" || why == "no block could be read" ? nil : block > 0 ? "block \(block)" + (page.map { ", page \($0)" } ?? "") : nil
+            let detail = [why ?? "no reason given", what, tried.flatMap { $0 > 0 ? "\($0) blocks failed" : nil }, chip.map { "chip \($0)" }].compactMap { $0 }
+            return "The storage test did not pass. If you report this, send this line: " + detail.joined(separator: ", ") + "."
+        }
     }
 
-    private static func ask(_ session: GlassesSession, kind: Int, json: String) async throws -> [String: Any] {
+    /// Reasons that are over by themselves.
+    static let passing = [
+        "too soon after starting": "The glasses write nothing in the first 75 seconds after they start. Try again in a minute.",
+        "an update is running": "The glasses are taking an update. Try again when it is over.",
+    ]
+
+    static func ask(_ session: GlassesSession, kind: Int, json: String) async throws -> [String: Any] {
         let got = try await session.storage([GlassesBackup.Ask(k: kind, j: json)])
         guard let answer = got.first(where: { $0.kind == kind }),
               let object = try? JSONSerialization.jsonObject(with: answer.json) as? [String: Any] else {
             throw RNLink.Failure("The glasses did not answer. Update io-local, then try again.")
+        }
+        if object["err"] as? String == "busy" {
+            throw RNLink.Failure("The glasses' storage is in use. Try again in a few minutes.")
         }
         guard (object["ok"] as? Int) == 1 else {
             throw RNLink.Failure("The glasses cannot do that yet. Update io-local, then try again.")
@@ -27,14 +48,19 @@ enum GlassesStorage {
 
     /// Erases one unused block of the glasses' storage, writes a pattern to it, reads it back
     /// and erases it again. The glasses do it a little at a time and are asked until it is done.
-    static func test(_ session: GlassesSession) async throws -> TestResult {
-        for _ in 0..<600 {
-            let answer = try await ask(session, kind: 24, json: "{}")
+    /// Always a new test: glasses repeat how the last one ended until they are told to go again.
+    /// `agreed`: the wearer has given the maker's data area up, so a block with old data in it may
+    /// be used if none is empty. `dashboards`: only the four blocks dashboards go in.
+    static func test(_ session: GlassesSession, agreed: Bool = false, dashboards: Bool = false) async throws -> TestResult {
+        let how = (agreed ? ",\"any\":1" : "") + (dashboards ? ",\"dash\":1" : "")
+        for round in 0..<1200 {
+            let answer = try await ask(session, kind: 24, json: round == 0 ? "{\"again\":1\(how)}" : "{}")
             if (answer["done"] as? Int) == 1 {
                 return TestResult(
                     passed: (answer["pass"] as? Int) == 1, why: answer["why"] as? String,
                     block: answer["block"] as? Int ?? 0,
-                    eraseMicros: answer["eraseUs"] as? Int, programMicros: answer["programUs"] as? Int)
+                    eraseMicros: answer["eraseUs"] as? Int, programMicros: answer["programUs"] as? Int,
+                    page: answer["page"] as? Int, tried: answer["tried"] as? Int, chip: answer["id"] as? String)
             }
         }
         throw RNLink.Failure("The storage test did not finish.")
@@ -110,12 +136,104 @@ enum GlassesStorage {
         let now = try await keeping(session)
         if now.keep { return }
         if !now.tested {
-            let test = try await test(session)
-            guard test.passed else {
-                throw RNLink.Failure("The storage test did not pass: \(test.why ?? "no reason given"). Nothing is kept on the glasses.")
-            }
+            let test = try await test(session, agreed: true)
+            guard test.passed else { throw RNLink.Failure(test.words + " No sound is kept on the glasses.") }
         }
         try await keep(session, on: true)
+    }
+
+    // MARK: Dashboards, scripts and settings, with or without sound
+
+    /// How the glasses' storage stands for what the wearer saves on them.
+    struct Standing: Sendable, Equatable {
+        /// The area is theirs to store in. Glasses with firmware from before this do not say.
+        var area: Bool?
+        var tested = false
+        /// How many of the four blocks for dashboards can be used; two are needed.
+        var blocks = 4
+        /// Why nothing can be written now.
+        var not: String?
+        /// The chip's own name, and the last erase or write that failed since the glasses started.
+        var chip: String?
+        var fault: String?
+
+        init(_ answer: [String: Any]) {
+            area = (answer["area"] as? Int).map { $0 == 1 }
+            tested = (answer["tested"] as? Int) == 1
+            blocks = answer["dash"] as? Int ?? 4
+            (not, chip, fault) = ((answer["not"] as? String).flatMap { $0.isEmpty ? nil : $0 }, answer["id"] as? String, answer["fault"].flatMap { $0 as? Int }.flatMap(Standing.fault))
+        }
+
+        /// `FAULT` in the firmware's `audio_store.rs`: the page, and the top bit for a write.
+        static func fault(_ word: Int) -> String? {
+            let page = word & 0x7FFF_FFFF
+            return word == 0 ? nil : "\(word == page ? "erase" : "program") at block \(page / 64), page \(page % 64)"
+        }
+
+        /// Why something could not be stored, for the wearer, and to be sent on.
+        var words: String {
+            guard area != nil else { return "Update io-local on the glasses, then try again." }
+            if let known = GlassesStorage.passing[not ?? ""] { return known }
+            let detail = [not, blocks < 2 ? "only \(blocks) of the 4 blocks for dashboards can be used" : nil, fault.map { "failed: \($0)" }, chip.map { "chip \($0)" }].compactMap { $0 }
+            return "Try again. If it fails again, report it and send this line: " + detail.joined(separator: ", ") + ". The glasses' log says more, in the lines that begin [STORE], [NAND] and [DASH]."
+        }
+    }
+
+    static func standing(_ session: GlassesSession) async throws -> Standing {
+        Standing(try await ask(session, kind: 27, json: "{}"))
+    }
+
+    /// Agreed that dashboards, scripts and settings may be saved in the maker's data area, and
+    /// nothing said about sound.
+    static let storeAgreedKey = "glassesStoreAgreed"
+
+    static func mayStore(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: storeAgreedKey) || mayTakeArea(in: defaults)
+    }
+
+    static let storeTitle = "Save dashboards and settings on the glasses?"
+    static let storeWords = "The glasses overwrite the area where RayNeo's firmware kept its data. What it saved there is lost, and this cannot be undone. RayNeo's firmware itself is not touched. This does not switch on keeping sound."
+    static let notAgreedWords = "The glasses cannot save anything yet. Open Maintenance and find the glasses' storage. Press Save dashboards and settings on the glasses. Then try again. You do not have to keep sound on the glasses for this."
+
+    /// Before something is stored: makes sure the glasses may store it. The first time ever they
+    /// test one of the blocks it goes in and take the maker's data area, which must be agreed to.
+    static func prepare(_ session: GlassesSession, agreed: Bool, wait: Duration = .seconds(5)) async throws {
+        // Glasses that are busy or older say so when it is stored.
+        guard var now = try? await standing(session), let area = now.area, !area else { return }
+        guard agreed else { throw DashboardFiles.Problem(words: notAgreedWords) }
+        for _ in 0..<18 where now.not == "too soon after starting" {
+            try await Task.sleep(for: wait)
+            now = try await standing(session)
+        }
+        guard now.not == nil, now.blocks >= 2 else { throw failed("The glasses cannot use their storage. " + now.words) }
+        if !now.tested {
+            let test = try await test(session, agreed: true, dashboards: true)
+            guard test.passed else { throw failed(test.words) }
+        }
+        for _ in 0..<3 {
+            let answer = try await ask(session, kind: 27, json: "{\"take\":1}")
+            if (answer["area"] as? Int) == 1 {
+                LinkJournal.note("the glasses may now save dashboards and settings on their own storage")
+                return
+            }
+            if let why = answer["why"] as? String {
+                var after = Standing(answer)
+                (after.area, after.not) = (false, why)
+                throw failed("The glasses could not take their storage. " + after.words)
+            }
+        }
+        throw failed("The glasses could not take their storage. " + ((try? await standing(session))?.words ?? "Try again."))
+    }
+
+    /// Said to the wearer, and in the phone's log.
+    private static func failed(_ words: String) -> DashboardFiles.Problem {
+        LinkJournal.note("the glasses' storage: \(words)", soon: true)
+        return DashboardFiles.Problem(words: words)
+    }
+
+    /// The glasses said they could not store it.
+    static func notStored(_ session: GlassesSession) async -> DashboardFiles.Problem {
+        failed("The glasses could not store it. " + ((try? await standing(session))?.words ?? "Try again."))
     }
 
     enum KeepOutcome: Sendable, Equatable {
@@ -170,7 +288,7 @@ enum GlassesStorage {
 
         func write(in folder: URL) {
             guard let data = try? JSONEncoder().encode(self) else { return }
-            try? data.write(to: Times.url(in: folder), options: .atomic)
+            try? data.write(to: Times.url(in: folder), options: KeptFolder.writing)
         }
     }
 
@@ -180,20 +298,22 @@ enum GlassesStorage {
     }
 
     /// A page comes in five pieces: the most the glasses put in one answer is 448 bytes.
-    private static let pieces = [0, 448, 896, 1344, 1792]
+    static let pieces = [0, 448, 896, 1344, 1792]
 
     /// Fetches every block the glasses have kept on their storage, oldest first, into the same
     /// folder the live reader keeps older blocks in, and tells the glasses what it has so they
     /// can erase it. Also tells the glasses what the phone's clock reads, which is what lets
-    /// them place sound recorded after this. Returns how many blocks came.
+    /// them place sound recorded after this. A block this phone has had is not kept again
+    /// (`KeptPassed`). `owed` is what the last fetch over this connection gave as that: the
+    /// glasses are told once more, and only what lies after it is read.
     static func drain(
-        _ session: GlassesSession, store: GlassesAudio.Store,
+        _ session: GlassesSession, store: GlassesAudio.Store, owed: UInt32? = nil,
         wall: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
-    ) async throws -> Int {
+    ) async throws -> Drained {
         var times = Times.read(in: store.folder)
-        var at: UInt32 = 0
-        var ack: UInt32?
-        var count = 0, tries = 0
+        var at: UInt32 = owed ?? 0
+        var ack = owed
+        var got = Drained(), tries = 0
         func word(_ object: [String: Any], _ name: String) -> UInt32 { (object[name] as? Int).flatMap { UInt32(exactly: $0) } ?? 0 }
         while true {
             try Task.checkCancellation()
@@ -204,15 +324,16 @@ enum GlassesStorage {
             let asks = offs.enumerated().map { index, off in
                 GlassesBackup.Ask(k: 28, j: "{\"c\":\(at),\"off\":\(off)" + (index == 0 ? "," + first : "") + "}")
             }
-            let got = try await session.storage(asks).filter { $0.kind == 28 }
-            let answers = got.compactMap { answer -> ([String: Any], Data)? in
+            let came = try await session.storage(asks).filter { $0.kind == 28 }
+            let answers = came.compactMap { answer -> ([String: Any], Data)? in
                 guard let object = try? JSONSerialization.jsonObject(with: answer.json) as? [String: Any],
                       (object["ok"] as? Int) == 1 else { return nil }
                 return (object, answer.data)
             }
             guard answers.count == asks.count, let head = answers.first?.0 else {
                 // Firmware from before this, or busy: nothing to fetch now.
-                return count
+                got.owed = ack
+                return got
             }
             let here = word(head, "c"), next = word(head, "next")
             if here == 0 {
@@ -246,16 +367,21 @@ enum GlassesStorage {
                     if !sure { times.unsure.append(key) }
                     times.write(in: store.folder)
                 }
-                try store.keep(block, live: false)
-                count += 1
+                if store.passed.contains(block.boot, block.seq) {
+                    got.again += 1
+                } else {
+                    try store.keep(block, live: false)
+                    store.pass(block.boot, [block.seq...block.seq])
+                    got.blocks += 1
+                }
             }
             ack = next != 0 ? next : at + 1
             if next == 0 { break }
             at = next
         }
-        if let ack {
-            // The last of it is on the phone: the glasses may let it go.
-            _ = try? await session.storage([GlassesBackup.Ask(k: 28, j: "{\"c\":\(ack),\"off\":0,\"ack\":\(ack)}")])
+        if let ack, (try? await tell(session, below: ack)) ?? .refused == .refused {
+            // The last of it is on the phone: the glasses may let it go. They would not yet.
+            got.owed = ack
         }
         // Starts whose blocks have all gone on are forgotten.
         let waiting = Set(store.waiting().map { GlassesAudio.Store.key($0.boot) })
@@ -264,7 +390,7 @@ enum GlassesStorage {
             times.unsure = times.unsure.filter { waiting.contains($0) }
             times.write(in: store.folder)
         }
-        return count
+        return got
     }
 
     /// How many blocks of sound the glasses hold, and whether their storage has passed its test.

@@ -1,4 +1,4 @@
-//! "Read radio and battery values" in Lens's Maintenance, the batteries' half: what each
+//! What one battery's chip holds, for the log when it is not what was kept (`held`): what each
 //! MAX17335 holds, read and logged. The words it stores for good (0x180 to 0x1EF: its charging
 //! profile and protection) are at the chip's second address, 0x0B on the left and 0x4B on the
 //! right; the rest at 0x36 and 0x76. Nothing here can write: protection is not lifted.

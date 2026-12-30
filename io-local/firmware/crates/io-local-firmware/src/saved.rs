@@ -11,9 +11,9 @@
 //!
 //! The chip is reached only through `audio_store::saved_access`, so one thing at a time uses
 //! it, and nothing is written in the first 75 seconds after a start, while an update is
-//! running, or before sound has ever been kept on the glasses (until then the area is stock's
-//! filesystem, and writing into it would spoil that). Lens switches sound-keeping on by itself
-//! the first time it connects; once the store has a block of its own it goes on saving even
+//! running, or before the area has been taken from stock (until then it is stock's
+//! filesystem, and writing into it would spoil that). Lens has it taken once the wearer agrees, for sound
+//! or for dashboards and settings alone; once the store has a block of its own it goes on saving even
 //! if sound-keeping is later switched off. What could not be written
 //! waits and is tried again. Nothing personal is kept here, and not the trial switches (deeper
 //! sleep, the radio ones): those start off.
@@ -21,7 +21,7 @@
 // Not every width of value has a setting yet.
 #![allow(dead_code)]
 
-use core::cell::{RefCell, UnsafeCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use embassy_sync::blocking_mutex::Mutex;
@@ -30,6 +30,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use io_local_app_sdk::SystemSnapshot;
 use io_local_hal::log_println;
+use io_local_protocol::alerts::AlertRules;
 use io_local_sensors::held;
 use io_local_storage::saved_log::{MAX_VALUE, Put, SaveError, SavedLog, Status, Why, key};
 
@@ -42,8 +43,8 @@ const AGAIN_SOON_MS: u64 = 5_000;
 const AGAIN_LATER_MS: u64 = 600_000;
 
 /// Values waiting to be written. More than this many different keys at once are not expected
-/// (there are fourteen keys); one more would be refused and said.
-const WAITING: usize = 14;
+/// (there are twenty-four places); one more would be refused and said.
+const WAITING: usize = 24;
 
 #[derive(Clone, Copy)]
 struct Waiting {
@@ -63,10 +64,12 @@ static FOUND: AtomicU8 = AtomicU8::new(0);
 static WAITS: Mutex<CriticalSectionRawMutex, RefCell<[Waiting; WAITING]>> =
     Mutex::new(RefCell::new([Waiting { key: 0, len: 0, value: [0; MAX_VALUE] }; WAITING]));
 static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// The switches as last seen in the shell: bit 0 look around, bit 1 hold to open.
+/// The switches as last seen in the shell, a bit each: see [`switches`].
 static SWITCHES: AtomicU8 = AtomicU8::new(0);
 /// The crown's level as last seen in the shell.
 static CROWN: AtomicU8 = AtomicU8::new(1);
+/// The rules for alerts as last seen in the shell.
+static ALERTS: Mutex<CriticalSectionRawMutex, Cell<AlertRules>> = Mutex::new(Cell::new(AlertRules::DEFAULT));
 static SAID_REFUSED: AtomicBool = AtomicBool::new(false);
 
 fn say_status(status: Status) {
@@ -250,13 +253,17 @@ pub fn flush(why: &str) {
     }
 }
 
+/// Whether a value of `key` is still waiting to be written.
+pub fn waits(key: u16) -> bool {
+    WAITS.lock(|waits| waits.borrow().iter().any(|wait| wait.key == key))
+}
+
 /// Notes a value and writes it now: whether it is on the storage chip. For what has to be there
 /// before the next thing is done. If it is not, it waits to be written like any other.
 pub fn save_now(key: u16, value: &[u8]) -> bool {
     set_bytes(key, value);
-    let waits = || WAITS.lock(|waits| waits.borrow().iter().any(|wait| wait.key == key));
     for _ in 0..200 {
-        if !waits() {
+        if !waits(key) {
             // Written, or never noted: only what the chip gives back counts.
             let mut back = [0u8; MAX_VALUE];
             let len = with_store(false, |store, chip, _, _| store.get(chip, key, &mut back)).ok().flatten();
@@ -304,6 +311,7 @@ const KEY_MOTION: u16 = 5;
 fn switches(sys: &SystemSnapshot) -> u8 {
     sys.look_around as u8 | (sys.dwell_open as u8) << 1 | (sys.motion_full as u8) << 2 | (sys.factory_depth as u8) << 3
         | (sys.extra_memory as u8) << 4
+        | (sys.agents as u8) << 5
 }
 
 /// At the start, before anything is drawn: the saved switches into the shell's settings.
@@ -317,11 +325,19 @@ pub fn load_settings(sys: &mut SystemSnapshot) {
     sys.factory_depth = get_bool(key::FACTORY_DEPTH, sys.factory_depth);
     sys.crown_level = get_u8(key::CROWN_LEVEL, sys.crown_level).min(2);
     sys.extra_memory = crate::extra_memory::load();
+    sys.agents = get_bool(key::AGENTS, sys.agents);
+    let mut rules = [0u8; AlertRules::BYTES];
+    if get_bytes(key::ALERTS, &mut rules) == Some(AlertRules::BYTES) {
+        sys.alerts = AlertRules::from_bytes(&rules).unwrap_or(sys.alerts);
+    }
+    ALERTS.lock(|kept| kept.set(sys.alerts));
+    crate::wearer::load();
+    crate::clock::load();
     CROWN.store(sys.crown_level, Relaxed);
     SWITCHES.store(switches(sys), Relaxed);
     log_println!(
-        "[SAVE] look around {}, hold to open {}, motion full {}, factory depth {}, crown {}, extra memory {}",
-        sys.look_around as u8, sys.dwell_open as u8, sys.motion_full as u8, sys.factory_depth as u8, sys.crown_level, sys.extra_memory as u8
+        "[SAVE] look around {}, hold to open {}, motion full {}, factory depth {}, crown {}, extra memory {}, agents {}",
+        sys.look_around as u8, sys.dwell_open as u8, sys.motion_full as u8, sys.factory_depth as u8, sys.crown_level, sys.extra_memory as u8, sys.agents as u8
     );
 }
 
@@ -344,6 +360,12 @@ pub fn watch(sys: &SystemSnapshot) {
     if (now ^ was) & 16 != 0 {
         // It has more than on and off to save.
         crate::extra_memory::switched(sys.extra_memory);
+    }
+    if (now ^ was) & 32 != 0 {
+        set_bool(key::AGENTS, sys.agents);
+    }
+    if ALERTS.lock(|kept| kept.replace(sys.alerts)) != sys.alerts {
+        set_bytes(key::ALERTS, &sys.alerts.to_bytes());
     }
     if CROWN.swap(sys.crown_level, Relaxed) != sys.crown_level {
         set_u8(key::CROWN_LEVEL, sys.crown_level);

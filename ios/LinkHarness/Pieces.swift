@@ -80,4 +80,55 @@ import Foundation
         queue.discard()
         try expect(queue.pieces.isEmpty && files(folder) == 0, "files left behind")
     }
+
+    await test("the pieces of a meeting that iOS ended are sent at the next start, in order, at their times, and then written up") {
+        let folder = place(), start = Date().addingTimeInterval(-3600)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let sound = GlassesAudio.wav([Int16](repeating: 900, count: 16_000 * 15))
+        do {
+            // Three pieces, and Lens is gone. The first was numbered 9: order is by number, not by letters.
+            let shelf = PieceShelf(folder: folder)
+            for seq in [10, 9, 100] { _ = try shelf.add(sound, meeting: "20260105-101500-ab12", seq: seq, at: start.addingTimeInterval(Double(seq) * 15)) }
+            shelf.end("20260105-111500-cd34", at: start)
+        }
+        let shelf = PieceShelf(folder: folder)
+        try expect(shelf.meetings() == ["20260105-101500-ab12", "20260105-111500-cd34"], "\(shelf.meetings())")
+        try expect(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true, "it is in the backup")
+        var up = false, sent: [Int] = [], ended: [String: Date] = [:], wrong = false
+        func send(but current: String? = nil) async -> Bool {
+            await shelf.sendLeft(but: { current }, upload: { data, _, seq, at in
+                if seq == 10, !up { throw RelayError.unreachable }
+                if data.count > sound.count / 3 || abs(at.timeIntervalSince(start) - Double(seq) * 15) > 0.01 { wrong = true }
+                sent.append(seq)
+            }, finish: { meeting, at in ended[meeting] = at })
+        }
+        // Not the one being recorded, whose pieces are on their way already.
+        try expect(await send(but: "20260105-101500-ab12"), "the other")
+        try expect(sent.isEmpty && ended.keys.sorted() == ["20260105-111500-cd34"], "\(sent) \(ended)")
+        try expect(await send() == false && sent == [9] && shelf.pieces("20260105-101500-ab12").map(\.seq) == [10, 100], "the relay goes: \(sent)")
+        up = true
+        try expect(await send() && sent == [9, 10, 100] && !wrong, "\(sent), wrong \(wrong)")
+        // It ended with the last thing said, not when it was sent.
+        let end = ended["20260105-101500-ab12"] ?? .distantPast
+        try expect(abs(end.timeIntervalSince(start) - 1515) < 1, "ended \(end.timeIntervalSince(start)) s after its start")
+        try expect(shelf.meetings().isEmpty && files(folder) == 0, "something is left on the phone")
+    }
+
+    await test("a piece or a meeting the relay does not know any more is let go, and one that turns the phone away loses nothing") {
+        let folder = place()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let shelf = PieceShelf(folder: folder), sound = GlassesAudio.wav([Int16](repeating: 900, count: 16_000))
+        _ = try shelf.add(sound, meeting: "one", seq: 0, at: Date())
+        try expect(await shelf.sendLeft(but: { nil }, upload: { _, _, _, _ in throw RelayError.server(403, "") }, finish: { _, _ in }) == false, "refused for now")
+        try expect(shelf.pieces("one").count == 1, "lost")
+        try expect(await shelf.sendLeft(but: { nil }, upload: { _, _, _, _ in throw RelayError.server(404, "") }, finish: { _, _ in throw RelayError.server(404, "") }), "gone")
+        try expect(shelf.meetings().isEmpty, "it would be tried for ever")
+        // No name leads out of the folder.
+        for bad in ["", "..", "../x", "a/b"] {
+            do {
+                _ = try shelf.add(sound, meeting: bad, seq: 0, at: Date())
+                throw Failed(message: "\(bad) was taken for a meeting")
+            } catch is CocoaError {}
+        }
+    }
 }

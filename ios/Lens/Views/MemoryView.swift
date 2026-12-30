@@ -109,6 +109,10 @@ struct MemoryView: View {
     @State private var problem: String?
     @State private var ahead = Ahead.shared
     @State private var nudgeProblem: String?
+    @State private var marked: [MarkedMoment] = []
+    @State private var markedOn = ""
+    /// Without a relay the same page is fed from the text on this phone (PhoneMemoryView.swift).
+    private let alone = BrainMode.isPhone
 
     var body: some View {
         FoldSplit {
@@ -118,6 +122,7 @@ struct MemoryView: View {
                 Screen {
                     choosing
                     writeUp(.summary)
+                    markedMoments
                 }
                 .navigationTitle("Memory")
                 .refreshable { await Task { await refresh() }.value }
@@ -127,38 +132,70 @@ struct MemoryView: View {
                 Screen {
                     if !open { choosing }
                     writeUp(open ? .detail : .all)
+                    if !open { markedMoments }
                 }
                 .navigationTitle(open ? short : "Memory")
                 .toolbar {
                     if let digest, shown == wanted {
                         ToolbarItem(placement: .topBarTrailing) {
-                            ShareLink(item: digest.report(title: title)) {
+                            ShareLink(item: digest.report(title: title, marked: markedNow)) {
                                 Label("Share this report", systemImage: "square.and.arrow.up")
                             }
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        NavigationLink { MeetingsView() } label: {
+                        NavigationLink { if alone { PhoneMeetingsView() } else { MeetingsView() } } label: {
                             Label("Recordings", systemImage: "waveform")
                         }
                     }
                 }
                 .refreshable { await Task { await refresh() }.value }
                 .task(id: wanted) { await load(marksToo: true) }
+                .task(id: wanted) { await loadMarked() }
                 .task { await ahead.refresh() }
+                .onChange(of: MemoryDesk.shared.version) {
+                    Task {
+                        await loadMarked()
+                        await load(marksToo: true)
+                    }
+                }
             }
         }
     }
 
     private func refresh() async {
         await ahead.refresh()
+        await loadMarked()
         await load(marksToo: true)
+    }
+
+    // MARK: Marked
+
+    /// Those of the day on the screen. Weeks and months have none: a mark is about a minute.
+    private var markedNow: [MarkedMoment] { scope == .day && markedOn == wanted ? marked : [] }
+
+    private var markedMoments: some View {
+        MarkedMomentsPanel(marks: markedNow) { mark in
+            Task {
+                do { try await MomentsRunner.shared.delete(mark) } catch { problem = RelayCall.problem(error) }
+                await loadMarked()
+            }
+        }
+    }
+
+    /// By itself, and with no relay too: they are there at once, where a day's write-up can take a minute.
+    private func loadMarked() async {
+        let asked = wanted
+        guard scope == .day, let found = try? await MomentsRunner.shared.day(picked), asked == wanted else { return }
+        (marked, markedOn) = (found, asked)
     }
 
     /// What is picked and what is pressing: the span, the calendar, this morning's briefing and
     /// what is still open.
     @ViewBuilder
     private var choosing: some View {
+        if alone { PhoneMemorySearch() }
+
         Picker("Span", selection: $scope) {
             ForEach(Scope.allCases) { Text($0.rawValue).tag($0) }
         }
@@ -185,7 +222,11 @@ struct MemoryView: View {
     /// The write-up, whole, or the half of it that belongs on one side of an open phone.
     @ViewBuilder
     private func writeUp(_ part: MemoryDigestView.Part) -> some View {
-        if let digest, shown == wanted {
+        if alone {
+            if part != .summary {
+                PhoneMemoryDays(days: scope == .day ? [picked] : scope == .week ? MemoryDates.week(of: picked) : MemoryDates.month(of: picked), marks: marks) { (picked, scope) = ($0, .day) }
+            }
+        } else if let digest, shown == wanted {
             if part == .detail, !digest.hasDetail {
                 aside("Nothing more", "Everything written up for this \(scope.rawValue.lowercased()) is beside the calendar.")
             } else {
@@ -205,6 +246,8 @@ struct MemoryView: View {
             }
         } else if writing {
             waiting
+        } else if !markedNow.isEmpty {
+            // They are what there is.
         } else if problem == nil || problem == RelayAddress.missing {
             nothing
         }
@@ -403,6 +446,10 @@ struct MemoryView: View {
             return
         }
         #endif
+        if alone {
+            marks = await PhoneMemoryMarks.of(Array(Set(MemoryDates.week(of: picked) + MemoryDates.month(of: picked))).sorted())
+            return
+        }
         guard let relay = Relay.current else {
             problem = RelayError.badURL.localizedDescription
             return
@@ -440,7 +487,7 @@ extension MemoryDigest {
     }
 
     /// The write-up as plain text, for sending on.
-    func report(title: String) -> String {
+    func report(title: String, marked: [MarkedMoment] = []) -> String {
         var out = [title, "", headline, "", brief]
         func section(_ name: String, _ lines: [String]) {
             guard !lines.isEmpty else { return }
@@ -453,6 +500,7 @@ extension MemoryDigest {
         section("Yours", mine.map { "- \($0.task)" + ($0.due.isEmpty ? "" : " (\($0.due))") })
         section("Others said they would", others.map { "- \($0.who): \($0.task)" + ($0.due.isEmpty ? "" : " (\($0.due))") })
         section("Worth finding again", highlights.map { "- \($0.kind): \($0.text)" })
+        section("Marked", marked.map { "- " + $0.line })
         section("Still running", threads.map { "- \($0.title): \($0.state)" })
         return out.joined(separator: "\n")
     }

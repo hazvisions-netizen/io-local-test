@@ -26,7 +26,7 @@ struct FirstChoiceView: View {
                         }
                         .disabled(!PhoneBrain.possible)
                         if !PhoneBrain.possible { Text("This needs iOS 26 or later.").font(.footnote).foregroundStyle(Theme.dim) }
-                        choice("desktopcomputer", "My own relay", "A program you run on your own computer. It can do everything, also meetings, memory and voices.") {
+                        choice("desktopcomputer", "My own relay", "A program you run on your own computer. It also writes up each day and tells voices apart. The evening summary and the backup on this phone are only for Lens without a relay.") {
                             Task {
                                 problem = await BrainSwitch.to(.relay)
                                 if problem == nil { step = .relay }
@@ -86,22 +86,24 @@ struct BrainModeView: View {
             if mode == .phone {
                 Section { NavigationLink("Set up this phone") { PhoneSetupView() } }
             }
+            PhoneMeetingsLeft()
             Section("On this phone") {
-                can("Hey Claude or your own phrase, with an answer on the glasses")
+                can("Questions after the wake phrase, or a phrase of your own, with an answer on the glasses")
                 can("Questions you type or ask from the glasses, with a look at the web where your AI provider has one")
                 can("Timers, and things to do into Apple Reminders")
-                can("Translation from the languages you pick, and how to say it back")
+                can("Translation from the languages you pick, or from any whose speech you got from Apple, and how to say it back")
                 can("The dashboard with the weather, your calendar and Reminders")
+                can("Memory: searching the text kept on this phone, and asking what was said, with the lines it was said in")
+                can("A morning briefing, an evening summary, nudges and a card before a meeting, if you switch them on")
                 can("Cards that come up by themselves, if you switch them on")
+                can("Meetings: recorded through the glasses, and written up when they are over")
             }
             Section("Only with your own relay") {
-                cannot("Memory: looking back at what was said, and the write-up of each day")
-                cannot("Recording and writing up meetings")
+                cannot("The write-up of each day, week and month")
+                cannot("Notes on the glasses while a meeting is going on")
                 cannot("Telling voices apart by name")
-                cannot("Translation that finds out the language by itself")
-                cannot("The morning briefing, nudges and the card before a meeting")
-                cannot("The agents on your computer, and the streets around you on a route")
-                cannot("Backups of the glasses")
+                cannot("The agents on your computer")
+                cannot("A copy of everything in the storage of the glasses")
             }
         }
         .onBackdrop()
@@ -113,7 +115,7 @@ struct BrainModeView: View {
             Button("Cancel", role: .cancel) {}
         } message: { wanted in
             Text(wanted == .phone
-                 ? "From now on the sound of the glasses is turned into text on this iPhone, and your relay is not asked for anything. Where text goes then: \(PhoneBrain.shared.setup.goes.prefix(1).lowercased() + PhoneBrain.shared.setup.goes.dropFirst()) What is said is not kept, so the day is not written up."
+                 ? "From now on the sound of the glasses is turned into text on this iPhone, and your relay is not asked for anything. Where text goes then: \(PhoneBrain.shared.setup.goes.prefix(1).lowercased() + PhoneBrain.shared.setup.goes.dropFirst()) The day is not written up. \(KeptWords.text)"
                  : "From now on the sound of the glasses goes to your own relay, which keeps the text of it and asks the AI provider it is set to.")
         }
     }

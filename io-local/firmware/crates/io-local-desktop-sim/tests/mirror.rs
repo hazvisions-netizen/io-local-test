@@ -12,7 +12,7 @@ use io_local_display::{CANVAS_BUFFER_BYTES, MARGIN_LEFT_BYTES, STRIDE};
 use io_local_gpu::pack::{DitherMode, pack_l8_to_gray4};
 use io_local_protocol::AppPayload;
 use io_local_protocol::hosted::{Align, FrameWriter, HostedApp, HostedMessage, Op, Tone, frame_part};
-use io_local_protocol::mirror::{Around, HEIGHT, Mirror, PIECE_HEAD, Picture, ROW, Seen, Viewer, WIDTH};
+use io_local_protocol::mirror::{Around, FRAME_MAX, Frame, HEIGHT, Mirror, PIECE_HEAD, Picture, ROW, Seen, Viewer, WIDTH};
 use io_local_shell::{IoLocalShell, ShellInput};
 
 /// What one notification carries, and the bytes around it on the link (RNLink and ATT).
@@ -28,6 +28,7 @@ struct Rig {
     /// As the display keeps it: with its margins.
     canvas: Vec<u8>,
     mirror: Box<Mirror>,
+    frame: Box<Frame>,
     viewer: Box<Viewer>,
     ms: u32,
     said: Vec<(String, usize, usize)>,
@@ -43,6 +44,7 @@ impl Rig {
         let sys = shell.system_mut();
         (sys.ble_connected, sys.hour, sys.minute) = (true, 9, 41);
         (sys.month, sys.day, sys.weekday) = (10, 14, 2);
+        sys.agents = true;
         (sys.battery_left_pct, sys.battery_right_pct) = (82, 80);
         sys.mirroring = true;
         dashboard::update_feed(dashboard::FIELD_WEATHER, "54\u{b0}F Partly Cloudy".as_bytes());
@@ -57,7 +59,7 @@ impl Rig {
         let mut mirror = Box::new(Mirror::new());
         let around = Around { ms: 100_000, settled: true, link: Some(1), update: false, folded: false, battery: Some(80), heat: false, dark: false };
         mirror.start(15, 10, &around).unwrap();
-        Self { shell, apps, backend, canvas: vec![0; CANVAS_BUFFER_BYTES], mirror, viewer: Box::new(Viewer::new()), ms: 100_000, said: Vec::new(), sent: Vec::new() }
+        Self { shell, apps, backend, canvas: vec![0; CANVAS_BUFFER_BYTES], mirror, frame: Box::new([0; FRAME_MAX]), viewer: Box::new(Viewer::new()), ms: 100_000, said: Vec::new(), sent: Vec::new() }
     }
 
     fn rest(&mut self, s: f32) {
@@ -90,14 +92,14 @@ impl Rig {
         loop {
             self.ms += 100;
             let picture = Picture { bytes: &self.canvas, first: MARGIN_LEFT_BYTES, stride: STRIDE };
-            if !self.mirror.make(self.ms, picture, || false) {
+            if !self.mirror.make(&mut self.frame, self.ms, picture, || false) {
                 break;
             }
             frames += 1;
             let mut more = false;
             loop {
                 let mut piece = [0u8; PIECE];
-                let len = self.mirror.piece(&mut piece);
+                let len = self.mirror.piece(&self.frame, &mut piece);
                 if len == 0 {
                     break;
                 }
@@ -188,7 +190,7 @@ fn every_screen_arrives_as_it_was_drawn_and_in_few_bytes() {
 
     // A hosted app.
     rig.say(HostedMessage::Catalog([HostedApp { id: 5, icon: 0, name: "One".try_into().unwrap() }].into_iter().collect()));
-    rig.input(Turn(6));
+    rig.input(Turn(5));
     rig.input(Press);
     rig.whole("list of hosted apps");
     rig.input(Press);

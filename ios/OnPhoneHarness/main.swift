@@ -45,11 +45,21 @@ await freeTests()
 await setupTests()
 await trialWordsTests()
 await mindTests()
+await keptTests()
+await markedTests()
+await dayTests()
+await mediaTests()
+await aheadTests()
+await anyTongueTests()
+await streetTests()
+await backupTests()
+await memoryTests()
+await meetingTests()
 await appleSpeechTests()
 
 await test("no key and nothing said or answered is in the log of any of this") {
     try expect(!journal.text.isEmpty, "nothing was logged at all")
-    for private_ in ["sk-test", "ounces", "Paris", "marker"] { try expect(!journal.text.contains(private_), "\(private_) is in the log") }
+    for private_ in ["sk-test", "ounces", "Paris", "marker", "plumber", "bins", "the map", "crane", "invoice"] { try expect(!journal.text.contains(private_), "\(private_) is in the log") }
 }
 
 log("\(passed) passed" + (failed > 0 ? ", \(failed) FAILED" : ""))

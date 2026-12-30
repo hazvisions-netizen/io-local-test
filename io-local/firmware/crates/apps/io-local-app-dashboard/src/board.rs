@@ -1,6 +1,11 @@
 //! Everything the phone has told the glasses. The glasses look nothing up themselves.
 
 use heapless::{String, Vec as Points};
+
+#[path = "history.rs"]
+mod history;
+pub use history::*;
+use history::History;
 pub use io_local_bt::dashboard_wire::*;
 
 pub const MAX_TODOS: usize = 12;
@@ -11,43 +16,33 @@ pub const MAX_QUICK_REPLIES: usize = 5;
 pub const MAX_OUTPUT: usize = 60;
 /// Apps whose phone notifications can be switched on.
 pub const MAX_NOTIFY_APPS: usize = 24;
-/// Phone notifications kept for looking back at.
-pub const MAX_NOTICES: usize = 8;
-
-/// One phone notification, as kept for the history screen.
-#[derive(Debug, Clone, Default)]
-pub struct Notice {
-    /// The app's name, or "" for an app only let through by "all other apps".
-    pub app: String<16>,
-    pub from: String<40>,
-    pub body: String<128>,
-    /// When it arrived, in minutes after midnight.
-    pub minute: u16,
-    /// When it arrived by the glasses' own clock (see [`uptime`]): `minute` has no day.
-    at_ms: u32,
-    /// It came a day ago or longer. Noted while that can still be told: the glasses' own clock
-    /// comes round after 49 days.
-    old: bool,
-}
 
 /// Minutes in a day: an age is not counted further than this.
 pub const DAY_MIN: u16 = 1440;
 
-impl Notice {
-    /// How long ago it came, in minutes, when it is `now` by the clock: [`DAY_MIN`] for a day
-    /// and anything longer. The clock gives the minutes, the time the glasses ran the day.
-    pub fn age_min(&self, now: u16) -> u16 {
-        let by_clock = (now % DAY_MIN + DAY_MIN - self.minute % DAY_MIN) % DAY_MIN;
-        let ran = uptime_ms().wrapping_sub(self.at_ms) / 60_000;
-        // Nearer to a day more than the clock shows than to what it shows.
-        if self.old || ran >= by_clock as u32 + DAY_MIN as u32 / 2 { DAY_MIN } else { by_clock }
-    }
-}
 /// Bytes kept of what a timer is for.
 pub const TIMER_LABEL: usize = 16;
 
 /// A timer this close to its end, in milliseconds, rings although the phone has stopped naming it.
 const TIMER_GRACE_MS: i32 = 2000;
+
+/// What is said of timers that are over: all their labels, if they ended with the glasses folded.
+pub const TIMER_WORDS: usize = 2 * TIMER_LABEL + 2;
+/// How long one that ended with the glasses folded is still told of as they are opened.
+pub const TIMER_HELD_MS: u32 = 30 * 60_000;
+
+/// A timer is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimerOver {
+    /// To be said now: what it was for.
+    Say(String<TIMER_WORDS>),
+    /// The glasses are folded: it is said when they are opened.
+    Held,
+}
+
+/// A timer as it is saved over a restart: when it ends, in milliseconds of the glasses' own
+/// clock, and its number. What it is for is not saved.
+pub type SavedTimer = (u32, u32);
 
 /// A timer running on the phone, counted down here.
 #[derive(Debug, Clone)]
@@ -156,6 +151,16 @@ fn points<const N: usize>(text: &str, out: &mut Points<MapPoint, N>) {
 pub struct Todo {
     pub title: String<80>,
     pub due: String<24>,
+    /// How the phone knows it again, 1 to 0xFF_FFFF, or 0 from a Lens that does not say.
+    pub tag: u32,
+}
+
+/// A to-do ticked off here that the phone has not yet answered for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tick {
+    tag: u32,
+    /// The phone was told, on the link there is now.
+    told: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -296,18 +301,29 @@ pub struct Board {
     place: String<32>,
     /// The minute after midnight the phone's pause ends, while one is on.
     pause_until: Option<u16>,
+    /// What the phone last said since the start of whether there are coding agents to show, as
+    /// (said, there are). Not an `Option<bool>`: its `None` is not zero, and one byte of the board that
+    /// is not zero puts all 38 KB of it in the image.
+    has_agents: (bool, bool),
     /// The timers running, in the order the phone gave them.
     timers: heapless::Vec<Timer, MAX_TIMERS>,
     /// The phone's end time of the timer that last ran out here, so that the phone naming it
     /// once more, a moment before its own clock gets there, does not start it again.
     timer_rang: Option<u32>,
+    /// What timers that ended with the glasses folded were for, and when the last of them did.
+    timers_held: Option<(String<TIMER_WORDS>, u32)>,
     voice: Voice,
     /// Phone notifications shown lately, newest first. Kept by the glasses, not sent by Lens.
-    notices: heapless::Vec<Notice, MAX_NOTICES>,
-    unread: u8,
+    history: History,
 
     todos: [Todo; MAX_TODOS],
     todo_list: ListState,
+    /// Ticked off here, oldest first, until the phone has answered.
+    ticks: heapless::Vec<Tick, MAX_TODOS>,
+    /// The phone has sent its list since the link came: it can be told the next of `ticks`.
+    tell: bool,
+    stale: String<64>,
+    event_place: String<48>,
     meetings: [MeetingNote; MAX_MEETINGS],
     meeting_list: ListState,
     agents: [Agent; MAX_AGENTS],
@@ -334,6 +350,8 @@ pub struct Board {
     live_cards: u32,
 
     /// Goes up with every accepted value, so the screen knows to redraw.
+    /// When each part was last known to be true.
+    ages: crate::fresh::Ages,
     revision: u32,
 }
 
@@ -367,18 +385,24 @@ impl Board {
             sun: String::new(),
             place: String::new(),
             pause_until: None,
+            has_agents: (false, false),
             timers: heapless::Vec::new(),
             timer_rang: None,
-            notices: heapless::Vec::new(),
-            unread: 0,
+            timers_held: None,
+            history: History::new(),
             voice: Voice::Idle,
             todos: [const {
                 Todo {
                     title: String::new(),
                     due: String::new(),
+                    tag: 0,
                 }
             }; MAX_TODOS],
             todo_list: ListState::new(),
+            ticks: heapless::Vec::new(),
+            tell: false,
+            stale: String::new(),
+            event_place: String::new(),
             meetings: [const {
                 MeetingNote {
                     when: String::new(),
@@ -421,6 +445,7 @@ impl Board {
             live_clock: 0,
             live_count: 0,
             live_cards: 0,
+            ages: crate::fresh::Ages::new(),
             revision: 0,
         }
     }
@@ -430,6 +455,7 @@ impl Board {
         let Ok(text) = core::str::from_utf8(value) else {
             return;
         };
+        self.ages.arrived(field, uptime_ms());
         let at = index as usize;
         match field {
             FIELD_NEXT_EVENT => set(&mut self.next_event, text),
@@ -452,6 +478,8 @@ impl Board {
             FIELD_RAIN => set(&mut self.rain, text),
             FIELD_SUN => set(&mut self.sun, text),
             FIELD_PLACE => set(&mut self.place, text),
+            FIELD_STALE => set_parts(&mut self.stale, text),
+            FIELD_EVENT_PLACE => set(&mut self.event_place, text),
             FIELD_VOICE => {
                 self.voice = match text {
                     "listening" => Voice::Listening,
@@ -473,6 +501,10 @@ impl Board {
                     let mut row = parts(text);
                     set(&mut self.todos[at].title, row.next().unwrap_or(""));
                     set(&mut self.todos[at].due, row.next().unwrap_or(""));
+                    self.todos[at].tag = row.next().and_then(|tag| u32::from_str_radix(tag, 16).ok()).filter(|tag| *tag <= 0xFF_FFFF).unwrap_or(0);
+                }
+                if !self.todo_list.partial {
+                    self.todos_whole();
                 }
             }
             FIELD_MEETING => {
@@ -566,7 +598,17 @@ impl Board {
                 }
             }
             FIELD_PAUSE => self.pause_until = text.parse::<u16>().ok().filter(|minute| *minute < 1440),
+            FIELD_HAS_AGENTS => {
+                self.has_agents = match text {
+                    "1" => (true, true),
+                    "0" => (true, false),
+                    _ => return,
+                }
+            }
             FIELD_TIMERS => self.set_timers(text, uptime_ms()),
+            // Nothing the phone said is different: only what is by now too old is, and that is
+            // drawn when it is.
+            FIELD_FRESH => return self.ages.take(text, uptime_ms()),
             FIELD_LIVE => {
                 if text.is_empty() {
                     self.live.clear();
@@ -603,6 +645,7 @@ impl Board {
             FIELD_RAIN => &self.rain,
             FIELD_SUN => &self.sun,
             FIELD_PLACE => &self.place,
+            FIELD_EVENT_PLACE => &self.event_place,
             _ => return None,
         })
     }
@@ -673,35 +716,45 @@ impl Board {
         self.timers.iter().map(|timer| (timer.ends_ms.wrapping_sub(now_ms) as i32).max(0) as u32).min()
     }
 
-    /// A timer that is over at `now_ms`, which is then forgotten: what it was for.
-    pub fn timer_rings(&mut self, now_ms: u32) -> Option<String<TIMER_LABEL>> {
-        let at = self.timers.iter().position(|timer| (timer.ends_ms.wrapping_sub(now_ms) as i32) <= 0)?;
-        let timer = self.timers.remove(at);
-        self.timer_rang = Some(timer.ends_at);
-        self.revision = self.revision.wrapping_add(1);
-        Some(timer.label)
-    }
-
-    /// Keep a phone notification for the history screen. The oldest makes room for it.
-    pub fn notified(&mut self, app: &str, from: &str, body: &str, minute: u16) {
-        if self.notices.is_full() {
-            self.notices.pop();
+    /// A timer that is over at `now_ms`, which is then forgotten. `open`: the wearer can see it
+    /// said. Those that ended while they could not are said as soon as they can, together.
+    pub fn timer_rings(&mut self, now_ms: u32, open: bool) -> Option<TimerOver> {
+        let over = self.timers.iter().position(|timer| (timer.ends_ms.wrapping_sub(now_ms) as i32) <= 0);
+        if let Some(at) = over {
+            let timer = self.timers.remove(at);
+            self.timer_rang = Some(timer.ends_at);
+            self.revision = self.revision.wrapping_add(1);
+            if open {
+                return Some(TimerOver::Say(timer.label.chars().collect()));
+            }
+            // One restored after a restart may have ended a while ago.
+            let (words, when) = self.timers_held.get_or_insert((String::new(), timer.ends_ms));
+            *when = timer.ends_ms;
+            if !words.is_empty() && !timer.label.is_empty() {
+                let _ = words.push_str(", ");
+            }
+            // As much of it as there is room for.
+            let _ = timer.label.chars().try_for_each(|c| words.push(c));
+            return Some(TimerOver::Held);
         }
-        self.age_notices();
-        let mut notice = Notice { minute, at_ms: uptime_ms(), ..Notice::default() };
-        set(&mut notice.app, app);
-        set(&mut notice.from, from);
-        set(&mut notice.body, body);
-        let _ = self.notices.insert(0, notice);
-        self.unread = (self.unread + 1).min(MAX_NOTICES as u8);
-        self.revision = self.revision.wrapping_add(1);
+        if !open {
+            return None;
+        }
+        let (words, when) = self.timers_held.take()?;
+        (now_ms.wrapping_sub(when) <= TIMER_HELD_MS).then_some(TimerOver::Say(words))
     }
 
-    /// Note which notifications are a day old: looked at now and then, for `Notice::age_min`.
-    pub(crate) fn age_notices(&mut self) {
-        let now = uptime_ms();
-        for notice in &mut self.notices {
-            notice.old |= now.wrapping_sub(notice.at_ms) >= DAY_MIN as u32 * 60_000;
+    /// The timers running, to be saved.
+    pub fn timers_to_save(&self) -> impl Iterator<Item = SavedTimer> + '_ {
+        self.timers.iter().map(|timer| (timer.ends_ms, timer.ends_at))
+    }
+
+    /// Timers saved before a restart run on. Those the phone has named since are left as they are.
+    pub fn restore_timers(&mut self, saved: impl Iterator<Item = SavedTimer>) {
+        for (ends_ms, ends_at) in saved {
+            if self.timer_rang != Some(ends_at) && !self.timers.iter().any(|timer| timer.ends_at == ends_at) {
+                let _ = self.timers.push(Timer { ends_ms, ends_at, label: String::new() });
+            }
         }
     }
 
@@ -803,37 +856,18 @@ impl Board {
         self.live_count
     }
 
-    /// Phone notifications, newest first.
-    pub fn notices(&self) -> &[Notice] {
-        &self.notices
-    }
-
-    /// How many notifications came in since the history screen was last opened.
-    pub fn unread(&self) -> usize {
-        (self.unread as usize).min(self.notices.len())
-    }
-
-    pub fn mark_read(&mut self) {
-        if self.unread != 0 {
-            self.unread = 0;
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
-    /// Notices opened by a press that is being taken back are as new as they were.
-    pub(crate) fn unread_again(&mut self, count: u8) {
-        if count > self.unread {
-            self.unread = count.min(MAX_NOTICES as u8);
-            self.revision = self.revision.wrapping_add(1);
-        }
-    }
-
     pub fn todos(&self) -> &[Todo] {
         &self.todos[..self.todo_list.count as usize]
     }
 
     pub fn meetings(&self) -> &[MeetingNote] {
         &self.meetings[..self.meeting_list.count as usize]
+    }
+
+    /// Whether there are coding agents to show, if the phone has said (see `FIELD_HAS_AGENTS`).
+    pub const fn has_agents(&self) -> Option<bool> {
+        let (said, there_are) = self.has_agents;
+        if said { Some(there_are) } else { None }
     }
 
     pub fn agents(&self) -> &[Agent] {
@@ -906,8 +940,59 @@ impl Board {
         (!self.agent_list.partial).then_some(self.agent_list.rev)
     }
 
+    /// How many minutes old a part of what the phone said is, once it is older than it holds good.
+    pub fn old(&self, about: crate::fresh::About) -> Option<u32> {
+        self.ages.old(about, uptime_ms())
+    }
+
     pub fn revision(&self) -> u32 {
         self.revision
+    }
+
+    /// What the phone can no longer vouch for, in its words, or "": the calendar, and the to-dos.
+    pub fn stale(&self) -> (&str, &str) {
+        self.stale.split_once(SEPARATOR as char).unwrap_or((&self.stale, ""))
+    }
+
+    /// The link to the phone has gone. Whatever comes next, the list is not to be acted on until the
+    /// phone has sent it again: a new link counts its lists from the start, so the old list's number
+    /// could be taken for the new one's. And what was told on that link may not have arrived.
+    pub fn link_lost(&mut self) {
+        self.todo_list.partial = true;
+        self.tell = false;
+        for tick in &mut self.ticks {
+            tick.told = false;
+        }
+    }
+
+    /// Note that the to-do with this tag was ticked off here, and whether the phone was told. False
+    /// when it cannot be kept.
+    pub fn ticked(&mut self, tag: u32, told: bool) -> bool {
+        tag != 0 && (self.ticks.iter().any(|tick| tick.tag == tag) || self.ticks.push(Tick { tag, told }).is_ok())
+    }
+
+    /// The phone's list is whole. That is its answer to what it was told, and the moment to tell it
+    /// what it was not: until it answers to that too, those stay off the list.
+    fn todos_whole(&mut self) {
+        self.ticks.retain(|tick| !tick.told);
+        self.tell = !self.ticks.is_empty();
+        for at in 0..self.ticks.len() {
+            let tag = self.ticks[at].tag;
+            if let Some(row) = self.todos().iter().position(|todo| todo.tag == tag) {
+                self.drop_todo(row);
+            }
+        }
+    }
+
+    /// The next to-do to tell the phone of that was ticked off while it was away: one for each list
+    /// it sends, so that its answer is known to be to that one.
+    pub fn late_tick(&mut self) -> Option<u32> {
+        if !core::mem::take(&mut self.tell) {
+            return None;
+        }
+        let tick = self.ticks.iter_mut().find(|tick| !tick.told)?;
+        tick.told = true;
+        Some(tick.tag)
     }
 
     /// Take a to-do off the list at once, so the wearer sees it go before the phone confirms.

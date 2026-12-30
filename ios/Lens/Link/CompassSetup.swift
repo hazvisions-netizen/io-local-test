@@ -132,7 +132,7 @@ enum CompassSetup {
     static func state(json: Data, data: Data) throws -> State? {
         guard let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return nil }
         if (object["ok"] as? Int) == 0, object["err"] as? String == "none" {
-            throw RNLink.Failure("The glasses' compass is not running. Restart the glasses, then try again; if it stays like this their log says why.")
+            throw RNLink.Failure("The glasses' compass is not running. Restart the glasses, then try again. \(GlassesRestart.how) If it stays like this, their log says why.")
         }
         guard (object["ok"] as? Int) == 1,
               let phase = (object["st"] as? Int).flatMap(Phase.init(rawValue:)) else { return nil }

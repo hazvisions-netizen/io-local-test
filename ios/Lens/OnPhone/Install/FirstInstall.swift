@@ -87,7 +87,7 @@ final class FirstInstall {
 
     let stock: StockFile
     private let glasses: any InstallGlasses
-    private let releases: PublishedReleases
+    private let sources: FirmwareSources
     private let folder: URL
     private let layout: InstallLayout
     private let freeSpace: @Sendable (URL) -> Int64?
@@ -98,7 +98,7 @@ final class FirstInstall {
     private var package: InstallHandover?
 
     init(
-        glasses: any InstallGlasses, releases: PublishedReleases = PublishedReleases(), stock: StockFile = StockFile(),
+        glasses: any InstallGlasses, sources: FirmwareSources = FirmwareSources(), stock: StockFile = StockFile(),
         folder: URL = FileManager.default.temporaryDirectory.appendingPathComponent("lens-first-install", isDirectory: true),
         layout: InstallLayout = InstallLayout(),
         freeSpace: @escaping @Sendable (URL) -> Int64? = {
@@ -106,7 +106,7 @@ final class FirstInstall {
         }
     ) {
         // Nothing is deleted here: SwiftUI makes and drops these while another one is at work in the folder.
-        (self.glasses, self.releases, self.stock, self.folder, self.layout, self.freeSpace) = (glasses, releases, stock, folder, layout, freeSpace)
+        (self.glasses, self.sources, self.stock, self.folder, self.layout, self.freeSpace) = (glasses, sources, stock, folder, layout, freeSpace)
     }
 
     /// Something is under way that leaving the page would break off.
@@ -116,6 +116,9 @@ final class FirstInstall {
         default: false
         }
     }
+
+    /// io-local itself is in this Lens, and GitHub is not asked for it.
+    var comesWithLens: Bool { sources.bundled.present }
 
     /// The first eight characters of the finished firmware's hash, typed to confirm.
     var confirmation: String { String((release?.install.image.sha256 ?? "").prefix(8)) }
@@ -178,15 +181,15 @@ final class FirstInstall {
 
     private func prepare() async {
         guard let source, let from = look?.firmware else { return }
-        var step = "Getting io-local from GitHub"
+        var step = comesWithLens ? "Reading the io-local in this Lens" : "Getting io-local from GitHub"
         let files = FileManager.default
         do {
             stage = .working("\(step)…", nil)
             try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             // Our own small files first: without them RayNeo's server need not be asked at all.
             if release == nil || pieces == nil {
-                let release = try await releases.latest()
-                pieces = (try await releases.piece(.mux, of: release), try await releases.piece(.payload, of: release))
+                let release = try await sources.forInstall()
+                pieces = (try await sources.piece(.mux, of: release), try await sources.piece(.payload, of: release))
                 self.release = release
             }
             guard let release, let pieces else { return }

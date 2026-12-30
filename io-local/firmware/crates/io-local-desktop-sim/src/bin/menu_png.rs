@@ -36,6 +36,7 @@ impl Rig {
         shell.set_home(AppId::Dashboard, &mut apps);
         let sys = shell.system_mut();
         (sys.battery_left_pct, sys.battery_right_pct, sys.brightness) = (82, 80, 153);
+        sys.agents = true;
         Self { shell, apps, backend, out: out.to_path_buf(), yaw: 0.0, pitch: 0.0 }
     }
 
@@ -103,11 +104,12 @@ fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("the directory to write to"));
     std::fs::create_dir_all(&out).unwrap();
 
-    // As it opens: the first item, the way home.
+    // As it opens: the Dashboard, in the middle of the row, the way home.
     let mut rig = Rig::menu(&out);
     rig.save("menu_01_opens_on_dashboard");
 
-    // At rest in the middle of the row (the mock-up's "at rest").
+    // At rest after steps of the crown (the mock-up's "at rest"): round the right end of the row
+    // to Navigation, its left end.
     rig.steps(5);
     rig.save("menu_02_rest_navigation");
 
@@ -118,12 +120,14 @@ fn main() {
     // After moving one item with the head.
     rig.head(3.15, 0.0);
     rig.rest(0.8);
-    rig.save("menu_04_moved_one_reader");
+    rig.save("menu_04_moved_one_apps");
 
-    // One step back from the first item: Settings, the last stop.
+    // One step back from the Dashboard: Settings, to its left.
     let mut rig = Rig::menu(&out);
     rig.steps(-1);
     rig.save("menu_05_one_step_back_settings");
+    rig.steps(-1);
+    rig.save("menu_05b_teleprompter");
 
     // Hold to open, the ring half full.
     let mut rig = Rig::menu(&out);
@@ -132,6 +136,16 @@ fn main() {
     rig.head(7.0, 0.0);
     rig.rest(0.4 + 0.6 - 0.14);
     rig.save("menu_06_dwell_half");
+
+    // Where there are no coding agents to show: eight items, opening on the Dashboard as well.
+    let mut rig = Rig::new(&out);
+    rig.shell.system_mut().agents = false;
+    rig.shell.open_menu(&mut rig.apps);
+    rig.head(0.0, 0.0);
+    rig.rest(0.6);
+    rig.save("menu_07_no_agents");
+    rig.steps(2);
+    rig.save("menu_08_no_agents_live");
 
     // Settings: as it opens, then two rows down by head, then further by the crown.
     let mut rig = Rig::settings(&out);

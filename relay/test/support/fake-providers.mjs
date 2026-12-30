@@ -14,7 +14,7 @@ const text = (value, what) => assert.ok(typeof value === "string" && value.lengt
 // Strict schemas: every object closed, with all of its fields required.
 function closed(schema) {
   if (schema.type === "array") return closed(schema.items);
-  if (schema.type !== "object") return assert.ok(["string", "object"].includes(schema.type));
+  if (schema.type !== "object") return assert.ok(["string", "integer", "object"].includes(schema.type));
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, Object.keys(schema.properties));
   for (const inner of Object.values(schema.properties)) closed(inner);

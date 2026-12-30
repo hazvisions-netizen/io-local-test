@@ -17,6 +17,7 @@ use io_local_ui::stroke::{self, Glyph, tier};
 use io_local_ui::{RectF, RenderBackend, StereoPainter, TextAlign};
 
 use crate::board::*;
+use crate::fresh::{self, About};
 use crate::home;
 
 /// An event, or the time to leave for it, this near gets the count in place of its time.
@@ -70,6 +71,8 @@ pub enum RowKind {
     Event,
     Reminder,
     Todo,
+    /// Something the phone can no longer vouch for.
+    Stale,
 }
 
 /// One row under the rule.
@@ -101,6 +104,18 @@ pub struct Chip {
     pub words: String<8>,
 }
 
+/// What has the mark of something that may no longer be true (`fresh`): one mark for each part
+/// of what the phone says, at the first thing shown of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stale {
+    pub sky: bool,
+    pub focus: bool,
+    /// The line about an agent beside the focus.
+    pub agent: bool,
+    /// A bit for each row, the top one the lowest.
+    pub rows: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Focus {
     pub rule: Rule,
@@ -113,7 +128,7 @@ pub struct Focus {
     /// The phone is listening (`Some(true)`: it records a meeting besides).
     pub listening: Option<bool>,
     /// Rightmost first.
-    pub chips: Vec<Chip, 3>,
+    pub chips: Vec<Chip, 4>,
     pub big: Big,
     pub title: String<64>,
     /// The title at full brightness: it is about to start, or is waiting for the wearer.
@@ -125,6 +140,7 @@ pub struct Focus {
     pub more: u8,
     /// Nothing left to do: no event, no reminder, no to-do.
     pub all_done: bool,
+    pub stale: Stale,
 }
 
 /// A to-do ticked off and not yet told to the phone, as [`focus`] is to show it.
@@ -290,6 +306,7 @@ impl Focus {
         }
         hasher.write_u8(self.more);
         hasher.write_bool(self.all_done);
+        hasher.write_u8(u8::from(self.stale.sky) | u8::from(self.stale.focus) << 1 | u8::from(self.stale.agent) << 2 | self.stale.rows << 3);
     }
 
     /// The to-dos that have a row, top to bottom: the ones the crown can choose.
@@ -318,11 +335,14 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
         rows: Vec::new(),
         more: 0,
         all_done: false,
+        stale: Stale::default(),
     };
-    home::clock_words(now, false, &mut out.clock);
+    home::clock_now(sys, &mut out.clock);
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let month = MONTHS.get(sys.month.wrapping_sub(1) as usize).copied().unwrap_or("");
-    let _ = write!(out.date, "{} {} {}", sys.weekday_zh(), sys.day, month);
+    if sys.clock_known {
+        let _ = write!(out.date, "{} {} {}", sys.weekday_zh(), sys.day, month);
+    }
 
     // The weather: the sky, the degrees, and a word or two.
     let rain = home::rain(text(FIELD_RAIN), now);
@@ -357,6 +377,12 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
         out.listening = Some(false);
     }
 
+    if let Some(minute) = sys.alarm_next {
+        let mut words = String::new();
+        home::clock_words(minute, false, &mut words);
+        let _ = out.chips.push(Chip { icon: Glyph::Bell, words });
+    }
+
     // What is on now, and what comes next.
     let mut coming = home::coming(board, now);
     let first = coming.next();
@@ -389,6 +415,7 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
         if first > 0 { first * 5 <= RAIN_MIN } else { dry * 5 <= RAIN_MIN }
     });
 
+    let stale = board.stale();
     // The focus. `shown` is the event it is about, which the rows under it then leave out.
     let mut shown = None;
     let leave = next.and_then(|event| event.leave.map(|leave| (event, leave))).filter(|(_, leave)| *leave <= now + SOON_MIN);
@@ -469,15 +496,36 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
     } else {
         // Nothing more today. The phone's own line may be about tomorrow.
         let none_today = home::events(board).next().is_none();
-        let _ = out.title.push_str(if none_today { "No events today" } else { "Nothing more today" });
+        // Without the calendar there is no knowing that there is nothing.
+        let _ = out.title.push_str(if !stale.0.is_empty() {
+            stale.0
+        } else if none_today {
+            "No events today"
+        } else {
+            "Nothing more today"
+        });
         let line = text(FIELD_NEXT_EVENT);
         home::plain(line.strip_prefix("Next: ").unwrap_or(line), &mut out.detail);
     }
     if let Some(event) = shown {
         home::plain(event.title, &mut out.title);
+        // Where it is, while it is still to come.
+        if event.start > now
+            && let Some((start, place)) = text(FIELD_EVENT_PLACE).split_once(' ')
+            && start.parse() == Ok(event.start)
+        {
+            let _ = out.detail.push_str(" \u{b7} ");
+            home::plain(place, &mut out.detail);
+        }
     }
 
     // What is going on now, beside the focus: at most three lines.
+    if let Some(minute) = sys.alarm_missed {
+        let mut words = String::new();
+        let _ = words.push_str("Missed ");
+        home::clock_words(minute, false, &mut words);
+        let _ = out.live.push(LiveLine { icon: Glyph::Bell, words, peak: true });
+    }
     if needs && out.rule != Rule::Agent {
         let _ = out.live.push(LiveLine { icon: Glyph::Spark, words: needs_words, peak: true });
     }
@@ -499,36 +547,28 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
         Ticked::Gone(title) => (None, Some(title)),
     };
     let hidden = |todo: &Todo| gone == Some(todo.title.as_str());
-    let reminder = reminder_row(text(FIELD_NEXT_REMINDER), sys);
+    // The next reminder, unless it is one of the to-dos, as it is when those are Apple Reminders.
+    let reminder = reminder_row(text(FIELD_NEXT_REMINDER), sys)
+        .filter(|(row, _)| !board.todos().iter().any(|todo| home::plain_letters(&todo.title).take(row.title.capacity()).eq(row.title.chars())));
     let late_todo = board.todos().iter().position(|todo| starts_with(&todo.due, "overdue") && !hidden(todo));
     let late_reminder = reminder.as_ref().is_some_and(|(row, _)| row.late);
-    let mut tasks = Vec::<Row, 16>::new();
-    if let Some((row, _)) = reminder.as_ref().filter(|_| late_reminder) {
-        let _ = tasks.push(row.clone());
-    } else if let Some(at) = late_todo {
-        let _ = tasks.push(todo_row(&board.todos()[at], at));
-    }
-    let late = !tasks.is_empty();
-    if let Some((row, _)) = reminder.as_ref().filter(|_| !late_reminder) {
-        let _ = tasks.push(row.clone());
-    }
-    for (at, todo) in board.todos().iter().enumerate() {
-        if hidden(todo) || (!late_reminder && late_todo == Some(at)) {
-            continue;
+    // First what is not to be relied on, unless the focus says it already.
+    for words in [if shown.is_some() || out.title != stale.0 { stale.0 } else { "" }, stale.1] {
+        if !words.is_empty() {
+            let mut row = Row { kind: RowKind::Stale, title: String::new(), due: String::new(), late: false, todo: None, done: false };
+            home::plain(words, &mut row.title);
+            let _ = out.rows.push(row);
         }
-        let mut row = todo_row(todo, at);
-        // Only the one at the top is marked as late: one thing at full brightness.
-        row.late = false;
-        row.done = struck == Some(todo.title.as_str());
-        let _ = tasks.push(row);
     }
     let extra = reminder.as_ref().map_or(0, |(_, extra)| *extra);
-    let mut tasks = tasks.into_iter();
-    if late {
-        let _ = out.rows.extend(tasks.next());
+    let late = late_reminder || late_todo.is_some();
+    // Not late, it comes after the events.
+    let mut reminder = reminder.map(|(row, _)| row);
+    if let Some(row) = reminder.take_if(|_| late_reminder).or_else(|| late_todo.map(|at| todo_row(&board.todos()[at], at))) {
+        let _ = out.rows.push(row);
     }
     let following = home::coming(board, now).filter(|event| Some(*event) != shown && event.start > now);
-    for event in following.take(if late { 1 } else { 2 }) {
+    for event in following.take(if late || !out.rows.is_empty() { 1 } else { 2 }) {
         let mut row = Row { kind: RowKind::Event, title: String::new(), due: String::new(), late: false, todo: None, done: false };
         home::plain(event.title, &mut row.title);
         home::clock_words(event.start, false, &mut row.due);
@@ -537,15 +577,46 @@ pub fn focus(board: &Board, sys: &SystemSnapshot, ticked: Ticked<'_>) -> Focus {
     // While a to-do is being ticked off the last row's place is kept for the word about it,
     // unless the one struck through is in it.
     let mut left = 0u8;
-    for row in tasks {
-        let room = if ticked == Ticked::None || row.done { ROWS } else { ROWS - 1 };
+    // `row` is made only if there is room for it.
+    let mut add = |done: bool, row: &mut dyn FnMut() -> Option<Row>| {
+        let room = if ticked == Ticked::None || done { ROWS } else { ROWS - 1 };
         if out.rows.len() < room {
-            let _ = out.rows.push(row);
+            out.rows.extend(row());
         } else {
             left = left.saturating_add(1);
         }
+    };
+    if reminder.is_some() {
+        add(false, &mut || reminder.take());
+    }
+    for (at, todo) in board.todos().iter().enumerate() {
+        if hidden(todo) || (!late_reminder && late_todo == Some(at)) {
+            continue;
+        }
+        let done = struck == Some(todo.title.as_str());
+        // Only the one at the top is marked as late: one thing at full brightness.
+        add(done, &mut || Some(Row { late: false, done, ..todo_row(todo, at) }));
     }
     out.more = left.saturating_add(extra);
+    let old = |about| board.old(about).is_some();
+    out.stale.sky = out.sky.is_some() && old(About::Weather);
+    out.stale.focus = old(match out.rule {
+        Rule::Agent => About::Agents,
+        Rule::Rain => About::Weather,
+        _ => About::Calendar,
+    });
+    out.stale.agent = needs && out.rule != Rule::Agent && old(About::Agents);
+    let mut first_of = |event: bool| {
+        if let Some(at) = out.rows.iter().position(|row| (row.kind == RowKind::Event) == event) {
+            out.stale.rows |= 1 << at;
+        }
+    };
+    if old(About::Todos) {
+        first_of(false);
+    }
+    if old(About::Calendar) && matches!(out.rule, Rule::Agent | Rule::Rain) {
+        first_of(true);
+    }
     out.all_done = out.rows.is_empty() && shown.is_none() && current.is_none() && next.is_none() && ticked == Ticked::None;
     out
 }
@@ -665,6 +736,7 @@ fn row_mark<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, row: &Row, x: 
     match row.kind {
         RowKind::Event => painter.fill_circle(x, y, 4.5, tone, 255),
         RowKind::Reminder => stroke::draw_glyph(painter, Glyph::Bell, x, y, 17.0, tone),
+        RowKind::Stale => stroke::draw_glyph(painter, Glyph::LinkLost, x, y, 17.0, tone),
         RowKind::Todo => {
             painter.stroke_circle(x, y, 5.5, 2.0, tone, 255);
             if row.done {
@@ -676,7 +748,8 @@ fn row_mark<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, row: &Row, x: 
 }
 
 /// One row, its top at `y`. `shorter` is what the "+N more" at the right of the last row takes.
-fn draw_row<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, row: &Row, y: f32, chosen: bool, shorter: f32, strike: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_row<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, row: &Row, y: f32, chosen: bool, shorter: f32, strike: f32, stale: bool) {
     let tone = if row.done {
         tier::QUIET
     } else if row.late || chosen {
@@ -688,9 +761,12 @@ fn draw_row<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, row: &Row, y: 
     // The last row gives its time up to "+N more".
     let due = if shorter > 0.0 { "" } else { row.due.as_str() };
     let due_w = if due.is_empty() { 0.0 } else { painter.measure_text(due, SIZE_CAPTION).0 + 10.0 };
-    let title = cut(painter, &row.title, SIZE_BODY, RIGHT - LEFT - 24.0 - due_w - shorter);
+    let title = cut(painter, &row.title, SIZE_BODY, RIGHT - LEFT - 24.0 - due_w - shorter - if stale { fresh::MARK_W } else { 0.0 });
     let wide = painter.measure_text(&title, SIZE_BODY).0;
     painter.draw_text(&title, LEFT + 24.0, mid(y, SIZE_BODY), SIZE_BODY, tone, 255, TextAlign::Left);
+    if stale {
+        fresh::draw_mark(painter, LEFT + 24.0 + wide, y + 14.0);
+    }
     if !due.is_empty() {
         painter.draw_text(due, RIGHT, mid(y + 3.0, SIZE_CAPTION), SIZE_CAPTION, if row.late { tier::PEAK } else { tier::TEXT }, 255, TextAlign::Right);
     }
@@ -743,6 +819,11 @@ pub fn draw_moving<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, home: &
         (None, None) => {}
     }
     if let Some(sky) = home.sky {
+        // What marks it as old comes at its right, and has its place only while it is.
+        let mark = right - fresh::MARK_W;
+        if home.stale.sky {
+            right = mark;
+        }
         let (tall, thick) = (14.0, 2.0);
         let degrees_w = stroke::numerals_width(&home.degrees, tall) + 7.0;
         let phrase_w = painter.measure_text(&home.phrase, SIZE_CAPTION).0;
@@ -757,6 +838,9 @@ pub fn draw_moving<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, home: &
             stroke::draw_numerals(painter, &home.degrees, right - 7.0, TOP_Y + 5.0, tall, thick, tier::TEXT, TextAlign::Right);
             stroke::draw_degree(painter, right - 5.0, TOP_Y + 5.0, tall, thick, tier::TEXT);
             stroke::draw_glyph(painter, sky, right - degrees_w - 6.0 - 11.0, CHIP_Y, 22.0, tier::TEXT);
+            if home.stale.sky {
+                fresh::draw_mark(painter, mark, CHIP_Y);
+            }
         }
     }
 
@@ -778,9 +862,17 @@ pub fn draw_moving<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, home: &
         }
     };
     let limit = if home.live.is_empty() { RIGHT } else { LIVE_LIMIT };
-    let title = cut(painter, &home.title, SIZE_TITLE, limit - x);
+    // The mark of something old ends the line under the title, or the title when there is none.
+    let stale_w = if home.stale.focus { fresh::MARK_W } else { 0.0 };
+    let under = !home.detail.is_empty();
+    let title = cut(painter, &home.title, SIZE_TITLE, limit - x - if under { 0.0 } else { stale_w });
     painter.draw_text(&title, x, mid(y, SIZE_TITLE), SIZE_TITLE, tone, 255, TextAlign::Left);
-    let detail = cut(painter, &home.detail, SIZE_CAPTION, limit - x);
+    let detail = cut(painter, &home.detail, SIZE_CAPTION, limit - x - stale_w);
+    if home.stale.focus {
+        let (words, size, middle) = if under { (&detail, SIZE_CAPTION, y + 40.0) } else { (&title, SIZE_TITLE, y + 14.0) };
+        let wide = painter.measure_text(words, size).0;
+        fresh::draw_mark(painter, x + wide, middle);
+    }
     painter.draw_text(&detail, x, mid(y + 29.0, SIZE_CAPTION), SIZE_CAPTION, tier::TEXT, 255, TextAlign::Left);
     // What is going on now, coming in from the right when it is new.
     let slide = (1.0 - moves.live.clamp(0.0, 1.0)) * motion::TRAVEL_PX;
@@ -788,7 +880,12 @@ pub fn draw_moving<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, home: &
         let tone = if line.peak { tier::PEAK } else { tier::TEXT };
         let top = y - 7.0 + at as f32 * 20.0;
         stroke::draw_glyph(painter, line.icon, LIVE_X + slide, top + 11.0, 16.0, tone);
-        let words = cut(painter, &line.words, SIZE_CAPTION, RIGHT - (LIVE_X + 14.0));
+        let stale = home.stale.agent && line.icon == Glyph::Spark;
+        let words = cut(painter, &line.words, SIZE_CAPTION, RIGHT - (LIVE_X + 14.0) - if stale { fresh::MARK_W - 6.0 } else { 0.0 });
+        if stale {
+            let wide = painter.measure_text(&words, SIZE_CAPTION).0;
+            fresh::draw_mark(painter, LIVE_X + 14.0 + wide + slide, top + 11.0);
+        }
         painter.draw_text(&words, LIVE_X + 14.0 + slide, mid(top, SIZE_CAPTION), SIZE_CAPTION, tone, 255, TextAlign::Left);
     }
 
@@ -810,11 +907,11 @@ pub fn draw_moving<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, home: &
         if row.done {
             // Struck through, then away to the right; the rows under it then come up.
             if ticking.slide < 1.0 {
-                painter.with_offset(ticking.slide * 3.0 * motion::TRAVEL_PX, 0.0, |painter| draw_row(painter, row, top, false, shorter, ticking.strike));
+                painter.with_offset(ticking.slide * 3.0 * motion::TRAVEL_PX, 0.0, |painter| draw_row(painter, row, top, false, shorter, ticking.strike, false));
             }
             closing = ROW_PITCH * ticking.close.clamp(0.0, 1.0);
         } else {
-            draw_row(painter, row, top - closing, chosen, shorter, 1.0);
+            draw_row(painter, row, top - closing, chosen, shorter, 1.0, home.stale.rows & 1 << at != 0);
         }
         top += ROW_PITCH;
     }

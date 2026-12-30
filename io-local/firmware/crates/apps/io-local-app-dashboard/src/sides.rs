@@ -44,6 +44,7 @@ pub(crate) fn screen(page: Page, sys: &SystemSnapshot, measure: &dyn Fn(&str) ->
     match page {
         Page::Today => {
             push_clipped(&mut screen.header, "TODAY");
+            fresh::add_words(fresh::About::Calendar, &mut screen.header);
             if let Some((left, label, count)) = board.timer(uptime_ms()) {
                 let _ = match (left / 3600, left / 60 % 60, left % 60) {
                     (0, minutes, seconds) => write!(words, "Timer {}:{:02}", minutes, seconds),
@@ -81,6 +82,7 @@ pub(crate) fn screen(page: Page, sys: &SystemSnapshot, measure: &dyn Fn(&str) ->
         }
         Page::Todos => {
             let _ = write!(screen.header, "TO-DOS - {}", board.todos().len());
+            fresh::add_words(fresh::About::Todos, &mut screen.header);
             for todo in board.todos().iter().take(BODY_LINES) {
                 words.clear();
                 let _ = words.push_str(&todo.title);

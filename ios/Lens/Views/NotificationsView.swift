@@ -26,6 +26,8 @@ struct NotificationsView: View {
                     Toggle("All other apps", isOn: $choice.others)
                 }
 
+                AlertRulesSection()
+
                 Section {
                     EmptyView()
                 } footer: {
@@ -35,6 +37,7 @@ struct NotificationsView: View {
         }
         .onBackdrop()
         .navigationTitle("Notifications")
+        .task(id: link.connected) { await link.readAlertRules() }
         .onChange(of: choice) { _, new in link.notifications = new }
     }
 }

@@ -96,6 +96,11 @@ pub fn nand_ready() -> bool {
     NAND_READY.load(Ordering::Relaxed)
 }
 
+/// What it said its name is, as in `C881C8`; 0 if it said nothing.
+pub fn nand_id() -> u32 {
+    NAND_ID.load(Ordering::Relaxed)
+}
+
 /// Answer one storage request (`0xF3` kinds 20..=23; 24..=26 belong to the audio store).
 pub fn answer(
     firmware: &str,

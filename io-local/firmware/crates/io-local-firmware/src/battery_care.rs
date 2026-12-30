@@ -117,10 +117,6 @@ pub struct Care {
     held: [Option<Hold>; 2],
     balance: BalanceWatch,
     told_imbalance: bool,
-    /// The ship mode test (Lens, Maintenance): when the batteries were asked, and since when
-    /// the charger has been away with the glasses still running.
-    ship_test_ms: Option<u64>,
-    ship_unplugged_ms: Option<u64>,
 }
 
 impl Care {
@@ -171,62 +167,6 @@ impl Care {
             held: [None; 2],
             balance: BalanceWatch::new(),
             told_imbalance: false,
-            ship_test_ms: None,
-            ship_unplugged_ms: None,
-        }
-    }
-
-    /// The ship mode test, asked for from Lens: what `SHIP_MODE_AT_EMPTY` would do, done once
-    /// by hand and only with a charger connected, so that the glasses cannot be left dead.
-    ///
-    /// Ship mode is the battery chip disconnecting its battery (stock's
-    /// `max17335_enter_ship_mode`, which stock follows with a power-off). Only power on the
-    /// charging contacts brings the chip back, and the glasses then start from cold; the boot
-    /// switcher starts io-local, as after any restart once io-local has run a minute. On a charger
-    /// the glasses run from the charger, so the test shows three things: whether each chip
-    /// takes the bit (Config read back), whether the glasses go off when the charger is then
-    /// taken away, and whether putting it back starts them. If they are still running a
-    /// minute after the charger went, or ten minutes after the asking with the charger never
-    /// taken away, the bit is taken back out so that it cannot act later.
-    fn ship_test(&mut self, hub: &mut SensorHub, power: bool, now_ms: u64) {
-        if crate::deep::take_ship_test() {
-            if !power {
-                log_println!("[PWR] ship mode test REFUSED: no charger is connected; nothing was written");
-                crate::deep::ship_test_went(2);
-                return;
-            }
-            log_println!("[PWR] ship mode test: asking both batteries for ship mode with the charger connected; take the charger away to see whether the glasses go off, and put it back to start them");
-            for side in 0..2 {
-                match hub.with_gauge(side, |g| care::enter_ship(g)) {
-                    Ok(config) => log_println!("[PWR] ship mode test: {} asked, config reads {:04X}", SIDES[side], config),
-                    Err(error) => log_println!("[PWR] ship mode test: {} not taken ({:?})", SIDES[side], error),
-                }
-            }
-            self.ship_test_ms = Some(now_ms);
-            self.ship_unplugged_ms = None;
-            crate::deep::ship_test_went(3);
-            return;
-        }
-        let Some(asked_ms) = self.ship_test_ms else {
-            return;
-        };
-        if power {
-            self.ship_unplugged_ms = None;
-        }
-        let unplugged_ms = if power { 0 } else { now_ms.saturating_sub(*self.ship_unplugged_ms.get_or_insert(now_ms)) };
-        if unplugged_ms >= 60_000 || (power && now_ms.saturating_sub(asked_ms) >= 600_000) {
-            self.ship_test_ms = None;
-            log_println!(
-                "[PWR] ship mode test over: the glasses are still running {}; taking the bit back out",
-                if power { "ten minutes after the asking, on the charger" } else { "a minute after the charger was taken away, so ship mode was NOT entered" }
-            );
-            for side in 0..2 {
-                match hub.with_gauge(side, |g| care::leave_ship(g)) {
-                    Ok(config) => log_println!("[PWR] ship mode test: {} config reads {:04X}", SIDES[side], config),
-                    Err(error) => log_println!("[PWR] ship mode test: {} bit NOT taken back out ({:?})", SIDES[side], error),
-                }
-            }
-            crate::deep::ship_test_went(4);
         }
     }
 
@@ -238,7 +178,7 @@ impl Care {
 
     /// Whether charging is as it was found, so that what the chips hold is their usual settings.
     pub fn as_found(&self) -> bool {
-        self.heat == [Heat::Normal; 2] && self.gentle == [false; 2] && self.off == [false; 2] && self.ship_test_ms.is_none()
+        self.heat == [Heat::Normal; 2] && self.gentle == [false; 2] && self.off == [false; 2]
     }
 
     /// One look at the batteries, with `power` saying whether a charger is connected.
@@ -275,7 +215,6 @@ impl Care {
             }
         }
         self.empty_step(hub, power, batteries, now_ms);
-        self.ship_test(hub, power, now_ms);
         // Off the charger, as stock looks. Both go on being fed: holding back would keep the
         // weaker one empty.
         if !power && let Some(diff) = self.balance.step(batteries) {

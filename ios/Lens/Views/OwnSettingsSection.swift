@@ -69,7 +69,7 @@ struct OwnSettingsSection: View {
         if let words = own.memoryWords {
             Text(words).font(.footnote).foregroundStyle(Theme.dim).padding(.top, 8)
         }
-        Text("Keeps 64 MB of extra memory ready. Costs about 2 mA, roughly a tenth of the battery in a day.")
+        Text("Keeps 64 MB of extra memory ready. No app uses it yet. It costs about 2 mA, roughly a tenth of the battery in a day. You do not have to restart the glasses when you change this.")
             .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 4)
     }
 

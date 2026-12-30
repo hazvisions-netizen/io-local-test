@@ -210,6 +210,36 @@ fn every_press_action_leads_somewhere_and_nothing_chosen_is_the_app_menu() {
     }
 }
 
+/// The crown passes over what leads to the Agents page; everything else is reached as before.
+#[test]
+fn without_agents_to_show_no_press_leads_to_their_page() {
+    let mut left_out = 0;
+    for (name, bytes) in golden() {
+        let mut glasses = Glasses::new();
+        busy(&mut glasses);
+        choose(Some(&bytes)).unwrap();
+        glasses.rest(100);
+        let leads = |hit: &(u8, u8, Hit)| matches!(hit.2.act, Act::Agent(_) | Act::Agents);
+        let all = hits(0, &glasses.sys, None);
+        glasses.sys.agents = false;
+        let some = hits(0, &glasses.sys, None);
+        assert!(!some.iter().any(leads), "{name}");
+        let kept: List<_> = all.iter().filter(|hit| !leads(hit)).map(|hit| (hit.0, hit.1)).collect();
+        assert_eq!(some.iter().map(|hit| (hit.0, hit.1)).collect::<List<_>>(), kept, "{name}");
+        left_out += all.len() - some.len();
+        for at in 0..some.len() {
+            glasses.app.on_enter(&glasses.sys);
+            glasses.rest(100);
+            for _ in 0..=at {
+                glasses.down();
+            }
+            glasses.press();
+            assert_ne!(glasses.app.view(), View::Agents, "{name} {at}");
+        }
+    }
+    assert!(left_out > 0, "no layout here leads to the agents");
+}
+
 #[test]
 fn a_full_page_gives_up_its_last_rows_and_widgets_and_never_overflows() {
     let mut glasses = Glasses::new();
@@ -380,4 +410,26 @@ fn the_phone_is_asked_for_music_only_while_a_dashboard_shows_it_and_the_built_in
     assert_eq!(wants_music(), (true, true));
     choose(None).unwrap();
     assert_eq!(wants_music(), (false, false));
+}
+
+#[test]
+fn a_made_dashboard_has_one_small_clock_when_something_it_shows_is_old() {
+    let mut glasses = Glasses::new();
+    busy(&mut glasses);
+    choose(Some(&template("focus-list"))).unwrap();
+    glasses.rest(100);
+    let clock = |glasses: &Glasses| signs(&glasses.sys).contains(&(Glyph::Timer, tier::QUIET));
+    let first = hash(&glasses);
+    update_feed(FIELD_FRESH, b"1 1 1 1 1");
+    glasses.rest(100);
+    assert!(!clock(&glasses) && hash(&glasses) == first);
+    update_feed(FIELD_FRESH, b"1 200 1 1 1");
+    glasses.rest(100);
+    assert!(clock(&glasses));
+    assert_ne!(hash(&glasses), first);
+    assert!(!frame(&mut glasses).1);
+
+    // Music has no age: the phone takes it back itself. So has a dashboard with only that.
+    choose(Some(&template("music-parts"))).unwrap();
+    assert!(!clock(&glasses));
 }

@@ -45,7 +45,7 @@ const _: () = assert!(RESERVE_FIRST as u32 > nand::AUDIO_FIRST_BLOCK + 16 && RES
 
 /// Most bytes in a value, and most keys kept at once.
 pub const MAX_VALUE: usize = 64;
-pub const MAX_KEYS: usize = 16;
+pub const MAX_KEYS: usize = 24;
 
 /// Every key there is. A number is never used again for something else: an old record with it
 /// would be read as the new thing. 0 and 0xFFFF are not keys.
@@ -72,8 +72,8 @@ pub mod key {
     pub const LAST_RUN: u16 = 8;
     /// How far the crown is turned for one step: one byte, 0 Light, 1 Medium, 2 Firm.
     pub const CROWN_LEVEL: u16 = 9;
-    /// "Extra memory" (its clock kept on): one byte, 0 off, 1 on, 2 on and being tried (a start
-    /// that finds this switches it off), 3 switched off by such a start. `io_local_hal::psram_keep`.
+    /// "Extra memory" (its clock kept on): one byte, 0 off, 1 on, 2 on and being tried, until
+    /// a minute after its check (a start that finds this switches it off), 3 switched off by such a start. `io_local_hal::psram_keep`.
     pub const EXTRA_MEMORY: u16 = 10;
     /// The dashboard that is home: two bytes, the slot (0 the built-in one, 1 to 8), and 0 in
     /// use, 1 in use and being tried (a start that finds this switches it off), 2 switched off
@@ -83,6 +83,25 @@ pub mod key {
     /// three parts of 64 bytes: this key and the two after it (12, 13, 14). Written on the first
     /// good run and when the owner asks, never otherwise.
     pub const HELD: u16 = 12;
+    /// "Mark my own voice" (the bone-conduction pickup open beside the left microphone while
+    /// listening, `io_local_hal::mic_wearer`): one byte, 0 off, 1 on.
+    pub const WEARER: u16 = 15;
+    /// There are coding agents to show, as the phone last said (`FIELD_HAS_AGENTS`): one byte, 0 no,
+    /// 1 yes. Nothing saved is no.
+    pub const AGENTS: u16 = 16;
+    /// The alarms, as Lens set them (`io_local_app_sdk::alarms`, 25 bytes); no names.
+    pub const ALARMS: u16 = 17;
+    /// How they stand: from when each rings next, what is put off, what was missed (44 bytes).
+    pub const ALARM_STATE: u16 = 18;
+    /// The timers running: when each ends in UTC, and its number, the phone's end time (25 bytes).
+    pub const TIMERS: u16 = 19;
+    /// How far the power chip's calendar is from UTC, and the time zone (17 bytes).
+    pub const CLOCK: u16 = 20;
+    /// The moments the wearer marked and the phone does not have yet (`io_local_shell::mark`): at
+    /// most 62 bytes. Written a few seconds after a mark is made or taken.
+    pub const MARKS: u16 = 21;
+    /// The rules for alerts and how long a look lasts: `io_local_protocol::alerts::AlertRules`, 9 bytes.
+    pub const ALERTS: u16 = 22;
 }
 
 const BLOCK_MAGIC: u32 = 0x5641_534F; // "OSAV"
@@ -112,13 +131,14 @@ pub fn is_block_header(head: &[u8]) -> bool {
 
 /// Whether the store may write to its four blocks. They lie in what was stock's data area,
 /// so they may be written only once that area has been taken from stock: either sound is
-/// kept on the glasses now (`sound_kept`: the audio log's mark is on the chip), or it was
-/// at some time and the store wrote a block of its own then (`store_block`: one of the four
-/// carries this store's header). Switching sound-keeping off later erases the sound and its
-/// mark, not the store, so settings saved before are still read and can still be changed.
-/// On glasses whose area has never been taken neither is true, and nothing is written.
-pub const fn may_write(sound_kept: bool, store_block: bool) -> bool {
-    sound_kept || store_block
+/// kept on the glasses now (`sound_kept`: the audio log's mark is on the chip), or the area was
+/// taken in this start (`taken`), or it was at some time and a store wrote a block of its own then
+/// (`store_block`: one of these four, or of the dashboards' four, carries its store's header).
+/// Switching sound-keeping off later erases the sound and its mark, not the stores, so what was
+/// saved before is still read and can still be changed. Sound need never have been kept.
+/// On glasses whose area has never been taken none is true, and nothing is written.
+pub const fn may_write(sound_kept: bool, taken: bool, store_block: bool) -> bool {
+    sound_kept || taken || store_block
 }
 
 /// What the audio store knows of the four blocks, told at every call that may erase one.

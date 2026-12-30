@@ -46,22 +46,10 @@ pub fn fast_ticks_low() -> u32 {
     unsafe { read32(base::CMU + cmu::FAST_TICKS_LO) }
 }
 
-/// Time that went by with the 6 MHz counter stopped (the processor's clock stopped in a deep
-/// sleep), in milliseconds: added to everything timed from the start. 0 unless [`stopped`]
-/// has been told of any.
-static STOPPED_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
 /// Microseconds elapsed since boot (1 MHz = 6 MHz / 6).
 #[inline]
 pub fn now_us() -> u64 {
-    read_fast_ticks_6mhz() / 6 + STOPPED_MS.load(core::sync::atomic::Ordering::Relaxed) as u64 * 1_000
-}
-
-/// The 6 MHz counter stood still for `ms` (measured on a counter that kept going): time
-/// moves on by that much, and the waits that ran out meanwhile are woken.
-pub fn stopped(ms: u32) {
-    STOPPED_MS.fetch_add(ms, core::sync::atomic::Ordering::Relaxed);
-    DRIVER.on_irq();
+    read_fast_ticks_6mhz() / 6
 }
 
 /// Milliseconds elapsed since boot.

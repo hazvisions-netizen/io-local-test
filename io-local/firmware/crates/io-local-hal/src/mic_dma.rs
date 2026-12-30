@@ -11,7 +11,9 @@
 //!   `line << 1 | 2 << 11 | 0xC000 | 1 << 19`, then again with bit 0;
 //! - the stop (`hal_dma_stop`): halt, wait for the channel to go idle, enable off, interrupt
 //!   bits cleared, halt off.
-//! No clock or reset is written anywhere on stock's path, and none is here.
+//! No clock or reset is written on stock's path, and none is here. What this try lacked is the
+//! word that says which part of the chip asks on which line, written once by the M33 as it
+//! starts; `mic_blocks` writes it.
 //!
 //! The memory is the M33 side's (`0x2320_0000`): one stretch that leads back to itself, then
 //! 240 ms of 16-bit samples.
@@ -29,19 +31,19 @@ pub const RING: u32 = STRETCH + 16;
 /// Samples in the ring: 240 ms.
 pub const SAMPLES: u32 = 3840;
 
-const CLEAR_TC: u32 = UNIT + 0x008;
-const CLEAR_ERR: u32 = UNIT + 0x010;
-const RAW_ERR: u32 = UNIT + 0x018;
-const UNIT_CONFIG: u32 = UNIT + 0x030;
-const ENABLE: u32 = 1;
+pub(crate) const CLEAR_TC: u32 = UNIT + 0x008;
+pub(crate) const CLEAR_ERR: u32 = UNIT + 0x010;
+pub(crate) const RAW_ERR: u32 = UNIT + 0x018;
+pub(crate) const UNIT_CONFIG: u32 = UNIT + 0x030;
+pub(crate) const ENABLE: u32 = 1;
 const ACTIVE: u32 = 1 << 17;
 const HALT: u32 = 1 << 18;
-const LEVEL: u32 = mic::CODEC + 0x714;
-const FLAGS: u32 = mic::CODEC + 0x70C;
+pub(crate) const LEVEL: u32 = mic::CODEC + 0x714;
+pub(crate) const FLAGS: u32 = mic::CODEC + 0x70C;
 /// The FIFO holds eight and asks at four: more than this waiting and nothing is taking them.
-const LEVEL_MOST: u32 = 6;
+pub(crate) const LEVEL_MOST: u32 = 6;
 
-const fn channel_words(channel: u8) -> u32 {
+pub(crate) const fn channel_words(channel: u8) -> u32 {
     UNIT + 0x100 + 0x20 * channel as u32
 }
 

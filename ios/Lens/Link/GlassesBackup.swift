@@ -57,7 +57,7 @@ enum GlassesBackup {
     }
 
     /// The answer in a diagnostics frame, if it is one of the storage kinds, or one asked the
-    /// same way (`CompassSetup`, `ExtraMemory`). The JSON is kept as sent, so the desktop reads exactly what the glasses wrote.
+    /// same way (`CompassSetup`, `ExtraMemory`, `HeldRecord`, `WearerMark`). The JSON is kept as sent, so the desktop reads exactly what the glasses wrote.
     static func answer(in payload: Data) -> Answer? {
         let bytes = [UInt8](payload)
         var at = 0
@@ -85,7 +85,8 @@ enum GlassesBackup {
             default: return nil
             }
         }
-        guard let kind, (20...29).contains(kind) || kind == CompassSetup.kind || kind == ExtraMemory.kind else { return nil }
+        let more = [CompassSetup.kind, ExtraMemory.kind, HeldRecord.kind, WearerMark.kind, MicBlocks.kind]
+        guard let kind, (20...29).contains(kind) || more.contains(kind) else { return nil }
         return Answer(kind: kind, json: json, data: data)
     }
 
@@ -218,7 +219,7 @@ struct HTTPBackupDesk: BackupDesk {
         request.httpMethod = "POST"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await Self.session.upload(for: request, from: answers)
+        let (data, response) = try await RelayCall.data(for: request, body: answers, in: Self.session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw RNLink.Failure("Your relay did not take the backup.")
         }

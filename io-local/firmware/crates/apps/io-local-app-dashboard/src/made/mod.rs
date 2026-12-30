@@ -44,17 +44,20 @@ struct Held {
     len: u16,
     /// It shows what the phone plays, or depends on it.
     music: bool,
+    /// The parts of what the phone says that it shows (`fresh::parts`).
+    parts: u8,
 }
 
 impl Held {
-    const NONE: Self = Self { bytes: [0; MAX_BYTES], len: 0, music: false };
+    const NONE: Self = Self { bytes: [0; MAX_BYTES], len: 0, music: false, parts: 0 };
 
     fn take(&mut self, bytes: Option<&[u8]>) -> Result<(), Refused> {
         let Some(bytes) = bytes else {
-            (self.len, self.music) = (0, false);
+            (self.len, self.music, self.parts) = (0, false, 0);
             return Ok(());
         };
-        self.music = io_local_layout::check(bytes)?.follows_music();
+        let layout = io_local_layout::check(bytes)?;
+        (self.music, self.parts) = (layout.follows_music(), crate::fresh::parts(&layout));
         self.bytes[..bytes.len()].copy_from_slice(bytes);
         self.len = bytes.len() as u16;
         Ok(())
@@ -239,7 +242,7 @@ fn source(sys: &SystemSnapshot, struck: Option<&str>) -> u64 {
     hasher.write_u32(board.revision());
     hasher.write_u32(crate::music::count());
     hasher.write_u16(sys.year);
-    for byte in [sys.month, sys.day, sys.weekday, sys.hour, sys.minute, sys.battery_left_pct, sys.battery_right_pct, sys.phone_battery_pct, sys.ble_connected as u8] {
+    for byte in [sys.month, sys.day, sys.weekday, sys.hour, sys.minute, sys.battery_left_pct, sys.battery_right_pct, sys.phone_battery_pct, sys.ble_connected as u8, sys.clock_known as u8] {
         hasher.write_u8(byte);
     }
     // A timer is told in whole minutes, and in seconds for its last one.
@@ -280,6 +283,7 @@ pub(crate) fn refresh(slot: usize, which: u8, sys: &SystemSnapshot, struck: Opti
 }
 
 /// What the crown can choose on a page: the widgets in their order, the rows of each from the top.
+/// What opens the Agents page is passed over where there are no agents to show.
 pub(crate) type Hits = Vec<(u8, u8, Hit), 40>;
 
 pub(crate) fn hits(which: u8, sys: &SystemSnapshot, struck: Option<&str>) -> Hits {
@@ -290,7 +294,9 @@ pub(crate) fn hits(which: u8, sys: &SystemSnapshot, struck: Option<&str>) -> Hit
         if on.is_some() && widget.press != io_local_layout::Press::None {
             let mut row = 0;
             lay(&layout, widget, &facts, false, &|_, _| 0.0, &mut |_| {}, &mut |hit| {
-                let _ = out.push((at as u8, row, hit));
+                if sys.agents || !matches!(hit.act, Act::Agent(_) | Act::Agents) {
+                    let _ = out.push((at as u8, row, hit));
+                }
                 row += 1;
             });
         }
@@ -613,8 +619,10 @@ fn brackets<B: RenderBackend>(painter: &mut StereoPainter<'_, B>, x0: f32, y0: f
 }
 
 /// The signs a page cannot do without, from the right: what the microphone is doing, a low
-/// battery, no phone.
-fn signs(sys: &SystemSnapshot) -> Vec<(Glyph, u8), 3> {
+/// battery, no phone, an alarm nobody answered, and a small dim clock when something the dashboard
+/// shows is old. (Its widgets fill their places to the edge, so there is one mark for them all,
+/// where there is always room.)
+fn signs(sys: &SystemSnapshot) -> Vec<(Glyph, u8), 4> {
     let board = board();
     let mode = board.text(FIELD_MODE).unwrap_or("");
     let mut out = Vec::new();
@@ -628,8 +636,16 @@ fn signs(sys: &SystemSnapshot) -> Vec<(Glyph, u8), 3> {
     if sys.battery_left_pct.min(sys.battery_right_pct) < crate::home::LOW_BATTERY {
         let _ = out.push((Glyph::Battery, tier::TEXT));
     }
-    if !sys.ble_connected {
+    if !sys.ble_connected || board.stale() != ("", "") {
         let _ = out.push((Glyph::LinkLost, tier::TEXT));
+    }
+    if sys.alarm_missed.is_some() {
+        let _ = out.push((Glyph::Bell, tier::PEAK));
+    }
+    let state = state();
+    let held = if state.preview.len > 0 { &state.preview } else { &state.chosen };
+    if !out.is_full() && crate::fresh::any_old(held.parts) {
+        let _ = out.push((Glyph::Timer, tier::QUIET));
     }
     out
 }

@@ -11,7 +11,6 @@ use io_local_protocol::nav::NavMessage;
 use io_local_protocol::notify::{
     NotificationDismiss, NotificationToast, NotifyAppKind, NotifyMessage,
 };
-use io_local_protocol::reader::{ReaderMessage, ReaderProgress};
 use io_local_protocol::system::{
     ClockSync, HandoffCmd, OwnSettings, PhoneState, SettingsSync, SystemMessage, WakeMode,
 };
@@ -202,7 +201,7 @@ struct MockRegistry {
     received_inputs: std::vec::Vec<(AppId, AppInput)>,
     protocol_count: usize,
     nav_continuous: bool,
-    reader_allow_nod: bool,
+    hosted_allow_nod: bool,
     hub_counter: u32,
     pending_cmd: Option<ShellCmd>,
     followed: bool,
@@ -219,7 +218,7 @@ impl Default for MockRegistry {
             received_inputs: std::vec::Vec::new(),
             protocol_count: 0,
             nav_continuous: true,
-            reader_allow_nod: true,
+            hosted_allow_nod: true,
             hub_counter: 0,
             pending_cmd: None,
             followed: false,
@@ -235,6 +234,7 @@ impl AppRegistry for MockRegistry {
 
     fn capabilities(&self, id: AppId) -> AppCapabilities {
         match id {
+            AppId::Prompter => AppCapabilities::default(),
             AppId::Hub => AppCapabilities {
                 imu_pointer: false,
                 uses_imu_spatial: true,
@@ -247,11 +247,11 @@ impl AppRegistry for MockRegistry {
                 continuous_render: self.nav_continuous,
                 allow_nod_confirm: false,
             },
-            AppId::Reader => AppCapabilities {
+            AppId::Hosted => AppCapabilities {
                 imu_pointer: false,
                 uses_imu_spatial: true,
                 continuous_render: false,
-                allow_nod_confirm: self.reader_allow_nod,
+                allow_nod_confirm: self.hosted_allow_nod,
             },
             AppId::Music => AppCapabilities {
                 imu_pointer: false,
@@ -265,7 +265,7 @@ impl AppRegistry for MockRegistry {
                 continuous_render: false,
                 allow_nod_confirm: false,
             },
-            AppId::Dashboard | AppId::Hosted => AppCapabilities::default(),
+            AppId::Dashboard => AppCapabilities::default(),
         }
     }
 
@@ -307,12 +307,6 @@ impl AppRegistry for MockRegistry {
         }
         if let AppPayload::Music(MusicMessage::Control(ctrl)) = payload {
             let _ = cmds.push(ShellCmd::SendMusicControl(*ctrl));
-        }
-        if let AppPayload::Reader(ReaderMessage::RequestChunk { book_id, offset }) = payload {
-            let _ = cmds.push(ShellCmd::RequestReaderChunk {
-                book_id: *book_id,
-                offset: *offset,
-            });
         }
     }
 
@@ -746,13 +740,13 @@ fn long_press_charge_ring_rebound_exit_handoff_exit_app_and_sleep_hub() {
     let out = shell.drain_outbound();
     assert!(out.contains(&ShellOutbound::HandoffEndedByGlasses));
 
-    // --- Part C: Open Reader (non-handoff), hold full 0.85s -> exits to Hub (no handoff msg) ---
+    // --- Part C: Open Apps (non-handoff), hold full 0.85s -> exits to Hub (no handoff msg) ---
     reg.pending_cmd = Some(ShellCmd::OpenApp {
-        app: AppId::Reader,
+        app: AppId::Hosted,
         anchor: (180.0, 120.0),
     });
     shell.handle_input(ShellInput::CrownShortPress, &mut reg);
-    assert_eq!(shell.active_app(), AppId::Reader);
+    assert_eq!(shell.active_app(), AppId::Hosted);
     assert!(!shell.system().handoff_active);
     let _ = shell.drain_outbound();
 
@@ -1035,9 +1029,9 @@ fn toast_overlay_spring_drop_nod_confirm_and_auto_dismiss() {
     let mut shell = IoLocalShell::new_active(&mut reg);
     let mut backend = RecordingBackend::default();
 
-    // Open Reader which opts into `allow_nod_confirm`
+    // Open Apps which opts into `allow_nod_confirm`
     reg.pending_cmd = Some(ShellCmd::OpenApp {
-        app: AppId::Reader,
+        app: AppId::Hosted,
         anchor: (VIEWPORT_CX, VIEWPORT_CY),
     });
     shell.handle_input(ShellInput::CrownShortPress, &mut reg);
@@ -1060,18 +1054,18 @@ fn toast_overlay_spring_drop_nod_confirm_and_auto_dismiss() {
         shell.toast().current_y()
     );
 
-    // NodConfirm while toast is visible dismisses toast and does NOT deliver NodConfirm to Reader!
+    // NodConfirm while toast is visible dismisses toast and does NOT deliver NodConfirm to Apps!
     reg.received_inputs.clear();
     shell.handle_input(ShellInput::NodConfirm, &mut reg);
     assert!(!shell.toast().is_presenting());
     assert_eq!(shell.toast().last_acknowledged_id(), Some(77));
     assert!(reg.received_inputs.is_empty());
 
-    // NodConfirm when no toast is presenting routes to Reader (allow_nod_confirm == true)
+    // NodConfirm when no toast is presenting routes to Apps (allow_nod_confirm == true)
     shell.handle_input(ShellInput::NodConfirm, &mut reg);
     assert_eq!(
         reg.received_inputs,
-        vec![(AppId::Reader, AppInput::NodConfirm)]
+        vec![(AppId::Hosted, AppInput::NodConfirm)]
     );
 
     // Verify TTL auto-dismissal & Dismiss(id)
@@ -1185,39 +1179,14 @@ fn protocol_forwarding_settings_sync_and_outbound_commands() {
         &AppPayload::Music(MusicMessage::Control(MusicControl::Next)),
         &mut reg,
     );
-    shell.on_app_payload(
-        &AppPayload::Reader(ReaderMessage::RequestChunk {
-            book_id: 7,
-            offset: 1024,
-        }),
-        &mut reg,
-    );
-    assert_eq!(reg.protocol_count, 2);
+    assert_eq!(reg.protocol_count, 1);
     let out = shell.drain_outbound();
     assert!(out.contains(&ShellOutbound::SendMusicControl(MusicControl::Next)));
-    assert!(out.contains(&ShellOutbound::RequestReaderChunk {
-        book_id: 7,
-        offset: 1024,
-    }));
-
-    // Stock rollback and ReaderProgress via app commands
+    // Stock rollback via an app's command
     reg.pending_cmd = Some(ShellCmd::UpdateSetting(SettingDelta::RequestStockRollback));
-    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
-    reg.pending_cmd = Some(ShellCmd::SendReaderProgress(ReaderProgress {
-        book_id: 7,
-        offset: 2048,
-        progress_permille: 412,
-    }));
     shell.handle_input(ShellInput::CrownShortPress, &mut reg);
     let out2 = shell.drain_outbound();
     assert!(out2.contains(&ShellOutbound::RequestStockRollback));
-    assert!(
-        out2.contains(&ShellOutbound::SendReaderProgress(ReaderProgress {
-            book_id: 7,
-            offset: 2048,
-            progress_permille: 412,
-        }))
-    );
 }
 
 #[test]
@@ -2506,11 +2475,16 @@ fn a_banner_of_the_glasses_own_wakes_the_display_and_a_press_puts_it_away() {
     shell.handle_input(ShellInput::CrownShortPress, &mut reg);
     assert_eq!(shell.power_state(), PowerState::Active);
 
-    // A phone notification is not put away by a press, and is counted.
+    // A phone notification is counted, and a press puts it away too: it is read then, as with
+    // a nod, and the press does nothing to the page under it.
+    let app = shell.active_app();
     shell.on_notify_message(NotifyMessage::Toast(sample_toast(7, NotifyAppKind::Sms, 7000)));
-    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
     assert!(shell.toast().is_presenting());
     assert_eq!(shell.system().unread_count, 1);
+    shell.handle_input(ShellInput::CrownShortPress, &mut reg);
+    assert!(!shell.toast().is_presenting());
+    assert_eq!(shell.system().unread_count, 0);
+    assert_eq!((shell.power_state(), shell.active_app()), (PowerState::Active, app));
 }
 
 // ============================================================================
@@ -2657,12 +2631,12 @@ fn a_double_press_in_settings_is_home_and_elsewhere_the_quick_panel() {
 
     // In an app of its own the quick panel is kept.
     shell.open_menu(&mut reg);
-    reg.pending_cmd = Some(ShellCmd::OpenApp { app: AppId::Reader, anchor: (270.0, 70.0) });
+    reg.pending_cmd = Some(ShellCmd::OpenApp { app: AppId::Hosted, anchor: (270.0, 70.0) });
     shell.handle_input(ShellInput::CrownShortPress, &mut reg);
-    assert_eq!(shell.active_app(), AppId::Reader);
+    assert_eq!(shell.active_app(), AppId::Hosted);
     shell.handle_input(ShellInput::CrownDoubleClick, &mut reg);
     assert!(shell.quick_panel().is_open());
-    assert_eq!(shell.active_app(), AppId::Reader);
+    assert_eq!(shell.active_app(), AppId::Hosted);
 
     // With no home app the menu is the bottom of everything and keeps the quick panel.
     let mut reg = MockRegistry::default();
@@ -2756,4 +2730,253 @@ fn the_glasses_own_settings_are_changed_one_at_a_time_from_the_phone_and_answere
     let record = shell.settings_sync();
     shell.on_system_message(SystemMessage::SettingsSync(record), &mut reg);
     assert!(!shell.system().look_around && shell.system().dwell_open && shell.system().crown_level == 2);
+}
+
+// ============================================================================
+// The time from the host, and alarms
+// ============================================================================
+
+const RINGS: Ringing = Ringing { place: 1, minute: 420 };
+
+/// A shell asleep, or with an app open, whose alarm has been up for a second.
+fn ringing(open: bool) -> (IoLocalShell, MockRegistry) {
+    let mut reg = MockRegistry::default();
+    let mut shell = if open { IoLocalShell::new_active(&mut reg) } else { IoLocalShell::new() };
+    shell.set_now_ms(10_000);
+    shell.set_clock(Some(ClockSync { year: 2026, month: 12, day: 30, weekday: 3, hour: 7, minute: 0, second: 2 }), 0);
+    shell.set_alarms(Some(RINGS), Some(420), None);
+    shell.tick(0.3, &mut reg);
+    shell.set_now_ms(11_000);
+    shell.drain_outbound();
+    (shell, reg)
+}
+
+#[test]
+fn a_time_given_by_the_host_is_shown_as_it_is_and_not_counted_on() {
+    let mut reg = MockRegistry::default();
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    let time = ClockSync { year: 2026, month: 12, day: 29, weekday: 2, hour: 21, minute: 5, second: 59 };
+    shell.set_clock(Some(time), 900);
+    shell.advance_clock(3600.0);
+    shell.tick(0.3, &mut reg);
+    let sys = shell.system();
+    assert_eq!((sys.day, sys.hour, sys.minute, sys.second, sys.clock_known), (29, 21, 5, 59, true));
+    let known = shell.compute_state_hash(&reg);
+    // Not known: nothing that looks like a time or a date.
+    shell.set_clock(None, 0);
+    let sys = shell.system();
+    assert_eq!((sys.year, sys.month, sys.day, sys.weekday, sys.hour, sys.minute, sys.clock_known), (0, 0, 0, 0, 0, 0, false));
+    assert_ne!(shell.compute_state_hash(&reg), known);
+}
+
+#[test]
+fn an_alarm_puts_the_display_on_and_is_drawn_alone() {
+    let (mut shell, mut reg) = ringing(false);
+    assert!(shell.should_power_display() && shell.needs_render(&reg));
+    let mut backend = RecordingBackend::default();
+    let mut painter = StereoPainter::new(&mut backend);
+    shell.render(&mut painter, &mut reg);
+    let words: std::vec::Vec<_> = backend.text_draws.iter().map(|(text, ..)| text.as_str()).collect();
+    assert_eq!(words, ["Alarm 2 \u{b7} 7:00", "Press to stop", "Turn the crown for 9 more minutes"]);
+    // Nothing moves: not drawn again until the minute changes.
+    for _ in 0..20 {
+        shell.set_alarms(Some(RINGS), Some(420), None);
+        shell.tick(0.3, &mut reg);
+        assert!(!shell.needs_render(&reg));
+    }
+    // Over with no answer: the display goes off again, as it was.
+    shell.set_alarms(None, Some(429), None);
+    shell.tick(0.1, &mut reg);
+    assert!(!shell.should_power_display());
+    // Folded, it is not on whatever rings.
+    shell.set_alarms(Some(RINGS), None, None);
+    shell.handle_input(ShellInput::TempleFolded(true), &mut reg);
+    assert!(!shell.should_power_display());
+}
+
+#[test]
+fn a_press_stops_an_alarm_and_a_turn_or_a_tap_puts_it_off() {
+    use ShellInput::*;
+    let hold = |holding| CrownHoldProgress { holding, dt_s: 0.02 };
+    for (input, stop) in [(CrownFirstPress, true), (hold(true), true), (CrownRotate(-1), false), (CrownRotate(2), false), (TempleTap, false)] {
+        for open in [false, true] {
+            let (mut shell, mut reg) = ringing(open);
+            shell.handle_input(input, &mut reg);
+            let sent = shell.drain_outbound();
+            assert!(sent.contains(&ShellOutbound::AnswerAlarm { stop }), "{input:?}");
+            assert!(!shell.alarm_is_up());
+            // The firmware still says so until it has been told: the page does not come back.
+            shell.set_alarms(Some(RINGS), None, None);
+            assert!(!shell.alarm_is_up());
+            let banner = shell.toast().active_toast().map(|toast| toast.preview.as_str());
+            assert_eq!(banner, (!stop).then_some("Again at 7:09"));
+            // The next time it is due it is there again.
+            shell.set_alarms(None, None, None);
+            shell.set_alarms(Some(RINGS), None, None);
+            assert!(shell.alarm_is_up());
+        }
+    }
+    // Neither a shake, a nod, a look nor the head answers it.
+    let (mut shell, mut reg) = ringing(true);
+    for input in [ShakeSleep, NodConfirm, WakeGesture, CrownRotate(0), hold(false), CrownPressSettled] {
+        shell.handle_input(input, &mut reg);
+        assert!(shell.alarm_is_up() && shell.drain_outbound().is_empty(), "{input:?}");
+    }
+}
+
+#[test]
+fn what_answers_an_alarm_reaches_nothing_under_it() {
+    use ShellInput::*;
+    let hold = |holding| CrownHoldProgress { holding, dt_s: 0.5 };
+    let open = || {
+        let (mut shell, mut reg) = ringing(true);
+        reg.received_inputs.clear();
+        shell.handle_input(CrownRotate(0), &mut reg);
+        (shell, reg)
+    };
+    // A second press and the word that none came; the crown held on; the rest of a turn.
+    for (first, rest) in [
+        (CrownFirstPress, &[CrownDoubleClick][..]),
+        (CrownFirstPress, &[CrownPressSettled]),
+        (hold(true), &[hold(true), hold(true), hold(true), hold(false)]),
+        (CrownRotate(1), &[CrownRotate(1), CrownRotate(3), CrownRotate(-1)]),
+    ] {
+        let (mut shell, mut reg) = open();
+        shell.handle_input(first, &mut reg);
+        shell.drain_outbound();
+        for (at, input) in rest.iter().enumerate() {
+            shell.set_now_ms(11_000 + 300 * (at as u32 + 1));
+            shell.handle_input(*input, &mut reg);
+        }
+        assert!(reg.received_inputs.is_empty(), "{first:?}: {:?}", reg.received_inputs);
+        assert!(!shell.quick_panel().is_open() && shell.drain_outbound().is_empty());
+        // What comes after is the page's again.
+        shell.set_now_ms(20_000);
+        shell.handle_input(CrownRotate(1), &mut reg);
+        assert_eq!(reg.received_inputs.len(), 1, "{first:?}");
+    }
+    // A press already under way as the page comes does not stop an alarm nobody saw.
+    let mut reg = MockRegistry::default();
+    let mut shell = IoLocalShell::new_active(&mut reg);
+    shell.set_now_ms(5_000);
+    shell.set_alarms(Some(RINGS), None, None);
+    shell.set_now_ms(5_300);
+    shell.handle_input(CrownFirstPress, &mut reg);
+    assert!(shell.alarm_is_up());
+}
+
+mod alert_rules {
+    use super::*;
+    use io_local_protocol::alerts::{self, AlertKind, AlertRules, AlertRulesMessage, banner_id};
+
+    fn shell(reg: &mut MockRegistry, rules: AlertRules) -> IoLocalShell {
+        let mut shell = IoLocalShell::new_active(reg);
+        shell.set_home(AppId::Dashboard, reg);
+        shell.on_system_message(SystemMessage::AlertRules(AlertRulesMessage::Set(rules)), reg);
+        shell.system_mut().hour = 12;
+        shell
+    }
+
+    fn shows(shell: &mut IoLocalShell, id: u32) -> bool {
+        shell.on_notify_message(NotifyMessage::Toast(sample_toast(id, NotifyAppKind::Generic, 9_000)));
+        let shows = shell.toast().is_presenting() && shell.toast().active_toast().is_some_and(|toast| toast.id == id);
+        shell.on_notify_message(NotifyMessage::Dismiss(io_local_protocol::notify::NotificationDismiss { id }));
+        shows
+    }
+
+    #[test]
+    fn a_held_alert_lights_nothing_and_what_may_come_through_does() {
+        let mut reg = MockRegistry::default();
+        let rules = AlertRules { hold: alerts::HOLD_MEETING | alerts::HOLD_MIRROR, through: alerts::THROUGH_CALLS, ..AlertRules::DEFAULT };
+        let mut shell = shell(&mut reg, rules);
+        let (message, call) = (banner_id(1, AlertKind::Other), banner_id(2, AlertKind::Call));
+        assert!(shows(&mut shell, message));
+        shell.system_mut().doing = alerts::HOLD_MEETING;
+        shell.sleep_immediate();
+        assert!(!shows(&mut shell, message) && !shell.should_power_display());
+        assert!(shows(&mut shell, call));
+        // The glasses' own banners are not the phone's to hold.
+        assert!(shows(&mut shell, io_local_app_sdk::OWN_TOAST_ID) && shows(&mut shell, 12));
+        shell.system_mut().doing = 0;
+        assert!(shows(&mut shell, message));
+        shell.system_mut().mirroring = true;
+        assert!(!shows(&mut shell, message));
+        shell.system_mut().mirroring = false;
+        shell.system_mut().alerts = AlertRules { quiet: true, from: 11 * 60, to: 13 * 60, ..AlertRules::DEFAULT };
+        assert!(!shows(&mut shell, message) && !shows(&mut shell, call));
+        // While the time is not known there are no quiet hours.
+        shell.system_mut().clock_known = false;
+        assert!(shows(&mut shell, message));
+        shell.system_mut().clock_known = true;
+        shell.system_mut().hour = 13;
+        assert!(shows(&mut shell, message));
+    }
+
+    #[test]
+    fn an_alert_is_held_while_the_teleprompter_is_in_front() {
+        let mut reg = MockRegistry::default();
+        let rules = AlertRules { hold: alerts::HOLD_TELEPROMPTER, through: alerts::THROUGH_CALLS, ..AlertRules::DEFAULT };
+        let mut shell = shell(&mut reg, rules);
+        let (message, call) = (banner_id(1, AlertKind::Other), banner_id(2, AlertKind::Call));
+        assert!(shows(&mut shell, message));
+        shell.open_app_internal(AppId::Prompter, (VIEWPORT_CX, VIEWPORT_CY), &mut reg);
+        assert!(!shows(&mut shell, message) && shows(&mut shell, call));
+        // Not chosen, it holds nothing; nor with the display off, or another app in front.
+        shell.system_mut().alerts.hold = alerts::HOLD_MEETING | alerts::HOLD_NAVIGATION | alerts::HOLD_MIRROR;
+        assert!(shows(&mut shell, message));
+        shell.system_mut().alerts.hold = alerts::HOLD_TELEPROMPTER;
+        shell.sleep_immediate();
+        assert!(shows(&mut shell, message));
+        shell.open_app_internal(AppId::Dashboard, (VIEWPORT_CX, VIEWPORT_CY), &mut reg);
+        assert!(shows(&mut shell, message));
+    }
+
+    #[test]
+    fn an_alert_shows_for_as_long_as_was_chosen_and_goes_when_it_is_gone_from_the_phone() {
+        let mut reg = MockRegistry::default();
+        let id = banner_id(7, AlertKind::Call);
+        for show_s in [5u8, 7, 10] {
+            let mut shell = shell(&mut reg, AlertRules { show_s, ..AlertRules::DEFAULT });
+            shell.on_notify_message(NotifyMessage::Toast(sample_toast(id, NotifyAppKind::PhoneCall, 1_000)));
+            assert_eq!(shell.toast().active_toast().unwrap().ttl_ms, show_s as u16 * 1000);
+            // Told of by its number alone, whatever it was.
+            shell.on_notify_message(NotifyMessage::Dismiss(io_local_protocol::notify::NotificationDismiss { id: banner_id(7, AlertKind::Other) }));
+            assert!(!shell.toast().is_presenting());
+        }
+    }
+
+    #[test]
+    fn the_rules_are_told_when_asked_for_and_once_set() {
+        let mut reg = MockRegistry::default();
+        let rules = AlertRules { show_s: 10, look_s: 3, ..AlertRules::DEFAULT };
+        let mut shell = shell(&mut reg, rules);
+        shell.on_system_message(SystemMessage::AlertRules(AlertRulesMessage::Ask), &mut reg);
+        let told = shell.drain_outbound().iter().filter(|out| **out == ShellOutbound::TellAlertRules(rules)).count();
+        assert_eq!(told, 2);
+    }
+
+    #[test]
+    fn the_dashboard_stays_after_a_look_for_as_long_as_was_chosen() {
+        for (look_s, stays) in [(alerts::LOOK_AS_IT_COMES, LOOK_SLEEP_S), (3, 3.0), (5, 5.0), (10, 10.0), (15, 15.0), (alerts::LOOK_UNTIL_DISMISSED, alerts::LOOK_LONGEST_S)] {
+            let mut reg = MockRegistry::default();
+            let mut shell = shell(&mut reg, AlertRules { look_s, ..AlertRules::DEFAULT });
+            shell.sleep_immediate();
+            shell.handle_input(ShellInput::WakeGesture, &mut reg);
+            let mut up = 0.0f32;
+            while shell.power_state() == PowerState::Active && up < 700.0 {
+                // The loop is told to come back in time to put it out.
+                assert!(shell.recommended_sleep_ms() as f32 <= (stays - up).max(0.25) * 1000.0 + 300.0);
+                shell.tick(0.25, &mut reg);
+                up += 0.25;
+            }
+            assert!((up - stays).abs() <= 0.5, "{look_s}: {up}");
+            // A touch still gives the usual half minute.
+            shell.handle_input(ShellInput::WakeGesture, &mut reg);
+            shell.handle_input(ShellInput::CrownRotate(1), &mut reg);
+            for _ in 0..28 {
+                shell.tick(1.0, &mut reg);
+            }
+            assert_eq!(shell.power_state(), PowerState::Active);
+        }
+    }
 }

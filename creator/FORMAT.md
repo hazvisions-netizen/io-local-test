@@ -4,8 +4,7 @@ Versions 1 and 2, 29 December 2026. A dashboard is a home page and, if wanted, a
 `creator.html`, in Lens or in a browser. The glasses draw it from a few hundred bytes.
 
 **State.** The firmware reads versions 1 and 2 (`io-local-layout`). Version 2 adds what the phone plays (section 3, "Music").
-**Lens takes only version 1 so far** (`ios/Lens/Link/DashboardFiles.swift`): until it takes 2 as well, a dashboard with
-music on it cannot be sent.
+Lens takes both versions too (`ios/Lens/Link/DashboardFiles.swift`).
 
 `layout.mjs` is the reference. If this text and that file disagree, the file is right and this text has a mistake.
 
@@ -24,8 +23,8 @@ music on it cannot be sent.
 - 540 x 220 pixels. One colour, 16 levels.
 - **Clear part:** x 56 to 484, y 12 to 212. Every widget lies wholly inside it.
 - **Signs' corner:** x 406 to 484, y 12 to 44. No widget may touch it. The glasses draw the microphone or pause sign, a
-  battery sign under 20% and a sign for a lost link there, on every page, last, over cleared pixels. A layout cannot
-  remove, move or cover them.
+  battery sign under 20%, a sign for a lost link, a bell for a missed alarm and a dim clock for old data there, on every
+  page, last, over cleared pixels. A layout cannot remove, move or cover them.
 - All places and sizes are whole numbers of pixels. There are no fractions in the file, in the bytes or in the preview.
 
 ## 2. The file (`.iodash`)
@@ -100,8 +99,9 @@ Every widget is clipped to its box. "Line" is 20, 24 or 28 pixels for size 16, 1
 
 ### Notifications
 
-- The glasses get these from the phone directly and keep the newest eight themselves
-  (`io-local-app-dashboard/src/board.rs`, `Notice`: app 16 bytes, from 40, body 128, minute). Lens has no part in it.
+- The glasses get these from the phone directly and keep the newest 20 themselves
+  (`io-local-app-dashboard/src/history.rs`, `Notice`: app 16 bytes, from 40, body 240, minute). One that goes from the
+  phone goes from the glasses too. Lens has no part in it.
   So Lens cannot show the owner's real ones in "My day right now".
 - A row is `app - from` and the age at the right. An empty app is left out. A filled mark is new, an open ring is seen.
 - **What a notification says is hidden unless `show_text` is on.** It is off by default. No text field has it, so no other
@@ -129,7 +129,8 @@ Every widget is clipped to its box. "Line" is 20, 24 or 28 pixels for size 16, 1
 ## 4. Fields and conditions
 
 Text may mix words and `{field}`. **If one field in a text is not known, the whole text is not drawn.** Times are written
-as `9:41`.
+as `9:41`. Until the glasses know the time, `time` is `--:--` in a text, `date` is not known, and a comparison with `time` is
+false.
 
 | Field (id) | Type | Meaning |
 |---|---|---|
@@ -157,14 +158,15 @@ A condition is one test, or two joined by `and`: `field <= n`, `> n`, `>= n`, `=
 ## 5. Sharp text
 
 Small letters on the glasses were soft once. The cause is known and is in the firmware's source
-(`io-local/firmware/crates/`; line numbers of 29 December):
+(`io-local/firmware/crates/`):
 
 - Letters are copied with a smoothing filter. A letter between two pixels is spread over both
-  (`io-local-gpu/src/canvas.rs:958`). The cure is in `io-local-gpu-backend/src/backend.rs:699-717` and `:747`: text at its
+  (`FilterMode::BiLinear` in `io-local-gpu/src/canvas.rs`). The cure is `snap` in `draw_text_scaled`,
+  `io-local-gpu-backend/src/backend.rs`: text at its
   own size starts on a whole pixel, stands on a whole row, and each letter is a whole number of pixels from the start.
-- That cure works only at scale 1. Scaled text is resampled and soft (`select_raster_bucket`, `backend.rs:1279`).
+- That cure works only at scale 1. Scaled text is resampled and soft (`select_raster_bucket`, `backend.rs`).
 - Lines and numerals are **not** moved to whole pixels, and the offset for depth can be half a pixel (`sync_offset`,
-  `backend.rs:264`).
+  `backend.rs`).
 
 So the format does this:
 
@@ -176,8 +178,8 @@ So the format does this:
    inside the box, so all light is in the box. Each digit starts on a whole pixel.
 5. **A created dashboard is drawn at depth 0, or at a depth that moves it by whole pixels.** The firmware must see to it.
 
-The display driver itself widens an update to even rows (`io-local-display/src/driver.rs:928`), and grey is rounded to 16
-levels without dithering (`DitherMode::Round`, `io-local-firmware/src/main.rs:2458`). A layout need not care about either.
+The display driver itself widens an update to even rows (`present_eye_rows_async`, `io-local-display/src/driver.rs`), and grey is rounded to 16
+levels without dithering (`DitherMode::Round`, `io-local-firmware/src/main.rs`). A layout need not care about either.
 
 The preview follows the same rules. It draws the font's own letters, made by the firmware's rasteriser, at a whole-number
 zoom of the screen's own pixels, without smoothing. The widths it measures with are the font's (`SourceHanSansCN_Regular.ttf`
@@ -236,7 +238,7 @@ more than 7% light, more than 6 rows or 20 pieces of text on a page, a home page
 
 ### Too much to draw
 
-The command buffer has 12,288 words for an eye (`GPU_CMD_WORDS`, `io-local-gpu/src/lib.rs:39`). Measured through the real
+The command buffer has 12,288 words for an eye (`GPU_CMD_WORDS`, `io-local-gpu/src/lib.rs`). Measured through the real
 encoder: empty frame 30; a text 22 and about 24 a letter; a line 54; a circle 106; a dot 74; numerals 80 to 364 a digit;
 icons 160 to 808. The creator adds up what is drawn and warns from 9,216, which leaves a quarter for banners. This is not in
 the check, because the worst case by limits alone would refuse a copy of today's home. Of the templates, "Focus + list" is the
@@ -265,7 +267,7 @@ wanted), over, store, delete, rename, use. The messages and their answers are in
 
 ### Decided
 
-1. Storage: blocks 996-999, eight layouts, settings key 11 for the one in use (the slot, and whether it is trusted).
+1. Storage: blocks 996-999, eight layouts, beside the scripts of the teleprompter. Settings key 11 for the one in use (the slot, and whether it is trusted).
 2. Presses open the agents or one agent, Live for a card, the to-dos, the day, the notifications, and the driving screen or the
    Nav app for a route.
 3. The age of a notification is counted from when the glasses are on. After a day it says `1 d+`.
@@ -277,6 +279,8 @@ wanted), over, store, delete, rename, use. The messages and their answers are in
    running, switches the dashboard off.
 9. A preview is marked by a short dim line at the bottom. It ends when Lens says so, when the link drops, or after 60 s without
    a word from Lens.
+10. If the weather, the calendar, the to-dos, the agents or the battery of the phone are on the dashboard and are old, a small dim
+    clock shows with the signs.
 
 ## 10. Lens and the page
 

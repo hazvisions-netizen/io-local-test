@@ -66,6 +66,9 @@ final class GlassesEars {
         /// Frames (20 ms) that came with a mark, and those marked loud enough to be the wearer's.
         var marked = 0
         var own = 0
+        /// Frames the bone-conduction pickup spoke for, and those it marked the wearer's.
+        var picked = 0
+        var bone = 0
     }
 
     private init() {
@@ -94,6 +97,8 @@ final class GlassesEars {
         status = nil
         last = nil
         let store = store
+        if BrainMode.isPhone { KeptRunner.shared.connected(store) }
+        store.passLive()
         reader = Task { [weak self] in
             let listener = GlassesAudio.Listener(
                 wanted: { await GlassesEars.shared.wanted },
@@ -132,14 +137,21 @@ final class GlassesEars {
         stored?.cancel()
         stored = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            while !Task.isCancelled {
-                guard let count = try? await GlassesStorage.drain(session, store: store) else { return }
-                if count > 0 {
+            await GlassesStorage.keepFetching(
+                going: { (try? GlassesLink.shared.storageSession()) === session },
+                fetch: { owed in
+                    // Without a relay it is turned into text here, and stays on the glasses until that is saved.
+                    if BrainMode.isPhone {
+                        await KeptRunner.shared.work(session, store)
+                        return .init()
+                    }
+                    return try await GlassesStorage.drain(session, store: store, owed: owed)
+                },
+                note: { LinkJournal.note($0) },
+                came: { count in
                     LinkJournal.note("fetched \(count) blocks the glasses kept on their storage")
                     await self?.sendLate()
-                }
-                try? await Task.sleep(for: .seconds(60))
-            }
+                })
         }
         if watch == nil {
             watch = Task { [weak self] in
@@ -226,15 +238,22 @@ final class GlassesEars {
         let stretches = decoder.decode(block)
         // Which 20 ms were loud enough at the glasses to be the wearer's own speech, where they said.
         let own = decoder.own
+        // And by the bone-conduction pickup, while it is on (`WearerMark`).
+        let bone = decoder.bone
         var sounds = 0
         if let own {
             tally.marked += own.reduce(0) { $0 + $1.count }
             tally.own += own.reduce(0) { $0 + $1.count(where: { $0 }) }
         }
+        if let bone {
+            tally.picked += bone.reduce(0) { $0 + $1.count }
+            tally.bone += bone.reduce(0) { $0 + $1.count(where: { $0 }) }
+        }
         for stretch in stretches {
             switch stretch {
             case .sound(_, let samples):
-                let marks = own?[sounds]
+                let picked = bone?[sounds]
+                let marks = own?[sounds].enumerated().map { at, own in GlassesAudio.mark(own: own, bone: picked?[at]) }
                 sounds += 1
                 // Two frames at a time: the pace the cutter follows the room's level at.
                 var at = 0
@@ -254,9 +273,9 @@ final class GlassesEars {
     }
 
     /// Sound for the sentence finder, counted on the way.
-    private func sound(_ chunk: [Int16], own: [Bool]? = nil) {
+    private func sound(_ chunk: [Int16], own: [UInt8]? = nil) {
         ears.add(chunk, own: own)
-        MeetingRecorder.shared.sound(chunk)
+        MeetingRecorder.shared.sound(chunk, own: own)
         SpeechTrial.shared.feed(chunk)
         tally.samples += chunk.count
         for value in chunk {
@@ -285,9 +304,10 @@ final class GlassesEars {
         tally = Tally()
         let seconds = Double(last.samples) / Double(GlassesAudio.rate)
         let level = { (power: Double) in power > 0 ? String(format: "%.0f dB", 10 * log10(power / (32768.0 * 32768.0))) : "nothing" }
+        let pickup = last.picked > 0 ? ", \(last.bone) of \(last.picked) by the pickup" : ""
         LinkJournal.note("listening, the last minute: through the glasses, \(last.blocks) blocks read from the glasses, "
             + String(format: "%.1f s of sound, ", seconds) + "\(last.sentences) sentences cut, level mean \(level(last.samples > 0 ? last.squares / Double(last.samples) : 0)) "
-            + "peak \(level(Double(last.peak) * Double(last.peak)))" + (last.marked > 0 ? ", \(last.own) of \(last.marked) frames marked loud enough to be the wearer's own speech (by loudness)" : "") + (status.map { $0.capturing ? "" : ", the glasses not capturing (\($0.why ?? "not asked"))" } ?? ", no word from the glasses"))
+            + "peak \(level(Double(last.peak) * Double(last.peak)))" + (last.marked > 0 ? ", \(last.own) of \(last.marked) frames marked loud enough to be the wearer's own speech (by loudness)\(pickup)" : "") + (status.map { $0.capturing ? "" : ", the glasses not capturing (\($0.why ?? "not asked"))" } ?? ", no word from the glasses"))
     }
 
     /// Sound can arrive faster than it was spoken. Whoever takes the sentences looks ten times
@@ -328,11 +348,8 @@ final class GlassesEars {
     /// Sends what is waiting, oldest first, a piece of up to a minute at a time. A piece goes
     /// from the phone's disk only when the desktop has answered for it.
     private func sendLate() async {
-        // Without a relay there is no transcript of the day for it to go into: what comes late is let go.
-        if BrainMode.isPhone {
-            for file in store.waiting() { try? FileManager.default.removeItem(at: file.url) }
-            return
-        }
+        // Without a relay `KeptRunner` turns it into text, while the glasses are connected.
+        if BrainMode.isPhone { return }
         guard !sendingLate else { return }
         sendingLate = true
         defer { sendingLate = false }

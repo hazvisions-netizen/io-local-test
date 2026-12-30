@@ -367,6 +367,7 @@ dependencies = [
  "io-local-gpu",
  "io-local-gpu-backend",
  "io-local-layout",
+ "io-local-protocol",
  "io-local-ui",
  "libm",
 ]
@@ -423,13 +424,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "io-local-app-reader"
+name = "io-local-app-prompter"
 version = "0.1.0"
 dependencies = [
  "heapless",
  "io-local-anim",
  "io-local-app-sdk",
- "io-local-icons",
+ "io-local-layout",
  "io-local-protocol",
  "io-local-ui",
  "libm",
@@ -498,7 +499,7 @@ dependencies = [
  "io-local-app-hub",
  "io-local-app-music",
  "io-local-app-nav",
- "io-local-app-reader",
+ "io-local-app-prompter",
  "io-local-app-sdk",
  "io-local-app-settings",
  "io-local-bt",
@@ -549,7 +550,7 @@ dependencies = [
  "io-local-app-hub",
  "io-local-app-music",
  "io-local-app-nav",
- "io-local-app-reader",
+ "io-local-app-prompter",
  "io-local-app-sdk",
  "io-local-app-settings",
  "io-local-boot",
@@ -615,6 +616,7 @@ dependencies = [
  "embassy-time-driver",
  "embassy-time-queue-utils",
  "embedded-hal 1.0.0",
+ "io-local-log-words",
  "io-local-pac",
 ]
 
@@ -643,6 +645,10 @@ version = "0.1.0"
 dependencies = [
  "heapless",
 ]
+
+[[package]]
+name = "io-local-log-words"
+version = "0.1.0"
 
 [[package]]
 name = "io-local-mux"

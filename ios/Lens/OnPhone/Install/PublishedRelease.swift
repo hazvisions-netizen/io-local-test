@@ -35,8 +35,17 @@ struct ReleaseVersion: Comparable, Sendable, Hashable {
     }
 }
 
-/// A release whose signature was good and that this Lens can use. There is no other way to get one.
+/// A release that this Lens can use: from GitHub with a good signature, or the one that came inside this
+/// Lens (`BundledFirmware`). There is no other way to get one.
 struct PublishedRelease: Sendable, Equatable {
+    enum Source: Sendable, Equatable {
+        case github, lens
+
+        /// For the wearer.
+        var words: String { self == .lens ? "Comes with this version of Lens" : "From the release on GitHub" }
+    }
+
+    let source: Source
     let version: ReleaseVersion
     let install: InstallRelease
     /// The checksum in the io-local file's own heading, which the glasses compare.
@@ -64,9 +73,9 @@ struct PublishedRelease: Sendable, Equatable {
     private struct Extra: Decodable {
         struct Payload: Decodable { let crc32: UInt32 }
         let format: Int
-        let min_lens: Int
-        let notes: String
-        let earlier: [String]
+        let min_lens: Int?
+        let notes: String?
+        let earlier: [String]?
         let payload: Payload
     }
 
@@ -78,19 +87,50 @@ struct PublishedRelease: Sendable, Equatable {
             return key.isValidSignature(signature, for: text)
         }
         guard good else { throw Problem.badSignature }
+        try self.init(text, .github, lens: lens, layout: layout)
+    }
+
+    /// Only for `BundledFirmware`, which says why there is no signature.
+    init(bundled text: Data, layout: InstallLayout) throws { try self.init(text, .lens, lens: 1, layout: layout) }
+
+    private init(_ text: Data, _ source: Source, lens: Int, layout: InstallLayout) throws {
         struct Format: Decodable { let format: Int }
         guard let format = try? JSONDecoder().decode(Format.self, from: text) else { throw Problem.unreadable }
         guard format.format == 1 else { throw Problem.newerLens }
         guard let extra = try? JSONDecoder().decode(Extra.self, from: text), let install = try? JSONDecoder().decode(InstallRelease.self, from: text),
               let version = ReleaseVersion(install.version) else { throw Problem.unreadable }
+        // What came with Lens says nothing of these; a release has to.
+        let said = extra.min_lens.flatMap { least in extra.notes.flatMap { notes in extra.earlier.map { (least, notes, $0) } } }
+        guard let (least, notes, before) = said ?? (source == .lens ? (0, "", []) : nil) else { throw Problem.unreadable }
         // A Lens run from Xcode is build 1.
-        guard lens >= extra.min_lens || lens == 1 else { throw Problem.newerLens }
-        let earlier = extra.earlier.compactMap(ReleaseVersion.init)
+        guard lens >= least || lens == 1 else { throw Problem.newerLens }
+        let earlier = before.compactMap(ReleaseVersion.init)
         // The stock file is pinned in Lens as well: a stolen signing key cannot put another in its place.
         guard install.layout == layout.name, install.stock.sha256 == layout.stockSHA256, install.stock.version == StockVersion.supportedName,
               (4096...layout.payloadMost).contains(install.payload.size), (64...layout.muxMost).contains(install.mux.size),
-              earlier.count == extra.earlier.count, earlier.allSatisfy({ $0 < version }) else { throw Problem.unreadable }
-        (self.version, self.install, crc32, notes, self.earlier) = (version, install, extra.payload.crc32, extra.notes, earlier)
+              earlier.count == before.count, earlier.allSatisfy({ $0 < version }) else { throw Problem.unreadable }
+        (self.source, self.version, self.install, crc32, self.notes, self.earlier) = (source, version, install, extra.payload.crc32, notes, earlier)
+    }
+
+    /// Whether `data` is that file of this release: size, hash, and for io-local its own mark and checksum.
+    func holds(_ data: Data, as file: PublishedReleases.File, _ layout: InstallLayout) -> Bool {
+        let wanted = file == .mux ? install.mux : install.payload
+        return data.count == wanted.size && InstallBytes.sha256(data) == wanted.sha256
+            && (file == .mux || (data.prefix(4) == InstallBytes.little(layout.payloadMagic) && data.dropFirst(0x20).prefix(4) == InstallBytes.little(crc32)))
+    }
+
+    /// What "Update the glasses" does with it, for glasses that call themselves `running`.
+    enum Verdict: Equatable { case offer, current, wait, notOurs, ahead(String) }
+
+    func verdict(running: String?) -> Verdict {
+        switch version.standing(on: running) {
+        case .newer: .offer
+        case .current: .current
+        case .unknown: .wait
+        case .notOurs: .notOurs
+        // Never put an older one on without being asked: that is under "Other versions".
+        case .older: .ahead("The glasses run \(running ?? "a newer io-local"), which is newer than the \(source == .lens ? "one that comes with this Lens" : "newest release"). There is nothing to update.")
+        }
     }
 }
 
@@ -143,12 +183,8 @@ struct PublishedReleases: Sendable {
 
     /// One of the project's two files, exactly as the signed description has it.
     func piece(_ file: File, of release: PublishedRelease) async throws -> Data {
-        let wanted = file == .mux ? release.install.mux : release.install.payload
         let data = try await self.file(file, of: release.version)
-        guard data.count == wanted.size, InstallBytes.sha256(data) == wanted.sha256,
-              file == .mux || (data.prefix(4) == InstallBytes.little(layout.payloadMagic) && data.dropFirst(0x20).prefix(4) == InstallBytes.little(release.crc32)) else {
-            throw PublishedRelease.Problem.badPiece(file.rawValue)
-        }
+        guard release.holds(data, as: file, layout) else { throw PublishedRelease.Problem.badPiece(file.rawValue) }
         return data
     }
 

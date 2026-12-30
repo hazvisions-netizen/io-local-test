@@ -6,9 +6,11 @@
 //! the chip one page at a time, and the display's loop keeps the shell's settings in step.
 //!
 //! The chip is reached only through `audio_store::dash_access`: nothing is written in the first
-//! 75 seconds, while an update is running, or before the area has been taken from stock.
+//! 75 seconds, while an update is running, or before the area has been taken from stock. Whether
+//! sound is kept does not matter.
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -36,7 +38,8 @@ struct Shared<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Shared<T> {}
 
 static DESK: Shared<Desk> = Shared(UnsafeCell::new(Desk::new()));
-static LOG: Shared<DashLog> = Shared(UnsafeCell::new(DashLog::new()));
+/// Made when it is first looked for (`FOUND`), as it would otherwise take its room in the flash too.
+static LOG: Shared<MaybeUninit<DashLog>> = Shared(UnsafeCell::new(MaybeUninit::uninit()));
 static FOUND: AtomicBool = AtomicBool::new(false);
 static WORK: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// What the shell's settings last said is home: another number there is the wearer's choice.
@@ -53,18 +56,29 @@ fn now_ms() -> u32 {
     io_local_hal::time::now_ms() as u32
 }
 
-/// The desk with the store in reach. The store is looked for the first time.
+/// The desk with the store in reach.
 fn with_shelf<R>(writing: bool, work: impl FnOnce(&mut Desk, &mut Shelf<'_>) -> R) -> Result<R, &'static str> {
+    with_store(writing, |shelf| with(|desk| work(desk, shelf)))
+}
+
+/// The store, for the dashboards and for the teleprompter's scripts, which lie in it too
+/// (`prompter.rs`). It is looked for the first time.
+pub fn with_store<R>(writing: bool, work: impl FnOnce(&mut Shelf<'_>) -> R) -> Result<R, &'static str> {
     if crate::FAST_OTA_ACTIVE.load(Relaxed) {
         return Err("an update is running");
     }
     crate::audio_store::dash_access(writing, |chip, reserve, scratch| {
         // SAFETY: `dash_access` lets one caller in at a time.
         let log = unsafe { &mut *LOG.0.get() };
-        if !FOUND.swap(true, Relaxed) {
+        let log = if FOUND.swap(true, Relaxed) {
+            // SAFETY: written by the first to come here.
+            unsafe { log.assume_init_mut() }
+        } else {
+            let log = log.write(DashLog::new());
             log.mount(chip, reserve);
-        }
-        with(|desk| work(desk, &mut Shelf { log, chip, reserve, scratch }))
+            log
+        };
+        work(&mut Shelf { log, chip, reserve, scratch })
     })
 }
 
@@ -233,6 +247,17 @@ pub fn frame(layout_us: u32) -> bool {
     made
 }
 
+/// The store could not be reached: when to try again, if that is only for now.
+pub fn again_in_ms(why: &'static str) -> Option<u64> {
+    if why == crate::audio_store::IN_USE {
+        Some(20)
+    } else if io_local_hal::time::now_ms() < 80_000 || io_local_bt::bulk::paused() || crate::FAST_OTA_ACTIVE.load(Relaxed) {
+        Some(1_000)
+    } else {
+        None
+    }
+}
+
 /// The task that stores and fetches. It sleeps until there is something to.
 #[embassy_executor::task]
 pub async fn task() {
@@ -241,22 +266,26 @@ pub async fn task() {
         while with(|desk| desk.waits()) {
             // Fetching only reads, and may be done at any time.
             let writing = with(|desk| desk.writes());
-            match with_shelf(writing, |desk, shelf| desk.work(shelf)) {
+            match with_shelf(writing, |desk, shelf| {
+                let turn = desk.work(shelf);
+                if writing && !desk.waits() && desk.failed() {
+                    log_println!("[DASH] not stored: blocks 996 to 999 did not take it, or hold sound the phone has not taken");
+                }
+                turn
+            }) {
                 Ok(Ok(turn)) => {
                     act(turn);
                     // One page a turn: everything else runs in between.
                     Timer::after(Duration::from_millis(5)).await;
                 }
                 Ok(Err(())) => Timer::after(Duration::from_millis(1_000)).await,
-                Err(why) => {
-                    let soon = io_local_hal::time::now_ms() < 80_000 || io_local_bt::bulk::paused() || crate::FAST_OTA_ACTIVE.load(Relaxed) || why == crate::audio_store::IN_USE;
-                    if soon {
-                        Timer::after(Duration::from_millis(if why == crate::audio_store::IN_USE { 20 } else { 1_000 })).await;
-                    } else {
+                Err(why) => match again_in_ms(why) {
+                    Some(ms) => Timer::after(Duration::from_millis(ms)).await,
+                    None => {
                         log_println!("[DASH] not stored: {}", why);
                         act(with(|desk| desk.cannot()));
                     }
-                }
+                },
             }
         }
     }

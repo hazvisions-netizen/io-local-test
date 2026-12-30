@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+log-codes = ["io-local-hal/log-codes"]
 # Renode automated rollback verification hooks (NEVER enabled in default/release builds!)
 test-short-trial = []
 test-fault = []
@@ -26,11 +27,11 @@ io-local-shell.workspace = true
 io-local-gpu-backend.workspace = true
 io-local-app-hub.workspace = true
 io-local-app-nav.workspace = true
-io-local-app-reader.workspace = true
 io-local-app-music.workspace = true
 io-local-app-settings.workspace = true
 io-local-app-dashboard.workspace = true
 io-local-app-hosted = { workspace = true }
+io-local-app-prompter = { workspace = true }
 io-local-bt.workspace = true
 io-local-imu.workspace = true
 io-local-sensors.workspace = true

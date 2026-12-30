@@ -49,7 +49,7 @@ final class WakePhrase {
     /// Asks the relay what the assistant is called. Without an answer it stays what it was.
     @discardableResult
     func learnName() async -> Bool {
-        guard let relay = Relay.current, let health = await RelayAddress.health(relay.base) else { return false }
+        guard let relay = Relay.current, let health = try? await relay.health() else { return false }
         let name = AssistantName(health)
         name.save()
         if assistant != name { assistant = name }

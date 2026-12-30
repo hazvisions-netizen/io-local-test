@@ -5,7 +5,7 @@ use heapless::{String, Vec};
 use io_local_ui::{RectF, RenderBackend, StereoPainter, TextAlign, luma};
 
 use crate::board::{CARD_BYTES, LIVE_KEEP_S, LiveKind, LiveLine, card_start, joined};
-use crate::{BODY_SIZE, HEADER_Y, RULE_BOTTOM_Y, RULE_TOP_Y, SMALL_SIZE, TEXT_WIDTH, TEXT_X, push_clipped};
+use crate::{BODY_SIZE, HEADER_Y, RULE_BOTTOM_Y, RULE_TOP_Y, SMALL_SIZE, TEXT_WIDTH, TEXT_X, end_with_dots, fits, push_clipped};
 
 /// Rows of text the page has room for when every one is small.
 pub const MAX_ROWS: usize = 8;
@@ -55,31 +55,23 @@ pub fn span_words<const N: usize>(seconds: u32, out: &mut String<N>) {
     };
 }
 
-/// Shorten `out` until it and "..." fit, then add the "...".
-fn end_with_dots(out: &mut String<96>, width: f32, measure: &dyn Fn(&str) -> f32) {
-    while !out.is_empty() && (out.len() + 3 > 96 || measure(out) + measure("...") > width) {
-        out.pop();
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    let _ = out.push_str("...");
-}
-
 /// `text` broken at spaces into rows no wider than `width`.
-fn wrapped(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String<96>, LINE_ROWS> {
+pub(crate) fn wrapped(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String<96>, LINE_ROWS> {
     let mut out = Vec::new();
     let mut current = String::<96>::new();
+    // How wide `current` is.
+    let mut wide = 0.0;
     for word in text.split(' ').filter(|word| !word.is_empty()) {
-        let mut longer = current.clone();
-        if !longer.is_empty() {
-            let _ = longer.push(' ');
-        }
-        let whole = longer.len() + word.len() <= 92;
-        push_clipped(&mut longer, word);
-        if !current.is_empty() && whole && measure(&longer) <= width {
-            current = longer;
-            continue;
+        let len = current.len();
+        if len > 0 && len + 1 + word.len() <= 92 {
+            let _ = current.push(' ');
+            let _ = current.push_str(word);
+            let about = wide + measure(" ") + measure(word);
+            if fits(&current, about, width, measure) {
+                wide = about;
+                continue;
+            }
+            current.truncate(len);
         }
         if !current.is_empty() {
             // `word` belongs on the next row. If there is none, show that the line goes on.
@@ -91,7 +83,10 @@ fn wrapped(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<String<
         }
         push_clipped(&mut current, word);
         // A single word wider than the page is cut to fit.
-        while measure(&current) > width && current.pop().is_some() {}
+        wide = measure(&current);
+        while wide > width && current.pop().is_some() {
+            wide = measure(&current);
+        }
     }
     if !current.is_empty() {
         let _ = out.push(current);

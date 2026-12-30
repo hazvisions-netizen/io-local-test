@@ -1,0 +1,10 @@
+[package]
+name = "recovery-restore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+recovery-choice = { path = "../choice" }
+recovery-package = { path = "../package" }
+recovery-plan = { path = "../plan" }

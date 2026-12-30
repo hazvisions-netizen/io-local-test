@@ -31,6 +31,9 @@ pub const SMALL_CELL_SIZE: usize = 24;
 pub const SMALL_USABLE: usize = SMALL_CELL_SIZE - 1;
 /// Maximum `size_px` routed by default to the small bucket.
 pub const SMALL_MAX_SIZE_PX: u8 = 22;
+/// Up to this size (the teleprompter's) a letter goes into a small cell if it fits one, as nearly all
+/// do; there are ten times as many of those as of the large.
+pub const MIXED_MAX_SIZE_PX: u8 = 28;
 
 /// Cell pitch in pixels for the large glyph bucket (`47×47` usable + 1 px guard band).
 pub const LARGE_CELL_SIZE: usize = 48;
@@ -580,7 +583,7 @@ impl<const W: usize, const H: usize, const SLOTS: usize> GlyphAtlas<W, H, SLOTS>
                         (false, Some(advance_x))
                     } else {
                         resolved_ttf = Some((hdr, advance_x, scale));
-                        let large = size_px > SMALL_MAX_SIZE_PX
+                        let large = size_px > MIXED_MAX_SIZE_PX
                             || est_w > SMALL_USABLE
                             || est_h > SMALL_USABLE;
                         (large, None)

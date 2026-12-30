@@ -30,6 +30,7 @@ impl Rig {
         let sys = shell.system_mut();
         (sys.ble_connected, sys.hour, sys.minute) = (true, 9, 41);
         (sys.month, sys.day, sys.weekday) = (10, 14, 2);
+        sys.agents = true;
         shell.set_home(AppId::Dashboard, &mut apps);
         for (index, todo) in ["Send the drawing\x1f", "Book flights\x1fFri", "Renew the permit\x1f"].iter().enumerate() {
             dashboard::update(dashboard::FIELD_TODO, index as u8, 3, 1, todo.as_bytes());
@@ -155,7 +156,6 @@ fn screens() -> Vec<(&'static str, bool, fn(&mut Rig))> {
         }),
         ("the day", true, |rig| rig.open(MenuTarget::View(DashboardView::Day))),
         ("navigation", false, |rig| rig.open(MenuTarget::App(AppId::Nav))),
-        ("reader", true, |rig| rig.open(MenuTarget::App(AppId::Reader))),
         ("apps", false, |rig| {
             offer(rig);
             rig.open(MenuTarget::App(AppId::Hosted));

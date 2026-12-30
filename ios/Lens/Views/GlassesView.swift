@@ -19,10 +19,12 @@ struct GlassesView: View {
 
     /// The pages reached from here. They are named so the one that is open stays open, with
     /// whatever it is in the middle of, when the phone is folded or unfolded.
-    enum Page: Hashable { case notifications, apps, dashboards, mirror, maintenance }
+    enum Page: Hashable { case notifications, alarms, apps, teleprompter, dashboards, mirror, maintenance }
     @State private var path: [Page] = []
     @State private var hosted = HostedApps.shared
     @State private var dashboards = DashboardLibrary.shared
+    @State private var prompter = Teleprompter.shared
+    @State private var alarms = WakeAlarms.shared
 
     var body: some View {
         FoldSplit {
@@ -35,7 +37,11 @@ struct GlassesView: View {
                         Rule()
                         pick(.notifications, symbol: "bell.badge", title: "Phone notifications", detail: link.notifications.on ? "On" : "Off")
                         Rule()
+                        pick(.alarms, symbol: "alarm", title: "Alarms", detail: alarms.line)
+                        Rule()
                         pick(.apps, symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
+                        Rule()
+                        pick(.teleprompter, symbol: "text.aligncenter", title: "Teleprompter", detail: prompter.line)
                         Rule()
                         pick(.dashboards, symbol: "rectangle.3.group", title: "Dashboards", detail: dashboards.line)
                         Rule()
@@ -60,8 +66,18 @@ struct GlassesView: View {
                             }
                             .buttonStyle(.plain)
                             Rule()
+                            NavigationLink(value: Page.alarms) {
+                                RowLabel(symbol: "alarm", title: "Alarms", detail: alarms.line)
+                            }
+                            .buttonStyle(.plain)
+                            Rule()
                             NavigationLink(value: Page.apps) {
                                 RowLabel(symbol: "square.grid.2x2", title: "Apps", detail: appsLine)
+                            }
+                            .buttonStyle(.plain)
+                            Rule()
+                            NavigationLink(value: Page.teleprompter) {
+                                RowLabel(symbol: "text.aligncenter", title: "Teleprompter", detail: prompter.line)
                             }
                             .buttonStyle(.plain)
                             Rule()
@@ -98,7 +114,9 @@ struct GlassesView: View {
                     Group {
                         switch page {
                         case .notifications: NotificationsView()
+                        case .alarms: AlarmsView()
                         case .apps: HostedAppsView()
+                        case .teleprompter: TeleprompterView()
                         case .dashboards: DashboardCreatorView()
                         case .mirror: MirrorView()
                         case .maintenance: MaintenanceView()
@@ -113,6 +131,17 @@ struct GlassesView: View {
                     guard show else { return }
                     hosted.showPage = false
                     path = [.apps]
+                }
+                .onChange(of: prompter.showPage, initial: true) { _, show in
+                    guard show else { return }
+                    prompter.showPage = false
+                    path = [.teleprompter]
+                }
+                // An alarm's notification was tapped.
+                .onChange(of: alarms.showPage, initial: true) { _, show in
+                    guard show else { return }
+                    alarms.showPage = false
+                    path = [.alarms]
                 }
                 .onChange(of: dashboards.showPage, initial: true) { _, show in
                     guard show else { return }
@@ -200,7 +229,7 @@ struct GlassesView: View {
                 }
             }
             .onChange(of: spoken) { _, now in PhoneMicrophone.spokenLanguage = now }
-            Text(BrainMode.isPhone ? "Pick the language the other person speaks. With \u{201C}both ways\u{201D}, what you then say in English comes back in it. What each language needs is in Settings, This phone. It applies the next time you start Translate on the glasses." : "Any language works the pair out by itself: it learns the other person's language from what they say, or say \"in German\" to name it, and what you then say in English comes back in it. Choose a language only to always translate that one. It applies the next time you start Translate on the glasses.")
+            Text(BrainMode.isPhone ? "Any language learns the other person's language from what they say, or say \"in German\" to name it, and what you then say in English comes back in it. It tells apart only the languages whose speech you got from Apple, in Settings, This phone, and shows nothing until a sentence is finished. Picked by name, a language is quicker. It applies the next time you start Translate on the glasses." : "Any language works the pair out by itself: it learns the other person's language from what they say, or say \"in German\" to name it, and what you then say in English comes back in it. Choose a language only to always translate that one. It applies the next time you start Translate on the glasses.")
                 .font(.footnote).foregroundStyle(Theme.dim).padding(.top, 8)
             Toggle("Show how to say it", isOn: $sayIt)
                 .onChange(of: sayIt) { _, now in TranslateSaid.wanted = now }
@@ -235,7 +264,7 @@ struct GlassesView: View {
 
     private var translatePicker: some View {
         Picker("Always translate", selection: $spoken) {
-            Text(BrainMode.isPhone ? "Pick a language" : "Any language, both ways").tag("auto")
+            Text("Any language, both ways").tag("auto")
             Text("English (captions)").tag("en")
             Text("German").tag("de")
             Text("German and English, both ways").tag("de-en")
@@ -316,6 +345,7 @@ struct GlassesView: View {
             range: 0...60, shown: "\(settings.headUpAngle)\u{b0}",
             low: "arrow.down.right", high: "arrow.up.right", done: apply
         )
+        LookSection(angle: $settings.headUpAngle, apply: apply) { problem = $0 }
         if !link.enabled {
             // Through the desktop nothing is sent until asked.
             Button {
@@ -344,6 +374,7 @@ struct GlassesView: View {
             if link.connected, let current = try? await link.readSettings() { settings = current }
             picture = link.connected ? try? await link.readPicture() : nil
             await link.readOwnSettings()
+            await link.readAlertRules()
             return
         }
         guard let relay = Relay.current else {
@@ -392,7 +423,7 @@ struct GlassesView: View {
 
 /// The Apple Weather mark and the link to its sources, which Apple asks for wherever its weather
 /// is shown. The glasses cannot show a mark or a link, so this stands for their dashboard too.
-private struct WeatherCredit: View {
+struct WeatherCredit: View {
     @Environment(\.colorScheme) private var scheme
     @State private var credit: WeatherAttribution?
 

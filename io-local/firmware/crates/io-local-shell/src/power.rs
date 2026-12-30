@@ -281,7 +281,11 @@ impl GlanceState {
 
         painter.with_layer(left_props, |p_left| {
             let mut time_buf: String<8> = String::new();
-            let _ = write!(time_buf, "{:02}:{:02}", sys.hour, sys.minute);
+            if sys.clock_known {
+                let _ = write!(time_buf, "{:02}:{:02}", sys.hour, sys.minute);
+            } else {
+                let _ = time_buf.push_str("--:--");
+            }
             p_left.draw_text(
                 time_buf.as_str(),
                 18.0,
@@ -294,7 +298,9 @@ impl GlanceState {
 
             let mut date_buf: String<20> = String::new();
             let wd = sys.weekday_zh();
-            if wd.is_empty() {
+            if !sys.clock_known {
+                // No date either.
+            } else if wd.is_empty() {
                 let _ = write!(date_buf, "{:02}/{:02}", sys.month, sys.day);
             } else {
                 let _ = write!(date_buf, "{:02}/{:02} {}", sys.month, sys.day, wd);

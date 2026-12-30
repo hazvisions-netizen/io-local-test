@@ -7,10 +7,13 @@
 //! its place later without a change here.
 //!
 //! The rules, in the order they are applied:
-//! - **Out of the way.** While `paused` (a banner, another page, a route, the first moment after
-//!   the page appears) or while the wearer is walking, the view is home and "ahead" is wherever
-//!   the head points. After a pause the first reading of the head says where that is, so a
-//!   display that was off, with the head turned meanwhile, starts square on home.
+//! - **Out of the way.** While `paused` (a banner, another page, a route) or while the wearer is
+//!   walking, the view is home and "ahead" is wherever the head points. After a pause the first
+//!   reading of the head says where that is, so a display that was off, with the head turned
+//!   meanwhile, starts square on home.
+//! - **The first moment.** For [`START_S`] after that no page comes, but a turn made then counts:
+//!   it is measured from where the head was, and its page comes when the moment is over. Only
+//!   what is left of looking up (pitching more than turning) still takes "ahead" along.
 //! - **Ahead follows the body.** Home sits "ahead". While home is in front and the head is quiet
 //!   ([`QUIET_DPS`]), ahead creeps after the head ([`TRACK_TAU_S`]), so the sensor's drift and a slow turn of the body are taken up
 //!   and never move the view. A turn held short of a side page is taken up the same way.
@@ -61,16 +64,13 @@ pub const RECENTRE_TAU_S: f32 = 0.35;
 pub const RECENTRED_DEG: f32 = 1.5;
 /// A side page looked at this long without moving gives way to home.
 pub const SIDE_HOLD_S: f32 = 6.0;
-/// After the page appears (a wake, a banner gone) nothing moves for this long.
-pub const START_S: f32 = 0.8;
+/// After the page appears (a wake, a banner gone) nothing moves for this long. A turn of the head
+/// begun meanwhile is kept, not thrown away.
+pub const START_S: f32 = 0.5;
 /// The rate is trusted this far ahead, to make up for the time a frame takes.
 pub const LEAD_S: f32 = 0.03;
-/// Walking: the head bobs. Smoothed pitch rate above [`WALK_ON_DPS`] is walking, and it is over
-/// when it has been below [`WALK_OFF_DPS`] for [`WALK_CALM_S`].
-pub const WALK_ON_DPS: f32 = 14.0;
-pub const WALK_OFF_DPS: f32 = 7.0;
-pub const WALK_CALM_S: f32 = 1.5;
-const WALK_TAU_S: f32 = 1.0;
+/// Tilted further than this the turn is no longer made up for more.
+const UPRIGHT_DEG: f32 = 45.0;
 /// A reading older than this says nothing about how fast the head turns now: the sensor only
 /// speaks when the head moves.
 const STALE_S: f32 = 0.12;
@@ -172,13 +172,17 @@ pub fn neighbours(ctx: &Context) -> [Option<Page>; 2] {
     [left, right]
 }
 
+use io_local_app_sdk::tilt::Walk;
 use io_local_ui::motion::Slide;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LookAround {
     /// The yaw that is "ahead", where home sits.
     ahead_deg: f32,
+    /// How far the head has turned about the vertical, from the sensor's yaw.
     yaw_deg: f32,
+    /// The sensor's own yaw at the last reading.
+    last_deg: f32,
     yaw_dps: f32,
     pitch_dps: f32,
     /// Whether a reading has come since the view was last paused, and how long ago the last did.
@@ -200,9 +204,8 @@ pub struct LookAround {
     swing_ago_s: f32,
     frozen_s: f32,
     start_s: f32,
-    bob_dps: f32,
-    walking: bool,
-    calm_s: f32,
+    /// The bob of the head. Pitching steadily one way, as in looking up, is not a bob.
+    walk: Walk,
 }
 
 impl Default for LookAround {
@@ -234,6 +237,7 @@ impl LookAround {
         Self {
             ahead_deg: 0.0,
             yaw_deg: 0.0,
+            last_deg: 0.0,
             yaw_dps: 0.0,
             pitch_dps: 0.0,
             seen: false,
@@ -247,24 +251,28 @@ impl LookAround {
             swing_ago_s: 10.0,
             frozen_s: 0.0,
             start_s: START_S,
-            bob_dps: 0.0,
-            walking: false,
-            calm_s: 0.0,
+            walk: Walk::new(),
         }
     }
 
-    /// A reading of the head: its yaw, and how fast it turns and pitches.
-    pub fn motion(&mut self, yaw_deg: f32, yaw_dps: f32, pitch_dps: f32) {
-        if !yaw_deg.is_finite() || !yaw_dps.is_finite() || !pitch_dps.is_finite() {
+    /// A reading of the head: its yaw and pitch, and how fast it turns and pitches.
+    ///
+    /// The sensor's yaw is about the head's own up. With the head tilted up, as it is after the
+    /// look that woke the display, only the cosine of the tilt of a turn is in it: the rest rolls.
+    pub fn motion(&mut self, yaw_deg: f32, pitch_deg: f32, yaw_dps: f32, pitch_dps: f32) {
+        if !yaw_deg.is_finite() || !pitch_deg.is_finite() || !yaw_dps.is_finite() || !pitch_dps.is_finite() {
             return;
         }
-        if !self.seen {
-            self.ahead_deg = yaw_deg;
+        let whole = 1.0 / libm::cosf(pitch_deg.clamp(-UPRIGHT_DEG, UPRIGHT_DEG).to_radians());
+        if self.seen {
+            self.yaw_deg = wrap(self.yaw_deg + wrap(yaw_deg - self.last_deg) * whole);
+        } else {
+            self.ahead_deg = self.yaw_deg;
         }
+        self.last_deg = yaw_deg;
         self.seen = true;
         self.since_s = 0.0;
-        self.yaw_deg = yaw_deg;
-        self.yaw_dps = yaw_dps;
+        self.yaw_dps = yaw_dps * whole;
         self.pitch_dps = pitch_dps;
     }
 
@@ -295,7 +303,7 @@ impl LookAround {
     }
 
     pub fn walking(&self) -> bool {
-        self.walking
+        self.walk.walking()
     }
 
     /// Nothing is moving and nothing is being timed: the display need not be drawn again until
@@ -309,7 +317,7 @@ impl LookAround {
     pub fn hint(&self, side: i8, sides: Sides) -> bool {
         sides.has(side)
             && self.page == 0
-            && !self.walking
+            && !self.walk.walking()
             && !self.recentring
             && self.start_s <= 0.0
             && self.off_deg() * side as f32 >= HINT_DEG
@@ -351,16 +359,7 @@ impl LookAround {
         let (turning, pitching) = (yaw_dps.abs(), pitch_dps.abs());
 
         // Walking: the head bobs, whichever way it faces.
-        self.bob_dps += (pitching - self.bob_dps) * part(dt, WALK_TAU_S);
-        if self.bob_dps > WALK_ON_DPS {
-            self.walking = true;
-            self.calm_s = 0.0;
-        } else if self.walking {
-            self.calm_s = if self.bob_dps < WALK_OFF_DPS { self.calm_s + dt } else { 0.0 };
-            if self.calm_s >= WALK_CALM_S {
-                self.walking = false;
-            }
-        }
+        self.walk.step(dt, pitch_dps);
 
         if paused {
             // Where the head points when this is over is not known until it next moves (the
@@ -370,13 +369,14 @@ impl LookAround {
         } else if self.start_s > 0.0 {
             self.start_s -= dt;
         }
-        if paused || !self.seen || self.start_s > 0.0 {
+        if paused || !self.seen {
             // Something else has the display: home is there at once, under it.
             self.home();
             self.slide.snap(0.0);
             return;
         }
-        if self.walking {
+        let looking_up = self.start_s > 0.0 && pitching > QUIET_DPS && pitching > NOD_OVER_YAW * turning;
+        if self.walk.walking() || looking_up {
             self.home();
             self.ease(dt);
             return;
@@ -422,7 +422,7 @@ impl LookAround {
             }
             if self.recentring {
                 self.recentring = self.off_deg().abs() > RECENTRED_DEG;
-            } else if open && far > TRIGGER_DEG && turning < SETTLE_DPS {
+            } else if open && self.start_s <= 0.0 && far > TRIGGER_DEG && turning < SETTLE_DPS {
                 self.page = side;
                 self.held_s = 0.0;
             }
@@ -473,7 +473,7 @@ mod tests {
     impl Head {
         fn new() -> Self {
             let mut head = Self { look: LookAround::new(), yaw: 0.0, paused: false, sides: Sides::BOTH, furthest: 0.0 };
-            head.look.motion(0.0, 0.0, 0.0);
+            head.look.motion(0.0, 0.0, 0.0, 0.0);
             // The page has been up a while.
             head.rest(4.0);
             head
@@ -483,7 +483,7 @@ mod tests {
             // To the right is yaw going down.
             self.yaw -= yaw_dps * DT;
             if yaw_dps != 0.0 || pitch_dps != 0.0 {
-                self.look.motion(self.yaw, -yaw_dps, pitch_dps);
+                self.look.motion(self.yaw, 0.0, -yaw_dps, pitch_dps);
             }
             let at = self.look.tick(DT, self.paused, self.sides);
             self.furthest = self.furthest.max(at.abs());
@@ -550,7 +550,7 @@ mod tests {
                     // Uneven steps of up to a quarter of a degree, at up to 15 degrees a second.
                     let step = jitter(n);
                     head.yaw -= step;
-                    head.look.motion(head.yaw, -step / DT, jitter(n + 7) * 20.0);
+                    head.look.motion(head.yaw, 0.0, -step / DT, jitter(n + 7) * 20.0);
                     head.look.tick(DT, false, head.sides);
                 } else {
                     head.frame(0.0, 0.0);
@@ -696,7 +696,7 @@ mod tests {
         // Drift: a degree a second for a minute, which no head would call turning.
         for _ in 0..60 * 60 {
             head.yaw -= 1.0 * DT;
-            head.look.motion(head.yaw, -1.0, 0.0);
+            head.look.motion(head.yaw, 0.0, -1.0, 0.0);
             let at = head.look.tick(DT, false, head.sides);
             head.furthest = head.furthest.max(at.abs());
         }
@@ -778,10 +778,9 @@ mod tests {
         head.paused = false;
         head.turn(20.0, 80.0);
         assert_eq!((head.look.page(), head.look.at()), (0, 0.0));
-        head.rest(START_S);
-        head.turn(20.0, 80.0);
-        head.rest(0.4 + SLIDE_S);
-        assert_eq!(head.look.page(), 1);
+        // The turn made in that moment was meant all the same: its page comes after it.
+        head.rest(START_S + SLIDE_S);
+        assert_eq!((head.look.page(), head.look.at()), (1, 1.0));
     }
 
     #[test]
@@ -826,7 +825,7 @@ mod tests {
         }
         assert_eq!((head.look.page(), head.furthest), (0, 0.0));
         // Standing still again, it works after a moment.
-        head.rest(WALK_CALM_S + 3.0 + START_S);
+        head.rest(io_local_app_sdk::tilt::WALK_CALM_S + 3.0 + START_S);
         assert!(!head.look.walking());
         head.turn(18.0, 80.0);
         head.rest(0.4 + SLIDE_S);
@@ -883,16 +882,16 @@ mod tests {
     #[test]
     fn the_words_at_the_edge_show_when_the_head_starts_that_way() {
         let mut look = LookAround::new();
-        look.motion(0.0, 0.0, 0.0);
+        look.motion(0.0, 0.0, 0.0, 0.0);
         let sides = Sides { left: true, right: false };
         look.tick(START_S + 0.1, false, sides);
         assert!(!look.hint(-1, sides) && !look.hint(1, sides) && look.resting());
         // Three degrees to the left: the hint is back.
-        look.motion(3.0, 5.0, 0.0);
+        look.motion(3.0, 0.0, 5.0, 0.0);
         look.tick(DT, false, sides);
         assert!(look.hint(-1, sides) && !look.hint(1, Sides::BOTH));
         // Not a side with nothing on it, however far.
-        look.motion(-9.0, -5.0, 0.0);
+        look.motion(-9.0, 0.0, -5.0, 0.0);
         look.tick(DT, false, sides);
         assert!(!look.hint(1, sides) && look.hint(1, Sides::BOTH));
     }
@@ -900,16 +899,121 @@ mod tests {
     #[test]
     fn a_long_sleep_of_the_display_and_readings_that_are_not_numbers_do_no_harm() {
         let mut head = Head::new();
-        head.look.motion(f32::NAN, 0.0, 0.0);
-        head.look.motion(0.0, f32::INFINITY, 0.0);
+        head.look.motion(f32::NAN, 0.0, 0.0, 0.0);
+        head.look.motion(0.0, 0.0, f32::INFINITY, 0.0);
         assert_eq!(head.look.tick(3600.0, false, Sides::BOTH), 0.0);
         assert_eq!(head.look.tick(f32::NAN, false, Sides::BOTH), 0.0);
         // Across the place where yaw wraps round.
         head.yaw = -175.0;
-        head.look.motion(head.yaw, 0.0, 0.0);
+        head.look.motion(head.yaw, 0.0, 0.0, 0.0);
         head.rest(3.0);
         head.turn(18.0, 80.0);
         head.rest(0.4 + SLIDE_S);
         assert_eq!(head.look.page(), 1);
+    }
+
+    /// The head itself, tilted and turned about the vertical, and what the sensor makes of it:
+    /// a turn with the head tilted up is partly a roll, and only the rest is in its yaw. Said as
+    /// the glasses say it, only when it has moved a quarter of a degree (less while moving).
+    struct Wearer {
+        look: LookAround,
+        t: f32,
+        yaw: f32,
+        said: (f32, f32),
+        moving_s: f32,
+        opened_s: Option<f32>,
+    }
+
+    /// From 0 to 1 the way a head goes: slow at both ends, 1.9 times the mean speed half way.
+    fn reach(t: f32, from: f32, takes: f32) -> f32 {
+        let x = ((t - from) / takes).clamp(0.0, 1.0);
+        x * x * x * (10.0 - 15.0 * x + 6.0 * x * x)
+    }
+
+    impl Wearer {
+        /// The display has just come on, and holds still for the shell's quarter second.
+        fn woken() -> Self {
+            Self { look: LookAround::new(), t: 0.0, yaw: 0.0, said: (0.0, 0.0), moving_s: 0.0, opened_s: None }
+        }
+
+        /// Until `until`, with the pitch and the turn to the right at each moment as given.
+        fn live(&mut self, until: f32, pitch: impl Fn(f32) -> f32, turn: impl Fn(f32) -> f32) {
+            while self.t < until {
+                let (before, now) = (self.t, self.t + DT);
+                let up = pitch(now);
+                let yaw_dps = -(turn(now) - turn(before)) / DT * up.to_radians().cos();
+                let pitch_dps = (up - pitch(before)) / DT;
+                self.yaw += yaw_dps * DT;
+                self.moving_s -= DT;
+                let least = if self.moving_s > 0.0 { 0.08 } else { 0.25 };
+                if (self.yaw - self.said.0).abs() >= least || (up - self.said.1).abs() >= least {
+                    self.said = (self.yaw, up);
+                    self.moving_s = 0.35;
+                    self.look.motion(self.yaw, up, yaw_dps, pitch_dps);
+                }
+                self.look.tick(DT, now < 0.24, Sides::BOTH);
+                if self.look.page() != 0 && self.opened_s.is_none() {
+                    self.opened_s = Some(now);
+                }
+                self.t = now;
+            }
+        }
+    }
+
+    #[test]
+    fn a_gentle_turn_after_looking_up_opens_the_page_whenever_it_is_begun() {
+        // The last ten degrees of looking up, then a tremble; the turn from 0.3 s to 2 s on.
+        let up = |t: f32| 18.0 + 12.0 * reach(t, -0.3, 0.6) + 0.3 * (t * 9.0).sin();
+        for (deg, takes) in [(20.0, 0.6), (15.0, 0.5), (15.0, 0.8), (25.0, 0.4), (-20.0, 0.6)] {
+            for n in 0..18 {
+                let from = 0.3 + n as f32 * 0.1;
+                let mut head = Wearer::woken();
+                head.live(from + takes + 1.0, up, |t| deg * reach(t, from, takes));
+                let opened = head.opened_s.unwrap_or_else(|| panic!("{deg} in {takes} s, from {from}: nothing"));
+                assert_eq!(head.look.page() as f32, f32::signum(deg));
+                assert!(opened < (from + takes).max(0.24 + START_S) + 0.1, "{deg} in {takes}, from {from}: {opened}");
+            }
+        }
+    }
+
+    #[test]
+    fn looking_up_with_the_display_already_on_does_not_pass_for_walking() {
+        let up = |t: f32| 35.0 * reach(t, 2.0, 0.6);
+        for from in [2.4, 2.7, 3.0, 3.5] {
+            let mut head = Wearer::woken();
+            head.live(from + 1.5, up, |t| 20.0 * reach(t, from, 0.6));
+            assert!(!head.look.walking());
+            assert_eq!(head.look.page(), 1, "from {from}");
+        }
+    }
+
+    #[test]
+    fn what_looking_up_does_to_the_yaw_is_not_a_turn() {
+        // The head comes up askew: twelve degrees round on the way, less than it pitches.
+        let mut head = Wearer::woken();
+        head.live(3.0, |t| 45.0 * reach(t, 0.0, 0.7), |t| 12.0 * reach(t, 0.0, 0.7));
+        assert_eq!(head.opened_s, None);
+    }
+
+    #[test]
+    fn a_drift_a_nod_and_the_sway_of_walking_open_nothing_after_a_wake() {
+        let level = |_: f32| 25.0;
+        // The body coming round at six degrees a second, from the first moment on.
+        let mut head = Wearer::woken();
+        head.live(10.0, level, |t| 6.0 * t);
+        assert_eq!(head.opened_s, None);
+        // Nods, at once and later, a little askew.
+        for from in [0.3, 0.6, 1.5] {
+            let nod = move |t: f32| reach(t, from, 0.25) - reach(t, from + 0.25, 0.3);
+            let mut head = Wearer::woken();
+            head.live(4.0, |t| 25.0 - 20.0 * nod(t), |t| 5.0 * nod(t));
+            assert_eq!(head.opened_s, None, "from {from}");
+        }
+        // Walking: two steps a second, and the head swaying five degrees each way.
+        let step = core::f32::consts::TAU;
+        let mut head = Wearer::woken();
+        head.live(20.0, |t| 25.0 + 3.0 * (2.0 * step * t).sin(), |t| 5.0 * (step * t).sin());
+        assert!(head.look.walking());
+        assert_eq!(head.opened_s, None);
     }
 }

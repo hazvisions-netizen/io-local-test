@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { lengthSaid, timerSaid } from "../timers.mjs";
+import { alarmSaid, lengthSaid, timerSaid } from "../timers.mjs";
 
 const seconds = (said) => timerSaid(said)?.timer?.seconds;
 const label = (said) => timerSaid(said)?.timer?.label;
@@ -80,4 +80,28 @@ test("talk about timers, and things to keep, are not timers", () => {
     "remind me to set a timer", "remind me in ten minutes to call Sam", "what did Dana say about the timer for ten minutes",
     "is ten minutes long enough for pasta", "set a reminder for ten minutes", "", null,
   ]) assert.equal(timerSaid(said), null, String(said));
+});
+
+test("an alarm asked for is told apart from a timer, and goes to the phone the same way", () => {
+  // A Tuesday, five past nine in the evening.
+  const now = new Date(2026, 11, 29, 21, 5).getTime();
+  const alarm = (said) => alarmSaid(said, now)?.timer?.alarm;
+  assert.deepEqual(alarm("Hey, set an alarm for seven."), { minute: 420, days: 0, date: "2026-12-30", label: "" });
+  assert.deepEqual(alarm("wake me up at half past six on weekdays"), { minute: 390, days: 31, date: "", label: "" });
+  assert.deepEqual(alarm("cancel my 7 AM alarm"), { cancel: true, all: false, minutes: [420], label: "" });
+  assert.deepEqual(alarm("snooze"), { snooze: true });
+  assert.equal(alarmSaid("set an alarm for seven", now).answer, "Alarm set for 7:00 AM tomorrow.");
+  // Neither takes what is meant for the other, and a question is for neither.
+  for (const said of ["set a timer for ten minutes", "cancel the timer", "what time is it", "did the alarm go off", "", undefined]) assert.equal(alarmSaid(said, now), null, String(said));
+  for (const said of ["set an alarm for seven", "wake me up in twenty minutes", "snooze the alarm"]) assert.equal(timerSaid(said), null, said);
+  // Whatever hour is said, at whatever time, it is the next time the clocks show it.
+  for (let at = 0; at < 24; at++) {
+    for (let hour = 1; hour <= 12; hour++) {
+      const from = new Date(2026, 11, 29, at, 30);
+      const { minute, date } = alarmSaid(`set an alarm for ${hour}`, from.getTime()).timer.alarm;
+      const [year, month, day] = date.split("-").map(Number);
+      const ahead = (new Date(year, month - 1, day, Math.floor(minute / 60), minute % 60) - from) / 3600000;
+      assert.ok(minute % 720 === (hour % 12) * 60 && ahead > 0 && ahead <= 12, `${hour} at ${at}:30`);
+    }
+  }
 });

@@ -224,7 +224,7 @@ pub fn boot_guard() -> TrialState {
         CACHED_STATE_OR_ATTEMPTS.store(attempts, Ordering::Release);
         GUARD_INITIALIZED.store(true, Ordering::Release);
 
-        io_local_hal::log_println!(
+        io_local_hal::log_plain!(
             "[BOOT] guard: OTAV/PEND trial active (attempts={}, default_limit={}s)",
             attempts,
             DEFAULT_TRIAL_DURATION_MS / 1_000
@@ -235,7 +235,7 @@ pub fn boot_guard() -> TrialState {
         CACHED_STATE_OR_ATTEMPTS.store(1, Ordering::Release);
         GUARD_INITIALIZED.store(true, Ordering::Release);
 
-        io_local_hal::log_println!(
+        io_local_hal::log_plain!(
             "[BOOT] guard: MUX-1.0.8.22 one-shot trial active (latch=CONSUMED, default_limit={}s)",
             DEFAULT_TRIAL_DURATION_MS / 1_000
         );
@@ -245,7 +245,7 @@ pub fn boot_guard() -> TrialState {
         CACHED_STATE_OR_ATTEMPTS.store(raw_state, Ordering::Release);
         GUARD_INITIALIZED.store(true, Ordering::Release);
 
-        io_local_hal::log_println!(
+        io_local_hal::log_plain!(
             "[BOOT] guard: SIM_NO_OTAV (magic=0x{:08X} state=0x{:08X} attempts=0x{:08X})",
             magic,
             raw_state,
@@ -298,7 +298,7 @@ pub fn end_trial_and_rollback_with(tag: u32, detail: u32) -> ! {
         crate::spend_boot_latch();
         crate::record_flight_slot(0x100, BOOT_REASON_TRIAL_END, stage, tag, detail);
     }
-    io_local_hal::log_println!("[BOOT] trial ended -> rolling back");
+    io_local_hal::log_plain!("[BOOT] trial ended -> rolling back");
     display_emergency_off();
     soc_reset(false)
 }

@@ -1,15 +1,17 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// "Drive with Lens" in the share sheet of Apple Maps, Google Maps and anything else that shares a
-/// place. It reads the place that was shared, hands it to Lens and closes: Lens starts the drive.
+/// "Send to Lens" in the share sheet of Apple Maps, Google Maps and anything else that shares a
+/// place or a text. It reads what was shared, hands it to Lens and closes: Lens starts the drive, or
+/// with a longer text opens a new script for the teleprompter (`SharedScript`).
 /// Nothing is kept or sent anywhere from here.
 final class ShareViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         Task { @MainActor in
             let shared = await read()
-            if let link = SharedPlace.link(url: shared.url, text: shared.text) { open(link) }
+            let script = SharedScript.read(url: shared.url, text: shared.text)?.link
+            if let link = script ?? SharedPlace.link(url: shared.url, text: shared.text) { open(link) }
             extensionContext?.completeRequest(returningItems: nil)
         }
     }
@@ -26,7 +28,8 @@ final class ShareViewController: UIViewController {
                 }
                 if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                    let words = try? await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
-                    text = text.map { $0 + "\n" + words } ?? words
+                    // Many apps give the same words twice.
+                    text = text.map { $0.contains(words) ? $0 : words.contains($0) ? words : $0 + "\n" + words } ?? words
                 }
             }
         }

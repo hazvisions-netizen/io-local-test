@@ -109,7 +109,7 @@ function reply(body) {
   let text = "NONE";
   if (system.includes("You write up meetings")) {
     asked.push("write-up");
-    text = "# Planning the spring launch\n\n## Summary\nThe launch was planned.";
+    text = JSON.stringify({ title: "Planning the spring launch", point: [{ text: "The launch was planned.", lines: [1] }], summary: [], decisions: [], tasks: [], questions: [] });
   } else if (system.includes("list what the wearer")) {
     asked.push("to-dos");
     text = "{\"todos\": []}";
@@ -323,4 +323,53 @@ test("a conversation that arrived late is written up, and written up again when 
   const written = (await get("/api/meetings")).meetings.filter((m) => m.kind !== "ambient" && m.hasSummary);
   assert.equal(written.length, 1);
   assert.ok(!/launch dates/.test(output));
+});
+
+test("a sentence the phone sends again because no answer came is in the day once", async () => {
+  const now = await json("/api/meetings", { kind: "ambient" });
+  const clip = "0F2C7E1A-clip-1";
+  const at = encodeURIComponent(new Date().toISOString());
+  toHear.push("Said once, sent twice.");
+  const cards = fetch(`${base}/api/proactive?meeting=${now.id}&at=${at}&clip=${clip}`, { method: "POST", headers: { "content-type": "audio/wav" }, body: tone() });
+  // The second comes while the first is still being worked on.
+  const again = fetch(`${base}/api/meetings/${now.id}/audio?at=${at}&late=1&clip=${clip}`, { method: "POST", headers: { "content-type": "audio/wav" }, body: tone() });
+  assert.equal((await cards).status, 200);
+  const answer = await (await again).json();
+  assert.deepEqual([answer.text, answer.late, answer.session], ["Said once, sent twice.", true, now.id]);
+  const third = await piece(now.id, "Never asked for.", `?at=${at}&late=1&clip=${clip}`);
+  assert.equal(third.body.text, "Said once, sent twice.");
+  assert.equal(toHear.pop(), "Never asked for.");
+  assert.deepEqual((await get(`/api/meetings/${now.id}`)).segments.map((line) => line.text), ["Said once, sent twice."]);
+});
+
+test("a meeting whose last piece came long after it can be ended at the time it did", async () => {
+  const meeting = await json("/api/meetings", { title: "Kept on the phone" });
+  const when = ago(90);
+  await piece(meeting.id, "The last words.", `?seq=4&notes=0&at=${encodeURIComponent(when)}&clip=${meeting.id}-4`);
+  const ended = await json(`/api/meetings/${meeting.id}/finish?at=${encodeURIComponent(when)}`, {});
+  assert.equal(ended.ended, new Date(when).toISOString());
+  assert.equal(ended.segments[0].at, new Date(when).toISOString());
+  assert.ok(ended.summary);
+});
+
+test("packed sound is weighed for television by what it holds, as a sentence and as a late piece", async () => {
+  // 32 blocks of 505 samples: a second of a loud buzz, in a quarter of the bytes.
+  const blocks = Buffer.alloc(32 * 256, 0x37);
+  for (let at = 0; at < blocks.length; at += 256) blocks.writeUInt32LE(60 << 16, at);
+  const head = Buffer.alloc(60);
+  head.write("RIFF", 0); head.writeUInt32LE(52 + blocks.length, 4); head.write("WAVEfmt ", 8);
+  head.writeUInt32LE(20, 16); head.writeUInt16LE(0x11, 20); head.writeUInt16LE(1, 22); head.writeUInt32LE(16000, 24); head.writeUInt32LE(8110, 28);
+  head.writeUInt16LE(256, 32); head.writeUInt16LE(4, 34); head.writeUInt16LE(2, 36); head.writeUInt16LE(505, 38);
+  head.write("fact", 40); head.writeUInt32LE(4, 44); head.writeUInt32LE(16160, 48); head.write("data", 52); head.writeUInt32LE(blocks.length, 56);
+  const body = Buffer.concat([head, blocks]);
+  const now = await json("/api/meetings", { kind: "ambient" });
+  const at = (ms) => encodeURIComponent(new Date(Date.now() + ms).toISOString());
+  for (const [words, where] of [["One by the cards.", `/api/proactive?meeting=${now.id}&at=${at(0)}&clip=packed-one&sound=90.10.0`],
+    ["One that waited.", `/api/meetings/${now.id}/audio?at=${at(1)}&late=1&clip=packed-two&sound=90.10.0`]]) {
+    toHear.push(words);
+    assert.equal((await fetch(base + where, { method: "POST", headers: { "content-type": "audio/wav" }, body })).status, 200);
+  }
+  const { segments } = await get(`/api/meetings/${now.id}`);
+  assert.deepEqual(segments.map((line) => [line.text, line.clip, line.sound.s, line.sound.under]), [["One by the cards.", "packed-one", 1, 0.1], ["One that waited.", "packed-two", 1, 0.1]]);
+  assert.ok(segments.every((line) => Number.isFinite(line.sound.db) && line.sound.db === segments[0].sound.db));
 });

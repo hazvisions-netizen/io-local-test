@@ -223,7 +223,7 @@ impl<'a> Facts<'a> {
     pub fn number(&self, field: u8) -> Option<i32> {
         let phone = self.linked();
         Some(match field {
-            field::TIME => self.now as i32,
+            field::TIME if self.sys.clock_known => self.now as i32,
             field::NEXT_START => self.next?.start as i32,
             field::NEXT_IN_MIN => self.wait()? as i32,
             field::NEXT_LEAVE => self.next?.leave? as i32,
@@ -252,11 +252,15 @@ impl<'a> Facts<'a> {
         let before = out.len();
         let nav = |part: usize| self.board.nav().split('\u{1f}').nth(part).unwrap_or("");
         match field {
-            field::TIME | field::NEXT_START | field::NEXT_LEAVE | field::THEN_START | field::SUNSET => {
+            field::TIME => home::clock_now(self.sys, out),
+            field::NEXT_START | field::NEXT_LEAVE | field::THEN_START | field::SUNSET => {
                 let Some(minute) = self.number(field) else { return false };
                 home::clock_words(minute as u16, false, out);
             }
             field::DATE => {
+                if !self.sys.clock_known {
+                    return false;
+                }
                 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
                 let month = MONTHS.get(self.sys.month.wrapping_sub(1) as usize).copied().unwrap_or("");
                 let _ = write!(out, "{} {} {}", self.sys.weekday_zh(), self.sys.day, month);

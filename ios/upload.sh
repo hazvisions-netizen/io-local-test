@@ -6,6 +6,9 @@
 # file on the Mac, from its home folder unless the path starts with a slash (default:
 # Developer/lens/ExportOptions.plist, which is ios/ExportOptions.plist here). Set both in local.env.
 #
+# Both builds bring the io-local that io-local/build-candidate.sh made last (bundle-firmware.sh). With no
+# such build, or one that did not pass its audit, nothing is uploaded.
+#
 # LENS_PUBLIC=1 makes the build for the public link, which Apple reviews: without the share extension
 # (project-public.yml), and stopped if the call it uses is anywhere in the app.
 set -euo pipefail
@@ -13,8 +16,10 @@ cd "$(dirname "$0")"
 [ -f ../local.env ] && . ../local.env
 MAC="${LENS_MAC_HOST:-mac}"
 OPTIONS="${LENS_EXPORT_OPTIONS:-Developer/lens/ExportOptions.plist}"
+./bundle-firmware.sh
+PAYLOAD=$(sha256sum Lens/Resources/Firmware/io-local-payload.bin | cut -d" " -f1)
 rsync -a --delete --exclude build --exclude DerivedData --exclude '*.xcodeproj' ./ "$MAC":Developer/lens/
-ssh -o BatchMode=yes "$MAC" "OPTIONS=$(printf %q "$OPTIONS") PUBLIC=$(printf %q "${LENS_PUBLIC:-}")"' ; set -e
+ssh -o BatchMode=yes "$MAC" "OPTIONS=$(printf %q "$OPTIONS") PUBLIC=$(printf %q "${LENS_PUBLIC:-}") PAYLOAD=$PAYLOAD"' ; set -e
 case "$OPTIONS" in /*) ;; *) OPTIONS="$HOME/$OPTIONS" ;; esac
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer LANG=en_US.UTF-8 PATH=/opt/homebrew/bin:$PATH
 SPEC=project.yml; [ "$PUBLIC" != 1 ] || SPEC=project-public.yml
@@ -23,6 +28,7 @@ B=$(date +%Y%m%d%H%M); echo "build $B"
 xcodebuild -project Lens.xcodeproj -scheme Lens -configuration Release -destination generic/platform=iOS \
   -archivePath /tmp/tf-lens.xcarchive -derivedDataPath /tmp/tf-dd-lens CURRENT_PROJECT_VERSION=$B CODE_SIGNING_ALLOWED=NO archive \
   > /tmp/tf-lens-archive.log 2>&1 || { grep -E "error:" /tmp/tf-lens-archive.log | head -8; exit 1; }
+[ "$(shasum -a 256 < /tmp/tf-lens.xcarchive/Products/Applications/Lens.app/io-local-payload.bin | cut -d" " -f1)" = "$PAYLOAD" ] || { echo "error: the app does not hold the io-local it was given"; exit 1; }
 # An unsigned archive carries no entitlements and export keeps only what the binary has, so add them here.
 if [ "$PUBLIC" = 1 ]; then
   [ ! -e /tmp/tf-lens.xcarchive/Products/Applications/Lens.app/PlugIns ] || { echo "error: the share extension is in the public build"; exit 1; }

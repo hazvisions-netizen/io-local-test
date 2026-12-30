@@ -1,4 +1,3 @@
-import EventKit
 import Foundation
 import Speech
 
@@ -9,6 +8,10 @@ final class PhoneBrain: LensBrain {
 
     let setup: PhoneSetup
     let mind: PhoneMind
+    /// When live sound is being turned into text, which kept sound waits for.
+    let live: LiveTurn
+    /// Looks back over the text kept on this phone.
+    let memory: PhoneMemory
 
     private init() {
         OnPhoneLog.write { LinkJournal.note($0) }
@@ -23,14 +26,17 @@ final class PhoneBrain: LensBrain {
             setup.kept = setup.kept
         }
         self.setup = setup
+        let live = LiveTurn()
+        self.live = live
+        let memory = PhoneMemory(text: { try await KeptRunner.shared.text() }, ai: { setup.ai() }, keeps: { setup.kept.keepsText == true },
+                                 phrase: { setup.mind(phrase: AssistantName.typedPhrase()).phrase }, told: { await MemoryDesk.shared.add($0) })
+        self.memory = memory
         mind = PhoneMind(.init(
-            recogniser: { language in
-                try Self.allowed()
-                return try await OnPhoneSpeech.recogniser(for: language)
-            },
+            recogniser: { try await Self.recogniser($0) },
             ai: { setup.ai() }, translation: PhoneTranslation(),
             settings: { setup.mind(phrase: AssistantName.typedPhrase()) },
-            day: { await DashboardFeed.shared.phoneDay() }
+            day: { await DashboardFeed.shared.phoneDay() }, languages: { await OnPhoneSpeech.languages() }, live: live, media: { await MediaHere.isMedia($0, $1) },
+            past: { try await memory.reply($0, $1) }
         ))
     }
 
@@ -53,6 +59,11 @@ final class PhoneBrain: LensBrain {
         }
     }
 
+    static func recogniser(_ language: String) async throws -> any Recogniser {
+        try allowed()
+        return try await OnPhoneSpeech.recogniser(for: language)
+    }
+
     private static func allowed() throws {
         switch speechAllowed {
         case .authorized: return
@@ -60,6 +71,9 @@ final class PhoneBrain: LensBrain {
         default: throw AIError(kind: .settings, message: "Speech recognition is off for Lens. Allow it in the phone's Settings > Privacy & Security > Speech Recognition.")
         }
     }
+
+    /// Why Translate cannot find out by itself which language is spoken, or nil when it can.
+    static func noTongue() async -> String? { AnyTongue.heard(await OnPhoneSpeech.languages()).isEmpty ? PhoneMind.pickLanguage : nil }
 
     // MARK: What the relay does otherwise
 
@@ -81,13 +95,22 @@ final class PhoneBrain: LensBrain {
         if let item = made["captured"] {
             guard await add([item]) else { return Self.notAdded }
         }
+        if let mark = made["mark"], !(await keep(mark)) { return Self.notMarked }
         if let timer = made["timer"], let instead = await Timers.shared.take(try Self.read(timer)) { return instead }
         return made["answer"]?.string ?? ""
     }
 
     func proactive(_ audio: Data, meeting: String?, known: Bool, own: String?) async throws -> Relay.Proactive {
         do {
-            return try Self.read(try await mind.heard(Self.sentence(audio)))
+            var sentence = Self.sentence(audio)
+            // It has just ended.
+            sentence.began -= Double(sentence.samples.count) / Double(SilenceGate.rate)
+            sentence.own = MediaLine.marks(own)
+            let made = try await mind.heard(sentence)
+            if let line = setup.kept.line(made, at: sentence.began, sound: MediaHere.ear.line(at: sentence.began), own: PhoneMind.isOwn(own)) {
+                await KeptRunner.shared.add(line)
+            }
+            return try Self.read(made)
         } catch let error where !RelayCall.calledOff(error) {
             throw RelayError.server(400, error.localizedDescription)
         }
@@ -97,11 +120,20 @@ final class PhoneBrain: LensBrain {
     func proactiveLater(_ id: String) async throws -> Relay.Proactive {
         var made = (await mind.rest(id)).object ?? [:]
         if let items = made.removeValue(forKey: "reminders")?.array, !(await add(items)), made["pushes"] != nil { made["pushes"] = [.string(Self.notAdded)] }
+        if let mark = made.removeValue(forKey: "mark"), !(await keep(mark)) { made["pushes"] = [.string(Self.notMarked)] }
         return try Self.read(.object(made))
     }
 
+    private static let notMarked = "Not marked: this phone could not keep it."
+
+    /// A moment marked by voice, onto this phone's own list.
+    private func keep(_ mark: JSONValue) async -> Bool {
+        let at = mark["at"]?.string.flatMap(PhoneDay.date) ?? Date(), note = mark["note"]?.string ?? ""
+        return await MainActor.run { (try? MomentsRunner.shared.said(at: at, note: note)) != nil }
+    }
+
     func translate(_ audio: Data, from: String, partial: Bool, say: Bool, session: String?, own: String?) async throws -> Relay.Translation {
-        try Self.read(try await mind.translate(Self.sentence(audio), .init(from: from, partial: partial, say: say), own: own))
+        try Self.read(try await mind.translate(Self.sentence(audio), .init(from: from, partial: partial, say: say, session: session ?? ""), own: own))
     }
 
     func vocabulary() async throws -> [String] { setup.kept.terms ?? [] }
@@ -111,9 +143,12 @@ final class PhoneBrain: LensBrain {
         return setup.kept.terms ?? []
     }
 
-    func glance() async throws -> GlanceFeed { try Self.read(await mind.glance()) }
+    func glance() async throws -> GlanceFeed {
+        let day = await mind.glance().object ?? [:]
+        return try Self.read(.object(day.merging(await PhoneMeetings.shared.glance()) { $1 }))
+    }
     func agents() async throws -> [AgentInfo] { [] }
-    func recent() async throws -> [RecentMeeting] { [] }
+    func recent() async throws -> [RecentMeeting] { await PhoneMeetings.shared.recent() }
 
     // MARK: Reminders
 
@@ -125,53 +160,11 @@ final class PhoneBrain: LensBrain {
             guard let one: ReminderItem = try? Self.read(item) else { continue }
             if !(await RemindersBridge.shared.add(one)) { all = false }
         }
-        await PhoneReminders.shared.changed()
         return all
     }
 
     func todoDone(_ title: String) async throws {
-        guard await PhoneReminders.shared.done(title) else { throw AIError(kind: .request, message: "That is not in Reminders any more.") }
-    }
-}
-
-/// Apple Reminders as the dashboard needs them, looked up at most once a minute: the glasses' page is made afresh far more often.
-@MainActor
-final class PhoneReminders {
-    static let shared = PhoneReminders()
-    private let store = EKEventStore()
-    private var kept: (items: [ReminderItem], at: Date)?
-
-    func changed() { kept = nil }
-
-    /// Nobody is asked for leave here: a page being drawn is no moment for that.
-    func open() async -> [ReminderItem] {
-        guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess else { return [] }
-        if let kept, Date().timeIntervalSince(kept.at) < 60 { return kept.items }
-        let items = await RemindersBridge.shared.upcoming()
-        kept = (items, Date())
-        return items
-    }
-
-    /// Ticks off the first open one of that name.
-    func done(_ title: String) async -> Bool {
-        guard EKEventStore.authorizationStatus(for: .reminder) == .fullAccess, let id = await Self.find(title),
-              let reminder = store.calendarItem(withIdentifier: id) as? EKReminder else { return false }
-        reminder.isCompleted = true
-        changed()
-        return (try? store.save(reminder, commit: true)) != nil
-    }
-
-    /// Reminders answers on a thread of its own, so nothing in here may belong to the main actor (see `RemindersBridge.fetch`).
-    private nonisolated static func find(_ title: String) async -> String? {
-        let store = EKEventStore()
-        let open = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
-        return await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
-            store.fetchReminders(matching: open) { @Sendable found in
-                let same = (found ?? []).filter { $0.title == title }
-                let due = { (one: EKReminder) in one.dueDateComponents.flatMap { Calendar.current.date(from: $0) } ?? .distantFuture }
-                done.resume(returning: same.min { due($0) < due($1) }?.calendarItemIdentifier)
-            }
-        }
+        try await DayKeeper.shared.done(title: title)
     }
 }
 
@@ -188,7 +181,8 @@ extension DashboardFeed {
             guard let start = date(event.start), let end = date(event.end) else { return nil }
             return .init(title: event.title, start: start, end: end, allDay: event.allDay, travelMinutes: event.travelMinutes)
         }
-        day.reminders = await PhoneReminders.shared.open().map { ["title": .string($0.title), "due": $0.due.map(JSONValue.string) ?? .null] }
+        // Nobody is asked for leave here: a page being drawn is no moment for that.
+        day.reminders = await (DayKeeper.shared.remindersOn ? DayKeeper.shared.upcoming() : []).map { ["title": .string($0.title), "due": $0.due.map(JSONValue.string) ?? .null] }
         return day
     }
 }

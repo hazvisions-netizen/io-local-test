@@ -23,6 +23,7 @@ enum NotifyApps {
         App(id: "com.google.Gmail", name: "Gmail"),
         App(id: "com.apple.mobilecal", name: "Calendar"),
         App(id: "com.apple.reminders", name: "Reminders"),
+        App(id: "com.apple.mobiletimer", name: "Clock"),
         App(id: "com.tinyspeck.chatlyio", name: "Slack"),
         App(id: "net.whatsapp.WhatsApp", name: "WhatsApp"),
         App(id: "org.whispersystems.signal", name: "Signal"),

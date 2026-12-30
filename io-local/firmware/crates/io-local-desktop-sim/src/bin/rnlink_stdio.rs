@@ -13,9 +13,11 @@
 //! - `F <n>`    read dashboard text field `n`
 //! - `B`        power-cycle: drop the BLE session and re-read the package store from flash
 //! - `I <what>` the wearer does something: `open` (start the dashboard from the home screen),
-//!   `up`, `down`, `press`, `tap`, `double`, `long` (press), `shake`, `wake`, or `apps` (the menu's
-//!   list of hosted apps)
+//!   `up`, `down`, `press`, `tap`, `double`, `long` (press), `shake`, `wake`, `fold`, `unfold`, or
+//!   `apps` (the menu's list of hosted apps), or `prompter` (the teleprompter)
 //! - `T <ms>`   let that much time pass (timers count down only by this)
+//! - `A <new|changed|gone> <number> <category> <app>|<title>|<message>|<yes button>|<no button>`
+//!   a notification on the phone; replies with `A` and the banner that shows
 //! - `C <0|1>`  the phone link goes down or comes up
 //! - `S`        read the words on the lens: the open app and view, then top line, body, bottom line
 //! - `V <name>` save a picture of the lens as `$IO_LOCAL_SIM_SHOTS/<name>.png`, if that is set
@@ -23,6 +25,8 @@
 //!   `fine` (none of them), and always the picture the glasses show now, two pixels to a byte
 //! - `O <0|1>`  the microphone's sound is made again: `1` as Opus, which glasses with an older
 //!   build could be asked for; `0` as ADPCM, which is all the glasses make now
+//! - `K <0|1>`  the glasses have just started, or are updating (`1`): nothing may be written to
+//!   their storage, so an "I have it" from the phone is refused; `0`: it may again
 //!
 //! Replies: `N <hex>` per notification, `P <hex>`, `F <hex>`, `S <hex of UTF-8 lines>`, then `.`
 //! when the command is done.
@@ -30,43 +34,13 @@
 use std::io::{self, BufRead, Write};
 
 use heapless::String;
-use io_local_bt::app_store::{
-    APP_SLOT_SIZE, APP_STORE_SIZE, DashboardApp, DashboardAppRuntime, PackageError, PackageFlash,
-};
 use io_local_bt::link_service::MAX_LINK_REPLY_BYTES;
 use io_local_bt::rnlink::{self, Business, FrameDecoder};
 use io_local_bt::{BleAppEvent, DiagProvider, LinkService};
 use io_local_desktop_sim::IoLocalAppSet;
+use io_local_protocol::alarms::AlarmsMessage;
 use io_local_protocol::system::SystemMessage;
 use io_local_shell::{IoLocalShell, ShellInput, ShellOutbound};
-
-struct MemoryNor(Vec<u8>);
-
-impl PackageFlash for MemoryNor {
-    fn read(&self, offset: u32, out: &mut [u8]) -> Result<(), PackageError> {
-        let start = offset as usize;
-        let source = self.0.get(start..start + out.len()).ok_or(PackageError::Storage)?;
-        out.copy_from_slice(source);
-        Ok(())
-    }
-
-    fn erase_slot(&mut self, slot: u8) -> Result<(), PackageError> {
-        let start = slot as usize * APP_SLOT_SIZE;
-        self.0.get_mut(start..start + APP_SLOT_SIZE).ok_or(PackageError::Storage)?.fill(0xFF);
-        Ok(())
-    }
-
-    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), PackageError> {
-        let start = offset as usize;
-        let target = self.0.get_mut(start..start + data.len()).ok_or(PackageError::Storage)?;
-        // NOR programming can only clear bits. Writing over unerased flash corrupts the data,
-        // which the store must then catch by hash.
-        for (old, new) in target.iter_mut().zip(data) {
-            *old &= *new;
-        }
-        Ok(())
-    }
-}
 
 /// Pretend storage chips for the backup requests, read from the folder named by
 /// `IO_LOCAL_SIM_STORE`. `nor.parts` is a run of `[u32 offset][u32 length][bytes]`; `nand.pages`
@@ -75,6 +49,8 @@ impl PackageFlash for MemoryNor {
 struct SimStore {
     nor: Vec<u8>,
     pages: std::collections::HashMap<u32, (u8, Vec<u8>)>,
+    /// The area has been taken from stock: until then nothing of the wearer's is written in it.
+    area: bool,
 }
 
 impl SimStore {
@@ -95,7 +71,7 @@ impl SimStore {
         for record in raw.chunks_exact(RECORD) {
             pages.insert(word(record, 0), (record[4], record[5..].to_vec()));
         }
-        Some(Self { nor, pages })
+        Some(Self { nor, pages, area: false })
     }
 }
 
@@ -132,7 +108,6 @@ impl io_local_bt::store_backup::RawStore for SimStore {
 
 struct Provider {
     store: Option<SimStore>,
-    dashboard: DashboardAppRuntime<MemoryNor>,
     /// An update being received: how long it is to be, its SHA-256, and what has arrived.
     update: Option<(u32, [u8; 32], Vec<u8>)>,
     /// Once an update has been taken, the glasses call themselves this.
@@ -143,13 +118,8 @@ struct Provider {
     audio_test: Option<io_local_bt::store_backup::audio::BlockTest>,
     /// The log on the pretend chip, and the page the phone is reading.
     audio_log: Option<(io_local_bt::store_backup::audio::AudioLog, io_local_bt::store_backup::audio::PageCache)>,
-    /// The bone-conduction microphone's test (the firmware's own, fed made-up sound), and how
-    /// many frames of that microphone it has been given.
-    vpu: io_local_hal::mic_vpu::Test,
-    vpu_frames: usize,
-    /// The test of both microphones together, in the same way.
-    vpu2: io_local_hal::mic_vpu2::Test,
-    vpu2_frames: usize,
+    /// Nothing may be written to the storage now (`K`).
+    no_writing: bool,
     /// The compass's set-up (the firmware's own), its clock in ms, and the pose the made-up
     /// wearer is holding for a mark that is being measured.
     compass: io_local_imu::mag_setup::Setup,
@@ -159,27 +129,16 @@ struct Provider {
     compass_lean_asked: u32,
     /// Whether the wearer will face the wrong way the next time east, and west, is asked for.
     compass_wrong: [bool; 2],
-    /// The radio's trials: the note for the next start, what this one uses, and the reading.
-    radio_note: RadioNote,
-    radio_now: u8,
-    radio_probe: u8,
-    /// The extra memory's trial, and how many times it was asked after since a step began.
+    /// The extra memory's test.
     memory: io_local_hal::psram_trial::Trial,
-    memory_asked: u8,
-    /// Step 5's pattern lies there until it is asked for; the seconds it was to lie.
+    /// Its pattern lies there until it is asked for; the seconds it was to lie.
     memory_lies: bool,
     memory_want_s: u32,
-}
-
-struct RadioNote([u32; 2]);
-
-impl io_local_bt::radio_trial::Note for RadioNote {
-    fn get(&self) -> [u32; 2] {
-        self.0
-    }
-    fn set(&mut self, words: [u32; 2]) {
-        self.0 = words;
-    }
+    /// How many times the kept record was asked after.
+    held_asked: u8,
+    /// "Mark my own voice" is on: the sound made from then on carries the pickup's marks.
+    wearer: bool,
+    mic_blocks: bool,
 }
 
 /// The start of the glasses that "recorded" what the stand-in holds from while the phone was
@@ -219,7 +178,8 @@ impl SimAudio {
     /// otherwise a second of silence, two seconds of a 440 Hz tone and two more of silence. The
     /// tone is 1,000 high at the microphone, which the firmware's gain makes 8,000.
     /// Two seconds of silence are added after a file so that the last words come out of the gate.
-    fn new() -> Self {
+    /// With `wearer` the pickup heard the wearer in the tone's first second only.
+    fn new(wearer: bool) -> Self {
         let mut pcm: Vec<i16> = match std::env::var("IO_LOCAL_STANDIN_WAV") {
             Ok(path) => {
                 let bytes = std::fs::read(&path).expect("IO_LOCAL_STANDIN_WAV can be read");
@@ -238,19 +198,20 @@ impl SimAudio {
         };
         pcm.extend(std::iter::repeat_n(0i16, 2 * 16_000));
         let codec = SIM_AUDIO_CODEC.load(std::sync::atomic::Ordering::Relaxed);
-        let boot = SIM_AUDIO_BOOT + (codec - 1) as u32;
+        let boot = SIM_AUDIO_BOOT + (codec - 1) as u32 + if wearer { 2 } else { 0 };
+        let picked: Option<fn(usize) -> bool> = if wearer { Some(|frame| (50..100).contains(&frame)) } else { None };
         let (ring, _) =
-            io_local_desktop_sim::mic_reference::encode(&pcm, boot, SIM_AUDIO_START_MS, codec, SIM_AUDIO_KBPS);
+            io_local_desktop_sim::mic_reference::encode_picked(&pcm, boot, SIM_AUDIO_START_MS, codec, SIM_AUDIO_KBPS, picked);
         Self { ring, want: false, codec, boot, push: false, pusher: io_local_hal::mic_stream::Pusher::new() }
     }
 
     /// The same sound as finished blocks under another start's number.
     fn blocks(boot: u32) -> Vec<[u8; io_local_hal::mic_stream::BLOCK]> {
-        use io_local_hal::mic_stream::{BLOCK, FRAME, FRAME_MS, Pipeline, Ring};
+        use io_local_hal::mic_stream::{BLOCK, FRAME, FRAME_MS, Pipeline, Ring, Work};
         let pcm: Vec<i16> = (0..7 * 16_000)
             .map(|k| if (16_000..48_000).contains(&k) { (1000.0 * (2.0 * std::f64::consts::PI * 440.0 * k as f64 / 16_000.0).sin()) as i16 } else { 0 })
             .collect();
-        let mut ring = Ring::new(Box::leak(vec![0u8; 96 * BLOCK].into_boxed_slice()), 0);
+        let mut ring = Ring::new(Box::leak(vec![0u8; 96 * BLOCK].into_boxed_slice()), Box::leak(Box::new(Work::new())), 0);
         let mut pipeline = Pipeline::new(boot);
         for (at, frame) in pcm.chunks_exact(FRAME).enumerate() {
             let mut frame: [i16; FRAME] = frame.try_into().unwrap();
@@ -346,13 +307,10 @@ impl DiagProvider for Provider {
         let _ = out.push_str("{\"host\":1}");
     }
 
-    fn dashboard_app(&mut self) -> Option<&mut dyn DashboardApp> {
-        Some(&mut self.dashboard)
-    }
-
     // The microphone stream: every block is there from the start, and it "captures" when told to.
     fn audio_control(&mut self, on: Option<bool>, json: &mut String<192>) -> bool {
-        let audio = self.audio.get_or_insert_with(SimAudio::new);
+        let wearer = self.wearer;
+        let audio = self.audio.get_or_insert_with(|| SimAudio::new(wearer));
         if let Some(on) = on {
             audio.want = on;
         }
@@ -394,7 +352,8 @@ impl DiagProvider for Provider {
     }
 
     fn audio_push(&mut self, push: Option<bool>, boot: Option<u32>, ack: Option<u32>) {
-        let audio = self.audio.get_or_insert_with(SimAudio::new);
+        let wearer = self.wearer;
+        let audio = self.audio.get_or_insert_with(|| SimAudio::new(wearer));
         if let Some(push) = push {
             if push != audio.push {
                 audio.pusher.restart();
@@ -417,7 +376,8 @@ impl DiagProvider for Provider {
         json: &mut String<192>,
         data: &mut [u8; io_local_bt::MIC_CLIP_CHUNK],
     ) -> Option<usize> {
-        let audio = self.audio.get_or_insert_with(SimAudio::new);
+        let wearer = self.wearer;
+        let audio = self.audio.get_or_insert_with(|| SimAudio::new(wearer));
         let capturing = audio.want;
         Some(io_local_hal::mic_stream::answer_read(
             &mut audio.ring,
@@ -517,55 +477,70 @@ impl DiagProvider for Provider {
         true
     }
 
-    // The bone-conduction microphone's test, with the firmware's own steps and answer. The
-    // stand-in hears a made-up wearer: each time it is asked, the test has moved on: first the
-    // left microphone's second, then two seconds of the other microphone at a time (a tone at
-    // 2000 for the first five seconds, at 20 after), then the close. It may be started only
-    // while the stand-in is listening, as on the glasses.
-    fn vpu_test(&mut self, go: bool, json: &mut String<192>, data: &mut [u8; io_local_bt::MIC_CLIP_CHUNK]) -> Option<usize> {
-        use io_local_hal::mic_stream::FRAME;
-        use io_local_hal::mic_vpu::{Counts, Now, Phase, ROW_FRAMES, SETTLE_FRAMES};
-        let tone = |amplitude: f64, at: usize| -> [i16; FRAME] {
-            core::array::from_fn(|k| (amplitude * (2.0 * std::f64::consts::PI * 250.0 * (at * FRAME + k) as f64 / 16_000.0).sin()) as i16)
-        };
-        let mut refused = None;
-        if go {
-            let open = self.audio.as_ref().is_some_and(|audio| audio.want);
-            refused = if self.vpu2.running() {
-                Some("busy")
-            } else {
-                self.vpu.ask(Now { open, resting: None, update: self.update.is_some() }).err()
-            };
-            self.vpu_frames = 0;
-        } else {
-            match self.vpu.phase() {
-                Phase::Reference => {
-                    for at in 0..ROW_FRAMES as usize {
-                        self.vpu.reference(&tone(300.0, at), at % 2 == 0, Counts::default());
-                    }
-                }
-                Phase::Switching => self.vpu.listening(Counts::default()),
-                Phase::Listening => {
-                    for _ in 0..2 * ROW_FRAMES as usize + SETTLE_FRAMES as usize {
-                        let counted = self.vpu_frames.saturating_sub(SETTLE_FRAMES as usize);
-                        let frame = tone(if counted < 5 * ROW_FRAMES as usize { 2000.0 } else { 20.0 }, self.vpu_frames);
-                        self.vpu_frames += 1;
-                        if self.vpu.heard(&frame, Counts::default()) {
-                            break;
-                        }
-                    }
-                }
-                Phase::Restoring => self.vpu.restored(0),
-                Phase::Idle | Phase::Done | Phase::Failed => {}
-            }
+    // Switched and asked after as on the glasses; the levels are made up.
+    fn wearer(&mut self, on: Option<bool>, json: &mut String<192>) -> bool {
+        use io_local_hal::mic_wearer::{Why, Window, answer};
+        if let Some(on) = on
+            && on != self.wearer
+        {
+            self.wearer = on;
+            self.audio = None;
         }
-        Some(self.vpu.answer(refused, json, data))
+        // It stands in for glasses whose channel order is proven: the marks come with the sound.
+        answer(json, self.wearer, self.wearer, self.wearer, false, &Window::new(), Why::Fine);
+        true
     }
 
-    // The trial of the extra memory, with the firmware's own order and answer. Each step is done
-    // by the second asking (the last by the third) and passes; there is no memory here.
-    fn memory(&mut self, step: Option<u32>, release: bool, json: &mut String<192>) -> bool {
-        use io_local_hal::psram_trial::{self, Changed, Conditions, Found, Outcome, Step, Why};
+    // Switched and asked after as on the glasses; there is no unit here, and it says it reads.
+    fn mic_blocks(&mut self, on: Option<bool>, json: &mut String<192>) -> bool {
+        self.mic_blocks = on.unwrap_or(self.mic_blocks);
+        io_local_hal::mic_blocks::answer(json, self.mic_blocks, self.mic_blocks && !self.wearer, if self.mic_blocks && self.wearer { "two" } else { "" });
+        true
+    }
+
+    // The kept record of the battery-powered chips, over made-up ones: asked one time after another, there
+    // is none, one has just been taken, nothing differs, two chips differ and one does not answer. Lens must
+    // never ask for a new one.
+    fn held(&mut self, keep: bool, json: &mut String<192>, data: &mut [u8; io_local_bt::link_service::MIC_CLIP_CHUNK]) -> Option<usize> {
+        use io_local_sensors::held::{BYTES, CHIPS, Place, Record, State, Told};
+        if keep {
+            let _ = json.push_str("{\"ok\":0,\"err\":\"asked to keep\"}");
+            return Some(0);
+        }
+        let read = |changed: bool| {
+            let mut record = Record::new();
+            for chip in 0..CHIPS.len() {
+                record.read_chip(chip, &mut |place| match place {
+                    Place::Panel(_) if changed => None,
+                    Place::Boost(2) if changed => Some(0x0F),
+                    Place::Gauge(0, 0x01) if changed => Some(0),
+                    Place::Gauge(_, 0x0B) => Some(0x7205),
+                    Place::Pmu(reg) | Place::Gauge(_, reg) => Some(reg ^ 0x5A00),
+                    Place::Panel(reg) | Place::Boost(reg) => Some(reg as u16),
+                    Place::Stored(_) => Some(0x1234),
+                });
+            }
+            record
+        };
+        let mut kept = read(false);
+        let told = match self.held_asked {
+            0 => Told::NOT_YET,
+            1 => Told::only(State::Taken),
+            n => Told::compared(&kept, &read(n > 2)),
+        };
+        told.answer(false, json).ok()?;
+        self.held_asked += 1;
+        if self.held_asked == 1 {
+            return Some(0);
+        }
+        data[..BYTES].copy_from_slice(kept.sealed());
+        Some(BYTES)
+    }
+
+    // The test of the extra memory, with the firmware's own conditions and answer. The shortest is
+    // over by the second asking, and passes; there is no memory here.
+    fn memory(&mut self, step: Option<u32>, json: &mut String<192>) -> bool {
+        use io_local_hal::psram_trial::{self, Changed, Conditions, Found, Outcome, Why};
         let now = Conditions {
             since_start_ms: 100_000,
             latch: Some(true),
@@ -577,106 +552,28 @@ impl DiagProvider for Provider {
             kept: true,
         };
         let mut refused = None;
-        if release {
-            refused = self.memory.let_go().err();
-        } else if step == Some(psram_trial::CHECK_NOW) {
+        if step == Some(psram_trial::CHECK_NOW) {
             if self.memory.parted() {
                 self.memory_lies = false;
-                self.memory.part(Some(true));
+                self.memory.part(true);
             } else {
                 refused = Some(Why::Order);
             }
         } else if let Some(number) = step {
-            refused = Step::from_number(number).ok_or(Why::Order).and_then(|step| self.memory.ask(step, &now)).err();
-            self.memory_asked = 0;
-            if let (None, Some(ms)) = (refused, psram_trial::off_time_ms(number)) {
-                (self.memory_lies, self.memory_want_s) = (number != Step::Retain as u32, (ms / 1_000) as u32);
+            match psram_trial::off_time_ms(number).ok_or(Why::Order).and_then(|ms| self.memory.ask(&now).map(|()| ms)) {
+                Ok(ms) => (self.memory_lies, self.memory_want_s) = (ms != 30_000, (ms / 1_000) as u32),
+                Err(why) => refused = Some(why),
             }
-        } else if let Some(step) = self.memory.going() {
-            self.memory_asked += 1;
-            if step == Step::Retain && self.memory_lies {
+        } else if self.memory.going() {
+            if self.memory_lies {
                 // A longer wait: the pattern lies there until it is asked for.
-                self.memory.part(Some(false));
-            } else if step != Step::All || self.memory_asked > 1 {
-                if step == Step::Hold {
-                    self.memory.hold();
-                }
-                self.memory.finish(step, Outcome::Passed);
+                self.memory.part(false);
+            } else {
+                self.memory.finish(Outcome::Passed);
             }
         }
-        let pct = if self.memory.going().is_some() { 40 } else { 100 };
-        let found = Found { pct, kib: 65_536, wrote: 21_000, read: 9_000, bad: None, changed: Changed::default(), off_s: 30, want_s: self.memory_want_s };
+        let found = Found { bad: None, changed: Changed::default(), off_s: 30, want_s: self.memory_want_s };
         self.memory.answer(&found, refused, json).is_ok()
-    }
-
-    // The radio's trials with the firmware's own note; a restart happens at once, and a reading
-    // is done by the second asking.
-    fn radio(&mut self, asked: io_local_bt::RadioAsked, json: &mut String<192>) -> bool {
-        use core::fmt::Write as _;
-        use io_local_bt::radio_trial;
-        let next = radio_trial::choose(&mut self.radio_note, asked.lead, asked.gain);
-        let refused = asked.restart && !next.any();
-        self.radio_probe = if asked.probe { 1 } else if self.radio_probe == 1 { 2 } else { self.radio_probe };
-        let _ = write!(
-            json,
-            "{{\"ok\":1,\"probe\":{},\"lines\":{},\"next\":{},\"now\":{}{}}}",
-            self.radio_probe,
-            if self.radio_probe == 2 { 26 } else { 0 },
-            next.bits(),
-            self.radio_now,
-            if refused { ",\"no\":\"none\"" } else { "" }
-        );
-        if asked.restart && !refused {
-            self.radio_now = radio_trial::take(&mut self.radio_note).bits();
-        }
-        true
-    }
-
-    // The test of both microphones together, with the firmware's own steps and answer. Each
-    // time it is asked the test has moved on: the opening, then two seconds at a time, then
-    // the close. The made-up wearer speaks for five seconds (loud on the left microphone,
-    // 12 dB less on the pickup, swelling and fading); then someone else does (on the left
-    // microphone only).
-    fn vpu2_test(&mut self, go: bool, json: &mut String<192>, data: &mut [u8; io_local_bt::MIC_CLIP_CHUNK]) -> Option<usize> {
-        use io_local_hal::mic_stream::FRAME;
-        use io_local_hal::mic_vpu::{Counts, Now, Phase};
-        use io_local_hal::mic_vpu2::{SECOND_FRAMES, SETTLE_FRAMES};
-        let tone = |amplitude: f64, hz: f64, at: usize| -> [i16; FRAME] {
-            core::array::from_fn(|k| (amplitude * (2.0 * std::f64::consts::PI * hz * (at * FRAME + k) as f64 / 16_000.0).sin()) as i16)
-        };
-        let mut refused = None;
-        if go {
-            let open = self.audio.as_ref().is_some_and(|audio| audio.want);
-            refused = self.vpu2.ask(Now { open, resting: None, update: self.update.is_some() }, self.vpu.running()).err();
-            self.vpu2_frames = 0;
-        } else {
-            match self.vpu2.phase() {
-                Phase::Switching => self.vpu2.listening(Counts::default()),
-                Phase::Listening => {
-                    for _ in 0..2 * SECOND_FRAMES as usize + SETTLE_FRAMES as usize {
-                        let counted = self.vpu2_frames.saturating_sub(SETTLE_FRAMES as usize);
-                        let wearer = counted < 5 * SECOND_FRAMES as usize;
-                        let swell = 1.0 + 0.95 * (counted as f64 * 0.5).sin();
-                        let left = tone(if wearer { 800.0 * swell } else { 400.0 }, 440.0, self.vpu2_frames);
-                        let vpu = tone(if wearer { 200.0 * swell } else { 4.0 }, 300.0, self.vpu2_frames);
-                        self.vpu2_frames += 1;
-                        if self.vpu2.heard(&left, &vpu, Counts::default()) {
-                            break;
-                        }
-                        // The gain after the first second, on a made-up codec.
-                        if self.vpu2.wants_gain() {
-                            self.vpu2.gain_set(Some(([0x0040_0260, 0x0040_0260, 0x3020_0000], [0x00FE_CA60, 0x00FE_CA60, 0x30E0_0000])));
-                        }
-                    }
-                }
-                Phase::Restoring => {
-                    self.vpu2.gain_after(Some([0x0040_0260, 0x0040_0260, 0x3020_0000]));
-                    self.vpu2.restored(0)
-                }
-                Phase::Reference | Phase::Idle | Phase::Done | Phase::Failed => {}
-            }
-        }
-        Some(self.vpu2.answer(refused, json, data))
     }
 
     // The same code the glasses answer with, over pretend chips.
@@ -743,6 +640,7 @@ impl Provider {
     fn audio_request(&mut self, kind: u32, meta: &[u8], json: &mut String<192>, data: &mut [u8; io_local_bt::store_backup::CHUNK]) -> usize {
         use core::fmt::Write;
         use io_local_bt::store_backup::audio::{self, AudioLog, BlockTest, PageCache, TestPhase};
+        let no_writing = self.no_writing;
         let Some(store) = self.store.as_mut() else {
             let _ = write!(json, "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"the storage chip is locked or did not answer\",\"block\":0}}");
             return 0;
@@ -759,9 +657,16 @@ impl Provider {
         });
         let _ = match kind {
             24 => {
+                if get("again") == Some(1) && self.audio_test.as_ref().is_some_and(|test| test.finished()) {
+                    self.audio_test = None;
+                }
+                let (dash, any) = (get("dash") == Some(1) && !store.area, get("any") == Some(1) && !log.kept());
                 let test = self.audio_test.get_or_insert_with(|| {
-                    let below: Vec<u16> = ring.iter().copied().filter(|&block| block < io_local_storage::saved_log::DASH_FIRST).collect();
-                    BlockTest::new(&below)
+                    let first = io_local_storage::saved_log::DASH_FIRST;
+                    let blocks: Vec<u16> = ring.iter().copied().filter(|&block| if dash { (first..first + 4).contains(&block) } else { block < first }).collect();
+                    let mut test = BlockTest::idle();
+                    test.reset(&blocks, any);
+                    test
                 });
                 let mut clock = 0u64;
                 match test.step(store, &mut || {
@@ -769,7 +674,7 @@ impl Provider {
                     clock
                 }) {
                     TestPhase::Passed => write!(json, "{{\"ok\":1,\"done\":1,\"pass\":1,\"block\":{},\"eraseUs\":{},\"programUs\":{},\"fixed\":0}}", test.block(), test.erase_us, test.program_us),
-                    TestPhase::Failed(why, page) => write!(json, "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"{}\",\"block\":{},\"page\":{}}}", why, test.block(), page),
+                    TestPhase::Failed(why, page) => write!(json, "{{\"ok\":1,\"done\":1,\"pass\":0,\"why\":\"{}\",\"block\":{},\"page\":{},\"tried\":{},\"id\":\"C881C8\"}}", why, test.block(), page, test.tries),
                     phase => write!(json, "{{\"ok\":1,\"done\":0,\"phase\":\"{}\",\"block\":{},\"page\":{}}}", phase.name(), test.block(), test.page()),
                 }
             }
@@ -798,6 +703,7 @@ impl Provider {
                         // phone's clock set 200 s into that start.
                         log.set_wall(200_000, SIM_STORED_WALL0_S + 200, 0);
                         log.mark(store).expect("the mark");
+                        store.area = true;
                         let blocks = SimAudio::blocks(SIM_STORED_BOOT);
                         for block in &blocks {
                             log.append(store, block).expect("room for the stand-in's stored sound");
@@ -807,23 +713,40 @@ impl Provider {
                         cache.clear();
                         done = !log.kept() || log.unmark(store);
                     }
+                    None if get("take") == Some(1) && !store.area => {
+                        if passed {
+                            for page in 465 * 64..467 * 64 {
+                                store.pages.remove(&page);
+                            }
+                            store.area = true;
+                        } else {
+                            why = "the storage test has not passed since the glasses were switched on";
+                        }
+                    }
                     None => {}
                 }
                 if why.is_empty() {
-                    write!(json, "{{\"ok\":1,\"keep\":{},\"done\":{},\"tested\":{},\"chip\":1}}", log.kept() as u8, done as u8, (passed || log.kept()) as u8)
+                    write!(json, "{{\"ok\":1,\"keep\":{},\"done\":{},\"tested\":{},\"chip\":1,\"area\":{},\"dash\":4,\"not\":\"\",\"id\":\"C881C8\"}}", log.kept() as u8, done as u8, (passed || log.kept()) as u8, store.area as u8)
                 } else {
                     write!(json, "{{\"ok\":1,\"keep\":{},\"done\":1,\"why\":\"{}\"}}", log.kept() as u8, why)
                 }
             }
             28 => {
-                if let Some(below) = get("ack") {
+                let acked = get("ack").map(|below| {
+                    if no_writing {
+                        return Err(());
+                    }
                     cache.clear();
-                    log.acknowledge(store, below);
-                }
+                    Ok(log.acknowledge(store, below))
+                });
                 if let Some(wall) = get("ws") {
                     log.set_wall(300_000, wall, get("wm").unwrap_or(0) as u16);
                 }
-                return audio::answer_read(log, store, cache, get("c").unwrap_or(0), get("off").unwrap_or(0), json, data);
+                let size = audio::answer_read(log, store, cache, get("c").unwrap_or(0), get("off").unwrap_or(0), json, data);
+                if let Some(result) = acked {
+                    io_local_storage::audio_ack::add(json, &result);
+                }
+                return size;
             }
             _ => write!(json, "{{\"ok\":0,\"err\":\"unsupported\"}}"),
         };
@@ -843,8 +766,69 @@ fn hex(bytes: &[u8]) -> std::string::String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The time and the alarms, as the firmware's `clock.rs` joins them, with no calendar.
+#[derive(Default)]
+struct SimClock {
+    clock: io_local_app_sdk::clock::Clock,
+    alarms: io_local_app_sdk::alarms::Alarms,
+}
+
+impl SimClock {
+    /// What the phone says about either. False if it is about neither.
+    fn message(&mut self, message: &SystemMessage, up_ms: u32, link: &mut LinkService, out: &mut impl Write) -> bool {
+        let up = up_ms as u64;
+        match message {
+            SystemMessage::ClockSync(time) => drop(self.clock.set_local(time, up)),
+            SystemMessage::TimeSync(sync) => {
+                let before = self.clock.zone;
+                if self.clock.utc(up).is_some() && before.offset_at(sync.utc) != sync.zone.offset_at(sync.utc) {
+                    self.alarms.zone_changed(sync.utc);
+                }
+                self.clock.set(sync.utc, sync.ms, sync.zone, up);
+            }
+            SystemMessage::Alarms(ask) => self.take(ask, up_ms, link, out),
+            _ => return false,
+        }
+        true
+    }
+
+    fn take(&mut self, ask: &AlarmsMessage, up_ms: u32, link: &mut LinkService, out: &mut impl Write) {
+        self.alarms.take(ask, self.clock.utc(up_ms as u64));
+        self.say(up_ms, link, out);
+    }
+
+    fn say(&self, up_ms: u32, link: &mut LinkService, out: &mut impl Write) {
+        let told = AlarmsMessage::Told(self.alarms.told(self.clock.utc(up_ms as u64).is_some(), true));
+        let (mut body, mut frame) = ([0u8; 128], [0u8; MAX_LINK_REPLY_BYTES]);
+        let len = SystemMessage::Alarms(told).encode(&mut body).unwrap();
+        let sequence = link.next_sequence();
+        if let Ok(n) = rnlink::encode_data_frame(sequence, Business::System, false, &body[..len], &mut frame) {
+            writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+        }
+    }
+
+    /// As `clock::tell`: into the shell, once the time is known.
+    fn tell(&self, up_ms: u32, shell: &mut IoLocalShell) {
+        let up = up_ms as u64;
+        let Some(time) = self.clock.local(up) else { return };
+        let next = self.clock.utc(up).and_then(|utc| self.alarms.next(utc, &self.clock.zone));
+        let next = next.map(|due| io_local_protocol::time::civil(self.clock.zone.local(due))).map(|due| due.hour as u16 * 60 + due.minute as u16);
+        shell.set_clock(Some(time), self.clock.ms(up));
+        shell.set_alarms(self.alarms.rings(), next, self.alarms.missed());
+    }
+}
+
+fn send_action(action: &io_local_app_sdk::DashboardAction, link: &mut LinkService, out: &mut impl Write) {
+    let mut body = [0u8; 128];
+    let len = io_local_bt::dashboard_wire::encode_action(action.kind.wire_name(), action.index, action.rev, action.arg, &mut body).unwrap();
+    let mut frame = [0u8; MAX_LINK_REPLY_BYTES];
+    let n = rnlink::encode_data_frame(link.next_sequence(), Business::AppUpdate, false, &body[..len], &mut frame).unwrap();
+    writeln!(out, "N {}", hex(&frame[..n])).unwrap();
+}
+
 /// Send what the shell wants sent to the phone, as `send_ble_outbound` does on the device.
-fn send_outbound(shell: &mut IoLocalShell, link: &mut LinkService, out: &mut impl Write) {
+fn send_outbound(shell: &mut IoLocalShell, clock: &mut SimClock, up_ms: u32, link: &mut LinkService, out: &mut impl Write) {
+    let shell_head = shell.system().imu_pitch_x10;
     for outbound in shell.drain_outbound().iter() {
         let mut body = [0u8; 128];
         let (business, encoded) = match outbound {
@@ -852,6 +836,15 @@ fn send_outbound(shell: &mut IoLocalShell, link: &mut LinkService, out: &mut imp
                 Business::System,
                 SystemMessage::SettingsSync(*sync).encode(&mut body).ok(),
             ),
+            ShellOutbound::AnswerAlarm { stop } => {
+                clock.take(if *stop { &AlarmsMessage::Stop } else { &AlarmsMessage::Snooze }, up_ms, link, out);
+                clock.tell(up_ms, shell);
+                continue;
+            }
+            ShellOutbound::TellAlertRules(rules) => {
+                let told = io_local_protocol::alerts::AlertRulesMessage::Told { rules: *rules, head: Some(shell_head) };
+                (Business::System, SystemMessage::AlertRules(told).encode(&mut body).ok())
+            }
             ShellOutbound::TellOwnSettings(own) => (Business::System, SystemMessage::OwnSettings(*own).encode(&mut body).ok()),
             ShellOutbound::SendDashboardAction(action) => (
                 Business::AppUpdate,
@@ -864,7 +857,13 @@ fn send_outbound(shell: &mut IoLocalShell, link: &mut LinkService, out: &mut imp
                 )
                 .ok(),
             ),
+            ShellOutbound::SendMark(mark) => (Business::AppUpdate, io_local_bt::dashboard_wire::encode_mark(mark.at, mark.age_s, &mut body).ok()),
             ShellOutbound::SendHosted(reply) => (Business::NativeAppData, reply.encode(&mut body).ok()),
+            ShellOutbound::SendPrompter(place) => {
+                let place = place.encode();
+                body[..place.len()].copy_from_slice(&place);
+                (Business::NativeAppData, Some(place.len()))
+            }
             ShellOutbound::PushGlassesStatus(status) => {
                 (Business::System, SystemMessage::GlassesStatus(*status).encode(&mut body).ok())
             }
@@ -876,6 +875,42 @@ fn send_outbound(shell: &mut IoLocalShell, link: &mut LinkService, out: &mut imp
         if let Ok(n) = rnlink::encode_data_frame(sequence, business, false, &body[..len], &mut frame) {
             writeln!(out, "N {}", hex(&frame[..n])).unwrap();
         }
+    }
+}
+
+/// The teleprompter's scripts, as the firmware's `prompter.rs` joins them: the desk, and the
+/// dashboards' store. As there, the page gets what it asks for once a round of the display.
+fn prompter_round(desk: &mut io_local_app_prompter::desk::Desk, dashboards: &mut Dashboards, store: Option<&mut SimStore>, apps: &mut IoLocalAppSet) -> Vec<io_local_app_prompter::desk::Answer> {
+    let (early, stocks) = (dashboards.early, store.as_ref().is_some_and(|store| !store.area));
+    dashboards.with(store, |_, shelf| {
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            apps.prompter.look(desk);
+            while desk.waits() && !early {
+                if stocks {
+                    said.extend(desk.cannot());
+                    continue;
+                }
+                said.extend(desk.work(shelf).unwrap_or_default());
+            }
+        }
+        while apps.prompter.loads() {
+            apps.prompter.load(desk, shelf);
+        }
+        said
+    })
+}
+
+/// The teleprompter in words: the list with the chosen script marked, or how the page stands and
+/// the line to read.
+fn prompter_words(apps: &IoLocalAppSet) -> std::string::String {
+    let app = &apps.prompter;
+    match app.open_slot() {
+        Some(slot) => {
+            let (line, words) = app.line();
+            format!("Prompter open={slot} {} wpm={} line={line}\n{words}\n", if app.running() { "scrolling" } else { "by hand" }, app.wpm())
+        }
+        None => app.listed().fold("Prompter list\n".into(), |text, (name, chosen)| format!("{text}{}{name}\n", if chosen { "> " } else { "  " })),
     }
 }
 
@@ -897,7 +932,7 @@ impl Dashboards {
         Self {
             desk: io_local_layout::link::Desk::new(),
             log: io_local_storage::dash_log::DashLog::new(),
-            spare: SimStore { nor: Vec::new(), pages: Default::default() },
+            spare: SimStore { nor: Vec::new(), pages: Default::default(), area: true },
             saved: [0; 2],
             seen: 0,
             early: false,
@@ -965,7 +1000,13 @@ impl Dashboards {
         if turn != Default::default() {
             self.act(turn, shell, apps, link, out);
         }
+        let stocks = store.as_ref().is_some_and(|store| !store.area);
         while self.desk.waits() && !(self.early && self.desk.writes()) {
+            if stocks && self.desk.writes() {
+                let turn = self.desk.cannot();
+                self.act(turn, shell, apps, link, out);
+                continue;
+            }
             let turn = self.with(store.as_deref_mut(), |desk, shelf| desk.work(shelf)).unwrap_or_default();
             self.act(turn, shell, apps, link, out);
         }
@@ -976,6 +1017,7 @@ impl Dashboards {
 /// so frames are made only as `T` lets time pass, and one after a command that changed something.
 struct SimMirror {
     mirror: Box<io_local_protocol::mirror::Mirror>,
+    frame: Box<io_local_protocol::mirror::Frame>,
     picture: Vec<u8>,
     trouble: std::string::String,
     connected: bool,
@@ -1052,11 +1094,11 @@ impl SimMirror {
             self.mirror.drew();
         }
         if !self.picture.is_empty() && shell.should_power_display() {
-            self.mirror.make(ms, Picture { bytes: &self.picture, first: 0, stride: ROW }, || false);
+            self.mirror.make(&mut self.frame, ms, Picture { bytes: &self.picture, first: 0, stride: ROW }, || false);
         }
         let mut piece = [0u8; 234];
         loop {
-            let len = self.mirror.piece(&mut piece);
+            let len = self.mirror.piece(&self.frame, &mut piece);
             if len == 0 {
                 break;
             }
@@ -1116,23 +1158,18 @@ fn main() {
         store: SimStore::load(),
         audio_test: None,
         audio_log: None,
-        vpu: io_local_hal::mic_vpu::Test::new(),
-        vpu_frames: 0,
-        vpu2: io_local_hal::mic_vpu2::Test::new(),
-        vpu2_frames: 0,
+        no_writing: false,
         compass: io_local_imu::mag_setup::Setup::new(),
         compass_ms: 0,
         compass_pose: 0,
         compass_lean_asked: 0,
         compass_wrong: [false, false],
-        radio_note: RadioNote([0, 0]),
-        radio_now: 0,
-        radio_probe: 0,
         memory: io_local_hal::psram_trial::Trial::new(),
-        memory_asked: 0,
         memory_lies: false,
         memory_want_s: 0,
-        dashboard: DashboardAppRuntime::new(MemoryNor(vec![0xFF; APP_STORE_SIZE])),
+        held_asked: 0,
+        wearer: false,
+        mic_blocks: false,
         update: None,
         version: "io-local 0.1.0".into(),
         audio: None,
@@ -1147,9 +1184,12 @@ fn main() {
     // How long the glasses have been running: it moves only when `T` says time passes.
     let mut uptime_ms = 0u32;
     let mut backend = None;
-    let mut mirror = SimMirror { mirror: Box::default(), picture: Vec::new(), trouble: "fine".into(), connected: true };
+    let mut mirror = SimMirror { mirror: Box::default(), frame: Box::new([0; io_local_protocol::mirror::FRAME_MAX]), picture: Vec::new(), trouble: "fine".into(), connected: true };
+    let mut clock = SimClock::default();
     let mut dashboards = Dashboards::new();
     dashboards.start(provider.store.as_mut(), false);
+    let mut scripts = io_local_app_prompter::desk::Desk::new();
+    dashboards.with(provider.store.as_mut(), |_, shelf| scripts.start(shelf));
 
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
@@ -1192,6 +1232,11 @@ fn main() {
                         writeln!(out, "N {}", hex(&reply[..outcome.reply_len])).unwrap();
                     }
                     match outcome.event {
+                        Some(BleAppEvent::DashboardSync { field: io_local_bt::dashboard_wire::FIELD_MARKED, value, .. }) => {
+                            if let Some(at) = io_local_bt::dashboard_wire::marked(value.as_slice()) {
+                                shell.mark_taken(at);
+                            }
+                        }
                         Some(BleAppEvent::DashboardSync { field, index, count, rev, value }) => {
                             // As the firmware does: a card, a task or a reminder gets a banner.
                             if let Some(banner) = io_local_app_dashboard::update_for_banner(field, index, count, rev, value.as_slice()) {
@@ -1201,10 +1246,17 @@ fn main() {
                                     banner.ms,
                                 )));
                             }
+                            if let Some(agents) = io_local_app_dashboard::board().has_agents() {
+                                shell.system_mut().agents = agents;
+                            }
                         }
                         Some(BleAppEvent::AppMessage { business: Business::System, payload }) => {
                             if let Ok(message) = SystemMessage::decode(payload.as_slice()) {
-                                shell.on_system_message(message, &mut apps);
+                                if clock.message(&message, uptime_ms, &mut link, &mut out) {
+                                    clock.tell(uptime_ms, &mut shell);
+                                } else {
+                                    shell.on_system_message(message, &mut apps);
+                                }
                             }
                         }
                         Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) if payload.as_slice().starts_with(&io_local_layout::link::HEAD) => {
@@ -1222,6 +1274,14 @@ fn main() {
                         Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) if payload.as_slice().starts_with(&io_local_protocol::mirror::HEAD) => {
                             mirror.message(payload.as_slice(), uptime_ms.wrapping_add(100_000), &mut shell, &mut link, &mut out);
                         }
+                        Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) if payload.as_slice().starts_with(&[1, 7, io_local_app_prompter::desk::LIST]) => {
+                            send_dashboards(&scripts.state(payload.as_slice().get(3).copied().unwrap_or(0)), &mut link, &mut out);
+                        }
+                        Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) if let Ok(answer) = scripts.take(payload.as_slice()) => {
+                            for answer in answer.into_iter().chain(prompter_round(&mut scripts, &mut dashboards, provider.store.as_mut(), &mut apps)) {
+                                send_dashboards(&answer.encode(), &mut link, &mut out);
+                            }
+                        }
                         Some(BleAppEvent::AppMessage { business: Business::NativeAppData, payload }) => {
                             if let Ok(message) = io_local_protocol::AppPayload::decode(payload.as_slice()) {
                                 shell.on_app_payload(&message, &mut apps);
@@ -1229,7 +1289,7 @@ fn main() {
                         }
                         _ => {}
                     }
-                    send_outbound(&mut shell, &mut link, &mut out);
+                    send_outbound(&mut shell, &mut clock, uptime_ms, &mut link, &mut out);
                     // Blocks a phone asked to be sent go behind the answer, as the listening
                     // task queues them on the glasses: here at most 64 pieces to a write.
                     if let Some(audio) = provider.audio.as_mut().filter(|audio| audio.push) {
@@ -1259,12 +1319,15 @@ fn main() {
                     "open" | "home" => &[],
                     "todos" => &[Press, Turn(1), Press],
                     "live" => &[Press, Turn(2), Press],
-                    "agents" => &[Press, Turn(3), Press],
-                    "day" => &[Press, Turn(4), Press],
+                    // Only where the menu has it, and then the day is one further.
+                    "agents" if shell.system().agents => &[Press, Turn(3), Press],
+                    "day" if shell.system().agents => &[Press, Turn(4), Press],
+                    "day" => &[Press, Turn(3), Press],
                     // What the app menu has no item for: on the resting dashboard, a turn of
                     // the crown past the to-dos that have a row (done below, as many as it takes).
                     "more" => &[],
-                    "apps" => &[Press, Turn(7), Press],
+                    "apps" => &[Press, Turn(-3), Press],
+                    "prompter" => &[Press, Turn(-2), Press],
                     "double" => &[ShellInput::CrownDoubleClick],
                     "shake" => &[ShellInput::ShakeSleep],
                     "wake" => &[ShellInput::WakeGesture],
@@ -1274,15 +1337,19 @@ fn main() {
                     "down" => &[Turn(1)],
                     "press" => &[Press],
                     "tap" => &[ShellInput::TempleTap],
+                    // Two quick taps, and quiet after them (below): the moment is marked.
+                    "mark" => &[],
+                    "fold" => &[ShellInput::TempleFolded(true)],
+                    "unfold" => &[ShellInput::TempleFolded(false)],
                     _ => {
                         writeln!(out, "E unknown input").unwrap();
                         &[]
                     }
                 };
-                if matches!(word, "open" | "home" | "todos" | "live" | "agents" | "day" | "more" | "apps") {
+                if matches!(word, "open" | "home" | "todos" | "live" | "agents" | "day" | "more" | "apps" | "prompter") {
                     let on_dashboard = shell.active_app() == io_local_app_sdk::AppId::Dashboard;
                     if !on_dashboard {
-                        // From another app: the menu, whose first item is the dashboard.
+                        // From another app: the menu, which opens on the dashboard.
                         shell.open_menu(&mut apps);
                         shell.tick(0.05, &mut apps);
                         shell.handle_input(Press, &mut apps);
@@ -1294,13 +1361,21 @@ fn main() {
                         shell.handle_input(Press, &mut apps);
                         shell.tick(0.05, &mut apps);
                     } else if apps.dashboard().view() != io_local_app_dashboard::View::Glance {
-                        // From one of the dashboard's own pages: a long press of the crown.
-                        shell.handle_input(ShellInput::CrownLongPressStart, &mut apps);
-                        for _ in 0..24 {
+                        // From one of the dashboard's own pages: a long press of the crown. (On the
+                        // list of notifications it would clear them: a page further first.)
+                        if apps.dashboard().view() == io_local_app_dashboard::View::Notices {
+                            shell.handle_input(Press, &mut apps);
+                        }
+                        // With none kept, the press was already the way home, and holding the
+                        // crown there would put the display to sleep.
+                        if apps.dashboard().view() != io_local_app_dashboard::View::Glance {
+                            shell.handle_input(ShellInput::CrownLongPressStart, &mut apps);
+                            for _ in 0..24 {
+                                shell.tick(0.05, &mut apps);
+                            }
+                            shell.handle_input(ShellInput::CrownLongPressEnd, &mut apps);
                             shell.tick(0.05, &mut apps);
                         }
-                        shell.handle_input(ShellInput::CrownLongPressEnd, &mut apps);
-                        shell.tick(0.05, &mut apps);
                     }
                 }
                 // "up" and "down" are turns of their own: the crown had stopped before each.
@@ -1311,6 +1386,20 @@ fn main() {
                 for input in inputs {
                     shell.handle_input(*input, &mut apps);
                     shell.tick(0.05, &mut apps);
+                    prompter_round(&mut scripts, &mut dashboards, provider.store.as_mut(), &mut apps);
+                }
+                if word == "mark" {
+                    // (now that the crown has been still for a while)
+                    for _ in 0..4 {
+                        rest(&mut shell, &mut apps);
+                    }
+                    shell.handle_input(ShellInput::TempleTap, &mut apps);
+                    (0..5).for_each(|_| shell.tick(0.05, &mut apps));
+                    shell.handle_input(ShellInput::TempleTapAgain, &mut apps);
+                    (0..13).for_each(|_| shell.tick(0.05, &mut apps));
+                    // How many the phone does not have yet, and what the glasses say.
+                    let says = shell.toast().active_toast().map_or("", |toast| toast.preview.as_str());
+                    writeln!(out, "M {} {}", shell.marks().len(), says).unwrap();
                 }
                 if word == "long" {
                     for _ in 0..24 {
@@ -1329,7 +1418,7 @@ fn main() {
                         shell.tick(0.05, &mut apps);
                     }
                 }
-                send_outbound(&mut shell, &mut link, &mut out);
+                send_outbound(&mut shell, &mut clock, uptime_ms, &mut link, &mut out);
             }
             "T" => {
                 let mut left = rest.trim().parse::<u32>().unwrap_or(0);
@@ -1348,17 +1437,65 @@ fn main() {
                             icon_16x16: None,
                         }));
                     }
+                    let zone = clock.clock.zone;
+                    if let Some(utc) = clock.clock.utc(uptime_ms as u64)
+                        && clock.alarms.step(utc, uptime_ms as u64, shell.system().temple_open, &zone).is_some()
+                    {
+                        clock.say(uptime_ms, &mut link, &mut out);
+                    }
+                    clock.tell(uptime_ms, &mut shell);
                     shell.tick(step as f32 / 1000.0, &mut apps);
+                    for answer in prompter_round(&mut scripts, &mut dashboards, provider.store.as_mut(), &mut apps) {
+                        send_dashboards(&answer.encode(), &mut link, &mut out);
+                    }
                     mirror.step(uptime_ms.wrapping_add(100_000), &mut shell, &mut apps, &mut backend, &mut link, &mut out);
                     left -= step;
                 }
+                // As the sensors task does too: a to-do ticked off while the phone was away.
+                if let Some(action) = io_local_app_dashboard::late_tick() {
+                    send_action(&action, &mut link, &mut out);
+                }
                 dashboards.settle(provider.store.as_mut(), uptime_ms, &mut shell, &mut apps, &mut link, &mut out);
-                send_outbound(&mut shell, &mut link, &mut out);
+                send_outbound(&mut shell, &mut clock, uptime_ms, &mut link, &mut out);
+            }
+            // A notification on the phone, as its own service tells of it: "new", "changed" or
+            // "gone", its number, its category, and then the app, title, message and two buttons.
+            "A" => {
+                use io_local_bt::ancs::{PhoneAlert, PhoneNotification};
+                let mut words = rest.trim_start().splitn(4, ' ');
+                let what = words.next().unwrap_or("");
+                let uid = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
+                let category = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
+                let mut parts = words.next().unwrap_or("").split('|').map(str::trim);
+                let mut part = || parts.next().unwrap_or("");
+                let one = PhoneNotification {
+                    uid,
+                    category,
+                    app: part().try_into().unwrap_or_default(),
+                    title: part().try_into().unwrap_or_default(),
+                    message: part().try_into().unwrap_or_default(),
+                    positive: part().try_into().unwrap_or_default(),
+                    negative: part().try_into().unwrap_or_default(),
+                };
+                let said = match what {
+                    "new" => PhoneAlert::New(one),
+                    "changed" => PhoneAlert::Changed(one),
+                    _ => PhoneAlert::Removed(uid),
+                };
+                io_local_app_dashboard::clock(shell.system().hour, shell.system().minute);
+                if let Some(banner) = io_local_app_dashboard::phone_alert(&said) {
+                    shell.system_mut().doing = io_local_app_dashboard::doing(shell.system());
+                    shell.on_notify_message(banner);
+                }
+                let banner = shell.toast().active_toast().filter(|_| shell.toast().is_presenting());
+                let text = banner.map_or(std::string::String::new(), |toast| format!("{} {}: {}", toast.ttl_ms, toast.sender, toast.preview));
+                writeln!(out, "A {}", hex(text.as_bytes())).unwrap();
             }
             "C" => {
                 shell.system_mut().ble_connected = rest.trim() == "1";
                 mirror.connected = rest.trim() == "1";
                 if rest.trim() != "1" {
+                    io_local_app_dashboard::link_lost();
                     let turn = dashboards.desk.link_lost();
                     dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
                 }
@@ -1374,6 +1511,8 @@ fn main() {
                         for turn in dashboards.start(provider.store.as_mut(), word == "hung") {
                             dashboards.act(turn, &mut shell, &mut apps, &mut link, &mut out);
                         }
+                        scripts = io_local_app_prompter::desk::Desk::new();
+                        dashboards.with(provider.store.as_mut(), |_, shelf| scripts.start(shelf));
                     }
                     "held" => {
                         let turn = dashboards.desk.built_in_for_now();
@@ -1404,8 +1543,9 @@ fn main() {
             }
             "S" => {
                 let app = shell.active_app();
-                if app == io_local_app_sdk::AppId::Hosted {
-                    writeln!(out, "S {}", hex(hosted_words(&shell, &apps).as_bytes())).unwrap();
+                if matches!(app, io_local_app_sdk::AppId::Hosted | io_local_app_sdk::AppId::Prompter) {
+                    let words = if app == io_local_app_sdk::AppId::Hosted { hosted_words(&shell, &apps) } else { prompter_words(&apps) };
+                    writeln!(out, "S {}", hex(words.as_bytes())).unwrap();
                     writeln!(out, ".").unwrap();
                     out.flush().unwrap();
                     continue;
@@ -1413,6 +1553,10 @@ fn main() {
                 let dashboard = apps.dashboard();
                 let screen = dashboard.compose(shell.system(), &|text: &str| text.chars().count() as f32 * 8.0);
                 let mut text = format!("{:?} {:?}", app, dashboard.view());
+                if app == io_local_app_sdk::AppId::Hub {
+                    let row: Vec<&str> = (0..apps.hub.count()).map(|index| apps.hub.item(index).label).collect();
+                    text.push_str(&format!(" menu={} on={}", row.join(","), apps.hub.item(apps.hub.selected_index()).label));
+                }
                 // While a route is running the resting dashboard is the driving screen.
                 let board = io_local_app_dashboard::board();
                 if !board.nav().is_empty() {
@@ -1447,6 +1591,22 @@ fn main() {
                         home.place,
                         home.rows.iter().map(|row| format!("{} ({})", row.text, row.when)).collect::<Vec<_>>().join("; "),
                     ));
+                }
+                let sys = shell.system();
+                for (name, minute) in [("bell", sys.alarm_next), ("missed", sys.alarm_missed)] {
+                    if let Some(minute) = minute {
+                        text.push_str(&format!(" {name}={}:{:02}", minute / 60, minute % 60));
+                    }
+                }
+                if shell.alarm_is_up() {
+                    text.push_str(" alarm=ringing");
+                }
+                let (calendar, todos) = board.stale();
+                if !calendar.is_empty() || !todos.is_empty() {
+                    text.push_str(&format!(" stale={calendar}|{todos}"));
+                }
+                if let Some(place) = board.text(io_local_app_dashboard::FIELD_EVENT_PLACE).filter(|place| !place.is_empty()) {
+                    text.push_str(&format!(" where={place}"));
                 }
                 // A timer counting down, and the banner of one that has run out.
                 if !screen.timer.is_empty() {
@@ -1491,6 +1651,7 @@ fn main() {
                 let value = rest.trim().parse().ok().and_then(io_local_app_dashboard::feed_value).unwrap_or("");
                 writeln!(out, "F {}", hex(value.as_bytes())).unwrap();
             }
+            "K" => provider.no_writing = rest.trim() == "1",
             "O" => {
                 // Made again when next asked for, under another start's number.
                 use io_local_hal::mic_stream::{CODEC_ADPCM, CODEC_OPUS};
@@ -1501,7 +1662,6 @@ fn main() {
             "B" => {
                 link.reset_session();
                 decoder.reset();
-                provider.dashboard = DashboardAppRuntime::new(provider.dashboard.into_flash());
             }
             _ => writeln!(out, "E unknown command").unwrap(),
         }

@@ -224,7 +224,7 @@ impl ToastOverlay {
     /// Dismiss the currently displayed toast if its `id` matches.
     pub fn dismiss_by_id(&mut self, id: u32) -> bool {
         if let Some(ref cur) = self.active
-            && cur.id == id
+            && io_local_protocol::alerts::same_banner(cur.id, id)
         {
             self.start_hide();
             return true;
@@ -411,7 +411,9 @@ impl ToastOverlay {
         }
     }
 
-    pub fn render<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>) {
+    /// `page_lit`: what is under the banner stays as bright as it is (the teleprompter: it is
+    /// being read aloud).
+    pub fn render<B: RenderBackend>(&self, painter: &mut StereoPainter<'_, B>, page_lit: bool) {
         let Some(ref toast) = self.active else {
             return;
         };
@@ -433,8 +435,10 @@ impl ToastOverlay {
 
         // The page under the banner, dimmed: black laid over it, so it is still there to come
         // back to but does not compete.
-        let dim = luma::scale_alpha(255, (1.0 - TOAST_PAGE_DIM) * vis);
-        painter.fill_rect(RectF::from_min_max(-40.0, bottom, VIEWPORT_W + 40.0, VIEWPORT_H + 40.0), 0.0, luma::BG, dim);
+        if !page_lit {
+            let dim = luma::scale_alpha(255, (1.0 - TOAST_PAGE_DIM) * vis);
+            painter.fill_rect(RectF::from_min_max(-40.0, bottom, VIEWPORT_W + 40.0, VIEWPORT_H + 40.0), 0.0, luma::BG, dim);
+        }
         // The band itself: black that nothing shows through, right across the lens.
         painter.fill_rect(RectF::from_min_max(-40.0, -40.0, VIEWPORT_W + 40.0, bottom), 0.0, luma::BG, 255);
 
